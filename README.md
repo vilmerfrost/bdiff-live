@@ -1,7 +1,59 @@
-# bdiff-live
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
+</picture>
 
-**Real-time multi-worktree semantic collision & merge-conflict radar, written in Blood.**
+bdiff-live compares the git worktrees of one repository and reports the changes that will break each other, before anyone merges. It is a single native [Blood](https://blood-lang.org) binary and only reads your worktrees.
 
-`bdiff-live` watches parallel git worktrees at `<30 MB` RAM and catches cross-lane function signature changes, removed CLI flags/schema fields, and live 3-way merge conflicts in milliseconds — alerting affected lanes mid-flight instead of at the merge train.
+Early work: `bdiff-live scan` checks once, when you run it. The `watch` mode that gives the project its name comes next.
 
-See [DESIGN.md](DESIGN.md), [PLAN.md](PLAN.md), and [STATUS.md](STATUS.md).
+## What git misses
+
+Lane 1 adds a required argument to `charge()`. Lane 2 writes a new call to the old version, in a different file. `git merge-tree` merges the two without a conflict, and the result is broken. The scan names both lines (output trimmed):
+
+```console
+$ bdiff-live scan --repo .
+[SEMANTIC_BREAK] (signature) lane-1 app/billing.py:1 <-> lane-2 app/worker.py:5
+  A (lane-1): charge(user_id, amount) (2 args) -> charge(user_id, amount, currency) (3 args)
+  B (lane-2): charge(7, 100)
+```
+
+| Alert | One lane | The other lane |
+|---|---|---|
+| `TEXT_CONFLICT` | edits some lines | edits the same lines, committed or not |
+| `SEMANTIC_BREAK` | removes a function or changes its arguments | still calls the old one |
+| `FLAG_BREAK` | removes a CLI flag or an export | still uses it |
+| `SCHEMA_BREAK` | removes a SQL column, field or key | still reads it |
+| `MANIFEST_CONTENTION` | edits an entry in a shared config file | edits the same entry |
+
+It reads Python, Blood, TypeScript, JavaScript, SQL, TOML, JSON and TSV. Files that look like secrets, such as `.env` and `*.pem`, are never opened.
+
+## Scan benchmarks
+
+Median of 25 rounds on an Apple M5 that was also running other work. The test repository has 200 Python files, and each lane has one committed change. `merge-tree` runs `git merge-tree` once for every pair of lanes. Shorter bars are better. Each panel uses its own scale.
+
+<!-- picture -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" alt="4 lanes, 6 pairs: git merge-tree 51 ms, bdiff-live 65 ms. 8 lanes, 28 pairs: bdiff-live 89 ms, git merge-tree 248 ms. 16 lanes, 120 pairs: bdiff-live 160 ms, git merge-tree 1.24 s." width="760">
+</picture>
+<!-- end picture -->
+
+Git was faster with 4 lanes. Each repository held two breaks: bdiff-live found both, and `git merge-tree` found the text conflict only. The 16-lane scan peaked at 8.8 MB of memory.
+
+Very large setups are still slow: a real repository with 144 worktrees took 4 to 12 seconds, most of it in `git status`. [All measurements](STATUS.md#anonymized-benchmarks-macos-release-build)
+
+## Build
+
+```sh
+blood check && blood test              # needs Blood 0.0.23 and git
+blood build --release -o bdiff-live    # makes ./bdiff-live, about 1 MB
+```
+
+Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. A scan that finds breaks still exits with 0, so scripts should read `alerts` in the JSON.
+
+[Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
+
+## License
+
+[MIT](LICENSE)

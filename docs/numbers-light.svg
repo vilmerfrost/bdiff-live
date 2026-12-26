@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 76" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+  <text x="0" y="14" font-size="15" font-weight="600" fill="#111111">4 lanes, 6 pairs</text>
+  <text x="0" y="40" font-size="13" fill="#111111" font-weight="600">bdiff-live</text>
+  <path fill="#E51732" d="M76,29h101a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-101z"/>
+  <text x="187" y="40" font-size="13" fill="#111111" font-weight="600">65 ms</text>
+  <text x="0" y="62" font-size="13" fill="#5c5c5c">merge-tree</text>
+  <path fill="#b4b4b4" d="M76,51h77.91a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-77.91z"/>
+  <text x="163.91" y="62" font-size="13" fill="#5c5c5c">51 ms</text>
+  <text x="262" y="14" font-size="15" font-weight="600" fill="#111111">8 lanes, 28 pairs</text>
+  <text x="262" y="40" font-size="13" fill="#111111" font-weight="600">bdiff-live</text>
+  <path fill="#E51732" d="M338,29h34.33a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-34.33z"/>
+  <text x="382.33" y="40" font-size="13" fill="#111111" font-weight="600">89 ms</text>
+  <text x="262" y="62" font-size="13" fill="#5c5c5c">merge-tree</text>
+  <path fill="#b4b4b4" d="M338,51h101a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-101z"/>
+  <text x="449" y="62" font-size="13" fill="#5c5c5c">248 ms</text>
+  <text x="524" y="14" font-size="15" font-weight="600" fill="#111111">16 lanes, 120 pairs</text>
+  <text x="524" y="40" font-size="13" fill="#111111" font-weight="600">bdiff-live</text>
+  <path fill="#E51732" d="M600,29h10.44a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-10.44z"/>
+  <text x="620.44" y="40" font-size="13" fill="#111111" font-weight="600">160 ms</text>
+  <text x="524" y="62" font-size="13" fill="#5c5c5c">merge-tree</text>
+  <path fill="#b4b4b4" d="M600,51h101a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-101z"/>
+  <text x="711" y="62" font-size="13" fill="#5c5c5c">1.24 s</text>
+</svg>
