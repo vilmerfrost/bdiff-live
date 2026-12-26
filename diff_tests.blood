@@ -435,3 +435,26 @@ test "git_clean_manifest_disjoint_keys_zero_false_positives" {
         assert(report.alerts.is_empty())
     }
 }
+
+// ---- Adversarial Torture Tests ----
+
+test "torture_1_merge_base_math_zero_stale_noise" {
+    provide { std.sys.Host } {
+        let res = run_torture_merge_base_math()
+        assert(res.passed)
+    }
+}
+
+test "torture_2_sneaky_python_break_modes" {
+    provide { std.sys.Host } {
+        let res = run_torture_sneaky_python()
+        assert(res.passed)
+    }
+}
+
+test "torture_3_mid_edit_resilience_and_secret_fence" {
+    provide { std.sys.Host } {
+        let res = run_torture_mid_edit_and_secret_fence()
+        assert(res.passed)
+    }
+}

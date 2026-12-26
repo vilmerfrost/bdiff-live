@@ -28,6 +28,13 @@ pub fn format_text_report(report: ScanReport) -> str {
         "worktrees: ${report.stats.active_worktrees} active / ${report.stats.total_worktrees} total (${report.stats.clean_skipped} clean skipped) | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
     )
 
+    if !report.parse_incomplete.is_empty() {
+        out.push_str("\n")
+        for p in report.parse_incomplete {
+            out.push_str("[${p.status}] ${p.lane} ${p.file}: ${p.reason}\n")
+        }
+    }
+
     if report.alerts.is_empty() {
         out.push_str("OK - 0 collisions detected across ${report.stats.active_worktrees} active worktree(s).\n")
     } else {
@@ -48,14 +55,14 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
     let _res = try std.sys.Stdio.write_out(s)
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if args.is_empty() {
         write_stdout_str(usage_text())
         return 0u8
@@ -70,8 +77,24 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, st
         write_stdout_str(usage_text())
         return 0u8
     }
+    if first == "torture-check" {
+        let json_mode = false
+        for idx in 1..args.len() {
+            let a = args[idx].clone()
+            if a == "--json" {
+                json_mode = true
+            } else if a == "--help" || a == "-h" {
+                write_stdout_str(usage_text())
+                return 0u8
+            } else {
+                std.sys.Stdio.eprintln("bdiff-live torture-check: unknown option '$a'")
+                return 2u8
+            }
+        }
+        return run_torture_cli(json_mode)
+    }
     if first != "scan" {
-        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan')")
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan' or 'torture-check')")
         std.sys.Stdio.eprintln(usage_text())
         return 2u8
     }

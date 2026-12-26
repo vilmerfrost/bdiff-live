@@ -17,12 +17,21 @@ pub struct CollisionAlert {
 }
 
 @derive(std.Json)
+pub struct ParseIncompleteFile {
+    pub status: str,
+    pub lane: str,
+    pub file: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
 pub struct ScanStats {
     pub total_worktrees: u64,
     pub active_worktrees: u64,
     pub clean_skipped: u64,
     pub prunable_skipped: u64,
     pub secret_files_skipped: u64,
+    pub parse_incomplete_files: u64,
     pub files_analyzed: u64,
     pub shared_file_pairs: u64,
     pub clean_auto_merges: u64,
@@ -54,6 +63,7 @@ pub struct ScanReport {
     pub elapsed_ms: u64,
     pub stats: ScanStats,
     pub worktrees: Vec<WorktreeSummary>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
     pub alerts: Vec<CollisionAlert>,
 }
 
@@ -666,6 +676,8 @@ pub fn analyze_collisions(
         fields: Set.new(),
     }
 
+    let parse_incomplete: Vec<ParseIncompleteFile> = []
+
     // Step 1: Extract contract diffs ONLY for changed files in each active worktree
     for wi in 0..n_active {
         let wt_changes: Vec<ContractChange> = []
@@ -685,6 +697,23 @@ pub fn analyze_collisions(
             }
             owners_vec.push((wi, fi))
             file_owners.insert(fpath.clone(), move owners_vec)
+
+            // Mid-edit resilience: skip contract extraction on half-saved syntax-broken files
+            let is_incomplete = false
+            if disc.active[wi].files[fi].current_content is .Some(cur_txt) {
+                if check_parse_incomplete(fpath, cur_txt) is .Some(reason) {
+                    is_incomplete = true
+                    parse_incomplete.push(ParseIncompleteFile {
+                        status: "parse_incomplete",
+                        lane: disc.active[wi].lane_name.clone(),
+                        file: fpath.clone(),
+                        reason: move reason,
+                    })
+                }
+            }
+            if is_incomplete {
+                continue
+            }
 
             let (c_diffs, m_diffs) = diff_file_contracts(
                 fpath,
@@ -1085,7 +1114,10 @@ pub fn analyze_collisions(
                                 if fb_path == ch.file { continue }
                                 let valid_ref = if ch.detail_kind == "column" {
                                     r.is_quoted || r.is_dot || r.looks_sql
-                                } else if ch.detail_kind == "json_key" || ch.detail_kind == "toml_key" {
+                                } else if ch.detail_kind == "json_key"
+                                    || ch.detail_kind == "toml_key"
+                                    || ch.detail_kind == "dict_key"
+                                {
                                     r.is_quoted || r.is_dot
                                 } else {
                                     r.is_dot || r.is_quoted || r.is_colon
@@ -1100,8 +1132,13 @@ pub fn analyze_collisions(
                                 seen_alert_keys.insert(move dedup)
                                 schema_breaks = schema_breaks + 1u64
                                 let snip = truncate_str(r.snippet, 140u64)
+                                let alert_kind = if ch.detail_kind == "dict_key" {
+                                    "SEMANTIC_BREAK"
+                                } else {
+                                    "SCHEMA_BREAK"
+                                }
                                 alerts.push(CollisionAlert {
-                                    kind: "SCHEMA_BREAK",
+                                    kind: move alert_kind,
                                     detector: "schema",
                                     severity: "error",
                                     lane_a: lane_a.clone(),
@@ -1136,6 +1173,8 @@ pub fn analyze_collisions(
         })
     }
 
+    let parse_incomplete_files = parse_incomplete.len()
+
     ScanReport {
         version: version(),
         repo: disc.repo_path.clone(),
@@ -1148,6 +1187,7 @@ pub fn analyze_collisions(
             clean_skipped: disc.clean_skipped,
             prunable_skipped: disc.prunable_skipped,
             secret_files_skipped: disc.secret_files_skipped,
+            parse_incomplete_files,
             files_analyzed,
             shared_file_pairs,
             clean_auto_merges,
@@ -1158,6 +1198,7 @@ pub fn analyze_collisions(
             manifest_contentions,
         },
         worktrees: move wt_summaries,
+        parse_incomplete: move parse_incomplete,
         alerts: move alerts,
     }
 }
