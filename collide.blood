@@ -67,9 +67,20 @@ pub struct ScanReport {
     pub alerts: Vec<CollisionAlert>,
 }
 
-priv struct LaneContracts {
-    changes: Vec<ContractChange>,
-    manifest_by_file: Map<str, Vec<ManifestKeyChange>>,
+pub struct LaneContracts {
+    pub changes: Vec<ContractChange>,
+    pub manifest_by_file: Map<str, Vec<ManifestKeyChange>>,
+}
+
+@derive(Copy)
+pub struct CollisionCounts {
+    pub shared_file_pairs: u64,
+    pub clean_auto_merges: u64,
+    pub text_conflicts: u64,
+    pub signature_breaks: u64,
+    pub flag_export_breaks: u64,
+    pub schema_breaks: u64,
+    pub manifest_contentions: u64,
 }
 
 priv struct IndexedCall {
@@ -657,18 +668,16 @@ priv fn index_file_references(
     }
 }
 
-pub fn analyze_collisions(
-    disc: DiscoveryResult,
-    elapsed_ms: u64,
-) -> ScanReport needs { std.sys.Process } {
-    let n_active = disc.active.len()
-    let files_analyzed: u64 = 0
-    let lane_contracts: Vec<LaneContracts> = Vec.with_capacity(n_active)
-
-    // Inverted index: file_path -> list of (wt_idx, file_idx)
+pub fn analyze_precomputed_collisions(
+    repo_path: str,
+    active: Vec<WorktreeInfo>,
+    lane_contracts: Vec<LaneContracts>,
+    incomplete_file_keys: Set<str>,
+    mut pair_mb_cache: Map<str, str>,
+    mut pair_blob_cache: Map<str, str>,
+) -> (Vec<CollisionAlert>, CollisionCounts) needs { std.sys.Process } {
+    let n_active = active.len()
     let file_owners: Map<str, Vec<(u64, u64)>> = Map.new()
-
-    // Small target sets for O(W * F * L) single-pass reference indexing
     let targets = TargetSets {
         funcs: Set.new(),
         flags: Set.new(),
@@ -676,17 +685,10 @@ pub fn analyze_collisions(
         fields: Set.new(),
     }
 
-    let parse_incomplete: Vec<ParseIncompleteFile> = []
-
-    // Step 1: Extract contract diffs ONLY for changed files in each active worktree
     for wi in 0..n_active {
-        let wt_changes: Vec<ContractChange> = []
-        let wt_manifests: Map<str, Vec<ManifestKeyChange>> = Map.new()
-        let n_files = disc.active[wi].files.len()
-        files_analyzed = files_analyzed + n_files
-
+        let n_files = active[wi].files.len()
         for fi in 0..n_files {
-            let fpath = disc.active[wi].files[fi].path.clone()
+            let fpath = active[wi].files[fi].path.clone()
             let owners_vec: Vec<(u64, u64)> = match file_owners.get_view(fpath) {
                 .Some(v) => {
                     let copy_v: Vec<(u64, u64)> = Vec.with_capacity(v.len() + 1u64)
@@ -696,56 +698,24 @@ pub fn analyze_collisions(
                 .None => [],
             }
             owners_vec.push((wi, fi))
-            file_owners.insert(fpath.clone(), move owners_vec)
-
-            // Mid-edit resilience: skip contract extraction on half-saved syntax-broken files
-            let is_incomplete = false
-            if disc.active[wi].files[fi].current_content is .Some(cur_txt) {
-                if check_parse_incomplete(fpath, cur_txt) is .Some(reason) {
-                    is_incomplete = true
-                    parse_incomplete.push(ParseIncompleteFile {
-                        status: "parse_incomplete",
-                        lane: disc.active[wi].lane_name.clone(),
-                        file: fpath.clone(),
-                        reason: move reason,
-                    })
-                }
-            }
-            if is_incomplete {
-                continue
-            }
-
-            let (c_diffs, m_diffs) = diff_file_contracts(
-                fpath,
-                disc.active[wi].files[fi].base_content,
-                disc.active[wi].files[fi].current_content,
-            )
-            for c in move c_diffs {
-                match c.kind {
-                    .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
-                        targets.funcs.insert(c.name.clone())
-                    },
-                    .FlagRemoved => {
-                        targets.flags.insert(c.name.clone())
-                    },
-                    .ExportRemoved => {
-                        targets.exports.insert(c.name.clone())
-                    },
-                    .FieldRemoved => {
-                        targets.fields.insert(c.name.clone())
-                    },
-                }
-                wt_changes.push(move c)
-            }
-            if !m_diffs.is_empty() {
-                wt_manifests.insert(fpath, move m_diffs)
+            file_owners.insert(move fpath, move owners_vec)
+        }
+        for c in lane_contracts[wi].changes {
+            match c.kind {
+                .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
+                    targets.funcs.insert(c.name.clone())
+                },
+                .FlagRemoved => {
+                    targets.flags.insert(c.name.clone())
+                },
+                .ExportRemoved => {
+                    targets.exports.insert(c.name.clone())
+                },
+                .FieldRemoved => {
+                    targets.fields.insert(c.name.clone())
+                },
             }
         }
-
-        lane_contracts.push(LaneContracts {
-            changes: move wt_changes,
-            manifest_by_file: move wt_manifests,
-        })
     }
 
     let alerts: Vec<CollisionAlert> = []
@@ -758,7 +728,7 @@ pub fn analyze_collisions(
     let schema_breaks: u64 = 0
     let manifest_contentions: u64 = 0
 
-    // Pre-batch pair merge-bases ONLY for shared-file worktree pairs whose merge_bases differ
+    // Pre-batch pair merge-bases ONLY for uncached shared-file worktree pairs whose merge_bases differ
     let pair_mb_keys: Vec<(str, str)> = []
     let pair_mb_seen: Set<str> = Set.new()
     let shared_paths = file_owners.keys_view()
@@ -773,12 +743,12 @@ pub fn analyze_collisions(
                 for oj in (oi + 1u64)..owners.len() {
                     let wi = owners[oi].0
                     let wj = owners[oj].0
-                    if disc.active[wi].merge_base != disc.active[wj].merge_base {
-                        let ha = disc.active[wi].head_sha.clone()
-                        let hb = disc.active[wj].head_sha.clone()
+                    if active[wi].merge_base != active[wj].merge_base {
+                        let ha = active[wi].head_sha.clone()
+                        let hb = active[wj].head_sha.clone()
                         if !ha.is_empty() && !hb.is_empty() {
                             let pk = "$ha:$hb"
-                            if !pair_mb_seen.contains(pk) {
+                            if !pair_mb_cache.contains(pk) && !pair_mb_seen.contains(pk) {
                                 pair_mb_seen.insert(move pk)
                                 pair_mb_keys.push((move ha, move hb))
                             }
@@ -789,26 +759,25 @@ pub fn analyze_collisions(
         }
     }
 
-    let pair_mb_map: Map<str, str> = Map.new()
     if !pair_mb_keys.is_empty() {
         let mb_cmds: Vec<std.sys.Command> = Vec.with_capacity(pair_mb_keys.len())
         for pk in pair_mb_keys {
-            mb_cmds.push(git_cmd(disc.repo_path, ["merge-base", pk.0.clone(), pk.1.clone()]))
+            mb_cmds.push(git_cmd(repo_path, ["merge-base", pk.0.clone(), pk.1.clone()]))
         }
         if (try std.sys.run_batch(mb_cmds, GIT_BATCH_WIDTH)) is .Ok(mb_outs) {
             for k in 0..mb_outs.len() {
                 let s = mb_outs[k].stdout.trim()
                 if !s.is_empty() {
                     let key = "${pair_mb_keys[k].0}:${pair_mb_keys[k].1}"
-                    pair_mb_map.insert(move key, move s)
+                    pair_mb_cache.insert(move key, move s)
                 }
             }
         }
     }
 
-    // Batch fetch any needed pair-base blobs in ONE single `git cat-file --batch` call!
+    // Batch fetch any uncached pair-base blobs in ONE single `git cat-file --batch` call!
     let pair_blob_reqs: Vec<(str, str)> = []
-    if !pair_mb_map.is_empty() {
+    if !pair_mb_cache.is_empty() {
         for sp in shared_paths {
             if file_owners.get_view(sp) is .Some(v) {
                 if v.len() < 2u64 { continue }
@@ -817,10 +786,14 @@ pub fn analyze_collisions(
                     for oj in (oi + 1u64)..owners.len() {
                         let wi = owners[oi].0
                         let wj = owners[oj].0
-                        if disc.active[wi].merge_base != disc.active[wj].merge_base {
-                            let pk = "${disc.active[wi].head_sha}:${disc.active[wj].head_sha}"
-                            if pair_mb_map.get_view(pk) is .Some(pmb) {
-                                pair_blob_reqs.push((pmb.to_owned(), sp.clone()))
+                        if active[wi].merge_base != active[wj].merge_base {
+                            let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
+                            if pair_mb_cache.get_view(pk) is .Some(pmb) {
+                                let pmb_s = pmb.to_owned()
+                                let bspec = "$pmb_s:$sp"
+                                if !pair_blob_cache.contains(bspec) {
+                                    pair_blob_reqs.push((move pmb_s, sp.clone()))
+                                }
                             }
                         }
                     }
@@ -828,7 +801,14 @@ pub fn analyze_collisions(
             }
         }
     }
-    let pair_blobs = fetch_git_blobs_batch(disc.repo_path, pair_blob_reqs)
+    if !pair_blob_reqs.is_empty() {
+        let fetched_blobs = fetch_git_blobs_batch(repo_path, pair_blob_reqs)
+        for bk in fetched_blobs.keys_view() {
+            if fetched_blobs.get_view(bk) is .Some(txt) {
+                pair_blob_cache.insert(bk.clone(), txt.to_owned())
+            }
+        }
+    }
 
     // Detector 1 (3-way merge conflict) & Detector 5 (shared manifest contention):
     for sp in shared_paths {
@@ -849,32 +829,32 @@ pub fn analyze_collisions(
                 let fj = owners_list[oj].1
                 shared_file_pairs = shared_file_pairs + 1u64
 
-                let lane_a = disc.active[wi].lane_name.clone()
-                let lane_b = disc.active[wj].lane_name.clone()
-                let path_a = disc.active[wi].files[fi].path.clone()
-                let path_b = disc.active[wj].files[fj].path.clone()
+                let lane_a = active[wi].lane_name.clone()
+                let lane_b = active[wj].lane_name.clone()
+                let path_a = active[wi].files[fi].path.clone()
+                let path_b = active[wj].files[fj].path.clone()
 
-                let common_base: Option<str> = if disc.active[wi].merge_base == disc.active[wj].merge_base {
-                    disc.active[wi].files[fi].base_content.clone()
+                let common_base: Option<str> = if active[wi].merge_base == active[wj].merge_base {
+                    active[wi].files[fi].base_content.clone()
                 } else {
-                    let pk = "${disc.active[wi].head_sha}:${disc.active[wj].head_sha}"
-                    match pair_mb_map.get_view(pk) {
+                    let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
+                    match pair_mb_cache.get_view(pk) {
                         .Some(pmb) => {
                             let bspec = "${pmb.to_owned()}:$path_a"
-                            match pair_blobs.get_view(bspec) {
+                            match pair_blob_cache.get_view(bspec) {
                                 .Some(txt) => .Some(txt.to_owned()),
-                                .None => disc.active[wi].files[fi].base_content.clone(),
+                                .None => active[wi].files[fi].base_content.clone(),
                             }
                         },
-                        .None => disc.active[wi].files[fi].base_content.clone(),
+                        .None => active[wi].files[fi].base_content.clone(),
                     }
                 }
 
                 // Detector 1: 3-way merge conflict check
                 let mres = merge3_check(
                     common_base,
-                    disc.active[wi].files[fi].current_content,
-                    disc.active[wj].files[fj].current_content,
+                    active[wi].files[fi].current_content,
+                    active[wj].files[fj].current_content,
                 )
                 match mres.kind {
                     .CleanAutoMerge => {
@@ -967,18 +947,23 @@ pub fn analyze_collisions(
             field_buckets: [],
         }
 
-        // Index each active worktree's changed files ONCE!
+        // Index each active worktree's syntax-clean changed files ONCE!
         for wj in 0..n_active {
-            for fj in 0..disc.active[wj].files.len() {
-                if disc.active[wj].files[fj].kind is .Deleted {
+            let lane_j = active[wj].lane_name.clone()
+            for fj in 0..active[wj].files.len() {
+                if active[wj].files[fj].kind is .Deleted {
                     continue
                 }
-                if disc.active[wj].files[fj].current_content is .Some(txt) {
-                    if !is_lockfile_path(disc.active[wj].files[fj].path) && txt.len() <= 262144u64 {
+                let fpath = active[wj].files[fj].path.clone()
+                if incomplete_file_keys.contains("$lane_j:$fpath") {
+                    continue
+                }
+                if active[wj].files[fj].current_content is .Some(txt) {
+                    if !is_lockfile_path(fpath) && txt.len() <= 262144u64 {
                         index_file_references(
                             wj,
                             fj,
-                            disc.active[wj].files[fj].path,
+                            fpath,
                             txt,
                             targets,
                             mut ref_idx,
@@ -993,7 +978,7 @@ pub fn analyze_collisions(
             if lane_contracts[wi].changes.is_empty() {
                 continue
             }
-            let lane_a = disc.active[wi].lane_name.clone()
+            let lane_a = active[wi].lane_name.clone()
             for ch in lane_contracts[wi].changes {
                 match ch.kind {
                     .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
@@ -1001,9 +986,9 @@ pub fn analyze_collisions(
                             for cs in ref_idx.call_buckets[bi] {
                                 if cs.wt_idx == wi { continue }
                                 if ch.is_method && !cs.preceded_by_dot { continue }
-                                let fb_path = disc.active[cs.wt_idx].files[cs.file_idx].path.clone()
+                                let fb_path = active[cs.wt_idx].files[cs.file_idx].path.clone()
                                 if fb_path == ch.file && cs.line == ch.line { continue }
-                                let lane_b = disc.active[cs.wt_idx].lane_name.clone()
+                                let lane_b = active[cs.wt_idx].lane_name.clone()
                                 let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                 if seen_alert_keys.contains(dedup) { continue }
                                 let breaks = match ch.kind {
@@ -1015,7 +1000,7 @@ pub fn analyze_collisions(
                                     _ => false,
                                 }
                                 if !breaks { continue }
-                                if !files_are_coupled(ch, disc.active[cs.wt_idx].files[cs.file_idx], false) {
+                                if !files_are_coupled(ch, active[cs.wt_idx].files[cs.file_idx], false) {
                                     continue
                                 }
                                 seen_alert_keys.insert(move dedup)
@@ -1043,12 +1028,12 @@ pub fn analyze_collisions(
                         if ref_idx.flag_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.flag_buckets[bi] {
                                 if r.wt_idx == wi { continue }
-                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
                                 if fb_path == ch.file { continue }
-                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let lane_b = active[r.wt_idx].lane_name.clone()
                                 let dedup = "flag:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                 if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], true) {
+                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], true) {
                                     continue
                                 }
                                 seen_alert_keys.insert(move dedup)
@@ -1075,12 +1060,12 @@ pub fn analyze_collisions(
                         if ref_idx.export_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.export_buckets[bi] {
                                 if r.wt_idx == wi { continue }
-                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
                                 if fb_path == ch.file { continue }
-                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let lane_b = active[r.wt_idx].lane_name.clone()
                                 let dedup = "export:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                 if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], false) {
+                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], false) {
                                     continue
                                 }
                                 seen_alert_keys.insert(move dedup)
@@ -1110,7 +1095,7 @@ pub fn analyze_collisions(
                         if ref_idx.field_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.field_buckets[bi] {
                                 if r.wt_idx == wi { continue }
-                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
                                 if fb_path == ch.file { continue }
                                 let valid_ref = if ch.detail_kind == "column" {
                                     r.is_quoted || r.is_dot || r.looks_sql
@@ -1123,10 +1108,10 @@ pub fn analyze_collisions(
                                     r.is_dot || r.is_quoted || r.is_colon
                                 }
                                 if !valid_ref { continue }
-                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let lane_b = active[r.wt_idx].lane_name.clone()
                                 let dedup = "schema:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                 if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], false) {
+                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], false) {
                                     continue
                                 }
                                 seen_alert_keys.insert(move dedup)
@@ -1159,6 +1144,88 @@ pub fn analyze_collisions(
         }
     }
 
+    (
+        move alerts,
+        CollisionCounts {
+            shared_file_pairs,
+            clean_auto_merges,
+            text_conflicts,
+            signature_breaks,
+            flag_export_breaks,
+            schema_breaks,
+            manifest_contentions,
+        },
+    )
+}
+
+pub fn analyze_collisions(
+    disc: DiscoveryResult,
+    elapsed_ms: u64,
+) -> ScanReport needs { std.sys.Process } {
+    let n_active = disc.active.len()
+    let files_analyzed: u64 = 0
+    let lane_contracts: Vec<LaneContracts> = Vec.with_capacity(n_active)
+    let parse_incomplete: Vec<ParseIncompleteFile> = []
+    let incomplete_file_keys: Set<str> = Set.new()
+
+    // Step 1: Extract contract diffs ONLY for changed files in each active worktree
+    for wi in 0..n_active {
+        let wt_changes: Vec<ContractChange> = []
+        let wt_manifests: Map<str, Vec<ManifestKeyChange>> = Map.new()
+        let n_files = disc.active[wi].files.len()
+        files_analyzed = files_analyzed + n_files
+
+        for fi in 0..n_files {
+            let fpath = disc.active[wi].files[fi].path.clone()
+
+            // Mid-edit resilience: skip contract extraction on half-saved syntax-broken files
+            let is_incomplete = false
+            if disc.active[wi].files[fi].current_content is .Some(cur_txt) {
+                if check_parse_incomplete(fpath, cur_txt) is .Some(reason) {
+                    is_incomplete = true
+                    incomplete_file_keys.insert("${disc.active[wi].lane_name}:$fpath")
+                    parse_incomplete.push(ParseIncompleteFile {
+                        status: "parse_incomplete",
+                        lane: disc.active[wi].lane_name.clone(),
+                        file: fpath.clone(),
+                        reason: move reason,
+                    })
+                }
+            }
+            if is_incomplete {
+                continue
+            }
+
+            let (c_diffs, m_diffs) = diff_file_contracts(
+                fpath,
+                disc.active[wi].files[fi].base_content,
+                disc.active[wi].files[fi].current_content,
+            )
+            for c in move c_diffs {
+                wt_changes.push(move c)
+            }
+            if !m_diffs.is_empty() {
+                wt_manifests.insert(fpath, move m_diffs)
+            }
+        }
+
+        lane_contracts.push(LaneContracts {
+            changes: move wt_changes,
+            manifest_by_file: move wt_manifests,
+        })
+    }
+
+    let pair_mb_cache: Map<str, str> = Map.new()
+    let pair_blob_cache: Map<str, str> = Map.new()
+    let (alerts, counts) = analyze_precomputed_collisions(
+        disc.repo_path,
+        disc.active,
+        lane_contracts,
+        incomplete_file_keys,
+        mut pair_mb_cache,
+        mut pair_blob_cache,
+    )
+
     let wt_summaries: Vec<WorktreeSummary> = Vec.with_capacity(n_active)
     for wt in disc.active {
         wt_summaries.push(WorktreeSummary {
@@ -1189,13 +1256,13 @@ pub fn analyze_collisions(
             secret_files_skipped: disc.secret_files_skipped,
             parse_incomplete_files,
             files_analyzed,
-            shared_file_pairs,
-            clean_auto_merges,
-            text_conflicts,
-            signature_breaks,
-            flag_export_breaks,
-            schema_breaks,
-            manifest_contentions,
+            shared_file_pairs: counts.shared_file_pairs,
+            clean_auto_merges: counts.clean_auto_merges,
+            text_conflicts: counts.text_conflicts,
+            signature_breaks: counts.signature_breaks,
+            flag_export_breaks: counts.flag_export_breaks,
+            schema_breaks: counts.schema_breaks,
+            manifest_contentions: counts.manifest_contentions,
         },
         worktrees: move wt_summaries,
         parse_incomplete: move parse_incomplete,

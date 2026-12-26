@@ -29,6 +29,16 @@ pub struct WorktreeInfo {
     pub files: Vec<ChangedFile>,
 }
 
+pub struct KnownWorktree {
+    pub path: str,
+    pub canonical_path: str,
+    pub branch: str,
+    pub lane_name: str,
+    pub head_sha: str,
+    pub merge_base: str,
+    pub commits_ahead: bool,
+}
+
 pub struct DiscoveryResult {
     pub repo_path: str,
     pub base_ref: str,
@@ -37,6 +47,7 @@ pub struct DiscoveryResult {
     pub clean_skipped: u64,
     pub prunable_skipped: u64,
     pub secret_files_skipped: u64,
+    pub all_worktrees: Vec<KnownWorktree>,
     pub active: Vec<WorktreeInfo>,
 }
 
@@ -579,7 +590,7 @@ pub fn fetch_git_blobs_batch(
     blobs
 }
 
-priv fn read_disk_text_safe(abs_path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn read_disk_text_safe(abs_path: str) -> Option<str> needs { std.sys.Fs } {
     let bytes = match try std.sys.Fs.read_regular_bounded(abs_path, MAX_TEXT_FILE_BYTES + 1u64) {
         .Ok(b) => move b,
         .Err(_) => return .None,
@@ -707,6 +718,7 @@ pub fn discover_worktrees(
             clean_skipped: 0,
             prunable_skipped,
             secret_files_skipped: 0,
+            all_worktrees: [],
             active: [],
         }
     }
@@ -752,8 +764,11 @@ pub fn discover_worktrees(
         }
     }
 
-    // Filter out completely clean worktrees (0 commits ahead AND 0 dirty files)
+    // Build canonical metadata for ALL candidate worktrees (used by incremental watcher)
+    // and filter out completely clean worktrees (0 commits ahead AND 0 dirty files)
     let clean_skipped: u64 = 0
+    let all_worktrees: Vec<KnownWorktree> = Vec.with_capacity(candidates.len())
+    let used_lane_names: Set<str> = Set.new()
     let active_indices: Vec<u64> = []
     let active_ahead: Vec<bool> = []
     let active_mb: Vec<str> = []
@@ -770,6 +785,19 @@ pub fn discover_worktrees(
             }
         }
         let is_ahead = !wt_head.is_empty() && mb != wt_head
+        let lane_name = make_lane_name(candidates[i], used_lane_names)
+        used_lane_names.insert(lane_name.clone())
+        let canon = std.sys.Fs.resolve(candidates[i].path) ?? candidates[i].path.clone()
+        all_worktrees.push(KnownWorktree {
+            path: candidates[i].path.clone(),
+            canonical_path: move canon,
+            branch: candidates[i].branch.clone(),
+            lane_name: move lane_name,
+            head_sha: wt_head.clone(),
+            merge_base: mb.clone(),
+            commits_ahead: is_ahead,
+        })
+
         let status_out = wave2_outs[n_heads + i].stdout.clone()
         let dirty = parse_status_porcelain(status_out)
         expand_untracked_dirs(candidates[i].path, status_out, mut dirty)
@@ -793,6 +821,7 @@ pub fn discover_worktrees(
             clean_skipped,
             prunable_skipped,
             secret_files_skipped: 0,
+            all_worktrees: move all_worktrees,
             active: [],
         }
     }
@@ -827,7 +856,6 @@ pub fn discover_worktrees(
     // Assemble changed file lists per active worktree and collect needed base blobs
     let blob_requests: Vec<(str, str)> = []
     let active_wts: Vec<WorktreeInfo> = []
-    let used_lane_names: Set<str> = Set.new()
     let secret_files_skipped: u64 = 0
 
     for ai in 0..active_indices.len() {
@@ -907,8 +935,7 @@ pub fn discover_worktrees(
 
         // Only keep worktrees that actually have at least 1 changed file
         if !files.is_empty() {
-            let lane_name = make_lane_name(wt, used_lane_names)
-            used_lane_names.insert(lane_name.clone())
+            let lane_name = all_worktrees[cidx].lane_name.clone()
             active_wts.push(WorktreeInfo {
                 path: wt.path.clone(),
                 branch: wt.branch.clone(),
@@ -947,6 +974,110 @@ pub fn discover_worktrees(
         clean_skipped,
         prunable_skipped,
         secret_files_skipped,
+        all_worktrees: move all_worktrees,
         active: move active_wts,
     }
+}
+
+pub fn discover_single_worktree_files(
+    repo_path: str,
+    wt_path: str,
+    merge_base: str,
+    is_ahead: bool,
+) -> (Vec<ChangedFile>, u64) needs { std.sys.Process, std.sys.Fs } {
+    let status_cmd = git_cmd(wt_path, ["status", "--porcelain=v1", "--untracked-files=normal"])
+    let dirty: Vec<DirtyEntry> = []
+    if (try std.sys.Process.run_status(status_cmd)) is .Ok(st_out) {
+        if exit_is_ok(st_out.status) {
+            dirty = parse_status_porcelain(st_out.stdout)
+            expand_untracked_dirs(wt_path, st_out.stdout, mut dirty)
+        }
+    }
+
+    let diff_list: Vec<(str, FileChangeKind)> = []
+    if is_ahead {
+        let diff_cmd = git_cmd(wt_path, ["diff", "--name-status", merge_base.clone()])
+        if (try std.sys.Process.run_status(diff_cmd)) is .Ok(d_out) {
+            if exit_is_ok(d_out.status) {
+                diff_list = parse_diff_name_status(d_out.stdout)
+            }
+        }
+    }
+
+    let dirty_map: Map<str, DirtyEntry> = Map.new()
+    for d in dirty {
+        dirty_map.insert(d.path.clone(), d.clone())
+    }
+
+    let secret_skipped: u64 = 0
+    let file_map: Map<str, ChangedFile> = Map.new()
+    for item in diff_list {
+        let fpath = item.0.clone()
+        if is_secret_fenced_path(fpath) {
+            secret_skipped = secret_skipped + 1u64
+            continue
+        }
+        let is_dirty = dirty_map.contains(fpath)
+        file_map.insert(fpath.clone(), ChangedFile {
+            path: move fpath,
+            kind: item.1,
+            is_dirty,
+            base_content: .None,
+            current_content: .None,
+        })
+    }
+
+    for d in dirty {
+        if is_secret_fenced_path(d.path) {
+            secret_skipped = secret_skipped + 1u64
+            continue
+        }
+        if !file_map.contains(d.path) {
+            file_map.insert(d.path.clone(), ChangedFile {
+                path: d.path.clone(),
+                kind: d.kind,
+                is_dirty: true,
+                base_content: .None,
+                current_content: .None,
+            })
+        }
+    }
+
+    let blob_reqs: Vec<(str, str)> = []
+    let files: Vec<ChangedFile> = []
+    let keys_v = file_map.keys_view()
+    for k in keys_v {
+        if file_map.get_view(k) is .Some(cf) {
+            let fpath = cf.path.clone()
+            let fkind = cf.kind
+            let fdirty = cf.is_dirty
+            let cur_text: Option<str> = if fkind is .Deleted || is_likely_binary_path(fpath) {
+                .None
+            } else {
+                read_disk_text_safe(std.path.join(wt_path, fpath))
+            }
+            if !(fkind is .Added) && !is_likely_binary_path(fpath) {
+                blob_reqs.push((merge_base.clone(), fpath.clone()))
+            }
+            files.push(ChangedFile {
+                path: move fpath,
+                kind: fkind,
+                is_dirty: fdirty,
+                base_content: .None,
+                current_content: move cur_text,
+            })
+        }
+    }
+
+    let blobs = fetch_git_blobs_batch(repo_path, blob_reqs)
+    for cf in mut files {
+        if !(cf.kind is .Added) {
+            let spec = "$merge_base:${cf.path}"
+            if blobs.get_view(spec) is .Some(text) {
+                cf.base_content = .Some(text.to_owned())
+            }
+        }
+    }
+
+    (move files, secret_skipped)
 }

@@ -1,0 +1,1460 @@
+namespace bdiff_live
+
+pub struct WatchOptions {
+    pub repo_path: str,
+    pub base_ref: str,
+    pub base_explicit: bool,
+    pub alerts_dir: str,
+    pub debounce_ms: u64,
+    pub once: bool,
+    pub max_cycles: u64,
+    pub timeout_ms: u64,
+    pub json_mode: bool,
+}
+
+pub enum WatchError {
+    Scan(ScanError),
+    Io { message: str },
+    InvalidAlertsDir { path: str, reason: str },
+}
+
+@derive(std.Json)
+pub struct LaneIndexEntry {
+    pub lane: str,
+    pub branch: str,
+    pub worktree: str,
+    pub canonical_worktree: str,
+    pub file: str,
+    pub alert_count: u64,
+    pub parse_incomplete_count: u64,
+}
+
+@derive(std.Json)
+pub struct AlertsIndexFile {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub base_sha: str,
+    pub updated_at_ms: u64,
+    pub cycle: u64,
+    pub total_alerts: u64,
+    pub parse_incomplete_count: u64,
+    pub lanes: Vec<LaneIndexEntry>,
+}
+
+@derive(std.Json)
+pub struct LaneAlertFile {
+    pub version: str,
+    pub repo: str,
+    pub lane: str,
+    pub branch: str,
+    pub worktree: str,
+    pub canonical_worktree: str,
+    pub updated_at_ms: u64,
+    pub cycle: u64,
+    pub alerts: Vec<CollisionAlert>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+@derive(std.Json)
+pub struct WatchSummaryFile {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub base_sha: str,
+    pub updated_at_ms: u64,
+    pub cycle: u64,
+    pub active_worktrees: u64,
+    pub total_worktrees: u64,
+    pub alerts: Vec<CollisionAlert>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+@derive(std.Json)
+pub struct WatchEventRecord {
+    pub event: str,
+    pub cycle: u64,
+    pub timestamp_ms: u64,
+    pub elapsed_ms: u64,
+    pub elapsed_us: u64,
+    pub triggered_lane: str,
+    pub triggered_file: str,
+    pub files_reparsed: u64,
+    pub alert_count: u64,
+    pub parse_incomplete_count: u64,
+    pub alerts: Vec<CollisionAlert>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+@derive(std.Json)
+pub struct WatchCycleResult {
+    pub cycle: u64,
+    pub elapsed_ms: u64,
+    pub elapsed_us: u64,
+    pub files_reparsed: u64,
+    pub events_received: u64,
+    pub events_ignored: u64,
+    pub secret_events_blocked: u64,
+    pub active_worktrees: u64,
+    pub alerts: Vec<CollisionAlert>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+@derive(std.Json)
+pub struct WatchRunSummary {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub alerts_dir: str,
+    pub total_worktrees: u64,
+    pub active_worktrees: u64,
+    pub cycles_completed: u64,
+    pub initial_elapsed_ms: u64,
+    pub last_cycle_elapsed_ms: u64,
+    pub last_cycle_elapsed_us: u64,
+    pub total_secret_events_blocked: u64,
+    pub alert_count: u64,
+    pub parse_incomplete_count: u64,
+}
+
+@derive(std.Json)
+pub struct AlertsQueryResult {
+    pub version: str,
+    pub alerts_dir: str,
+    pub filter_worktree: str,
+    pub filter_branch: str,
+    pub matched_lane: str,
+    pub updated_at_ms: u64,
+    pub cycle: u64,
+    pub elapsed_us: u64,
+    pub alerts: Vec<CollisionAlert>,
+    pub parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+pub struct CachedFile {
+    pub path: str,
+    pub kind: FileChangeKind,
+    pub is_dirty: bool,
+    pub base_content: Option<str>,
+    pub base_loaded: bool,
+    pub current_content: Option<str>,
+    pub parse_incomplete: Option<str>,
+    pub contract_changes: Vec<ContractChange>,
+    pub manifest_changes: Vec<ManifestKeyChange>,
+}
+
+pub struct CachedWorktree {
+    pub path: str,
+    pub canonical_path: str,
+    pub branch: str,
+    pub lane_name: str,
+    pub head_sha: str,
+    pub merge_base: str,
+    pub commits_ahead: bool,
+    pub alert_file_rel: str,
+    pub last_alert_sig: str,
+    pub files: Map<str, CachedFile>,
+}
+
+pub struct WatchState {
+    pub repo_path: str,
+    pub canonical_repo_path: str,
+    pub base_ref: str,
+    pub base_sha: str,
+    pub alerts_dir: str,
+    pub base_checkout_idx: Option<u64>,
+    pub worktrees: Vec<CachedWorktree>,
+    pub root_id_to_wt: Map<u32, u64>,
+    pub base_blob_cache: Map<str, Option<str>>,
+    pub pair_mb_cache: Map<str, str>,
+    pub pair_blob_cache: Map<str, str>,
+    pub cycle: u64,
+    pub total_secret_events_blocked: u64,
+    pub total_files_read: u64,
+    pub last_alerts: Vec<CollisionAlert>,
+    pub last_parse_incomplete: Vec<ParseIncompleteFile>,
+}
+
+priv fn now_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0u64
+    } else {
+        (ns / 1000000).to_u64()
+    }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == p.len() {
+        p.clone()
+    } else {
+        p[0..end].clone()
+    }
+}
+
+priv fn path_is_within(child: str, parent: str) -> bool {
+    let c = trim_trailing_slash(child)
+    let p = trim_trailing_slash(parent)
+    if c == p {
+        return true
+    }
+    c.starts_with(p) && c.len() > p.len() && c.byte(p.len()) == 47u8
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0..16 {
+        let nib = (v >> shift) & 15u64
+        out.push_byte(digits.byte(nib))
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn sanitize_lane_slug(lane: str, canonical_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let max_n = std.num.min(lane.len(), 28u64)
+    for i in 0..max_n {
+        let b = lane.byte(i)
+        if (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let slug = out.to_str() ?? "lane"
+    let clean_slug = if slug.is_empty() { "lane" } else { slug }
+    let h = std.hash.fnv1a(std.bytes.of_str(canonical_path).view_of())
+    let hex = hex_u64(h)
+    let short_hex = hex[0..10].clone()
+    "lanes/$clean_slug-$short_hex.json"
+}
+
+pub fn watch_ignore_patterns() -> Vec<str> {
+    [
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "target",
+        ".blood",
+        ".DS_Store",
+        "*.swp",
+        "*.swo",
+        "*~",
+        ".env",
+        ".env.*",
+        "*.env",
+        "*.pem",
+        "*.key",
+        "*.p12",
+        "*.pfx",
+        "*.jks",
+        "*.keystore",
+        "*.kdbx",
+        "*.secret",
+        "*.secrets",
+        "id_rsa",
+        "id_rsa.pub",
+        "id_ed25519",
+        "id_ed25519.pub",
+        "id_dsa",
+        "id_ecdsa",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        "credentials.json",
+        "secrets.json",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
+    ]
+}
+
+pub fn is_watch_ignored_rel(rel_path: str) -> bool {
+    if rel_path.is_empty() {
+        return true
+    }
+    if is_likely_binary_path(rel_path) || is_lockfile_path(rel_path) {
+        return true
+    }
+    let parts = rel_path.split("/")
+    for seg in parts {
+        if seg == ".git"
+            || seg == "node_modules"
+            || seg == ".venv"
+            || seg == "venv"
+            || seg == "__pycache__"
+            || seg == ".blood"
+            || seg == "target"
+            || seg == ".DS_Store"
+        {
+            return true
+        }
+    }
+    let last = parts[parts.len() - 1u64].clone()
+    if last.ends_with(".swp")
+        || last.ends_with(".swo")
+        || last.ends_with(".tmp")
+        || last.ends_with("~")
+        || last.starts_with(".#")
+        || last.starts_with("4913")
+    {
+        return true
+    }
+    false
+}
+
+priv fn match_event_to_worktree(worktrees: Vec<CachedWorktree>, ev_path: str) -> Option<(u64, str)> {
+    let clean = trim_trailing_slash(ev_path)
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+
+    for i in 0..worktrees.len() {
+        let cp = trim_trailing_slash(worktrees[i].canonical_path)
+        if clean.starts_with(cp) && clean.len() > cp.len() && clean.byte(cp.len()) == 47u8 {
+            if !found || cp.len() > best_len {
+                found = true
+                best_idx = i
+                best_len = cp.len()
+            }
+        }
+        let rp = trim_trailing_slash(worktrees[i].path)
+        if rp != cp && clean.starts_with(rp) && clean.len() > rp.len() && clean.byte(rp.len()) == 47u8 {
+            if !found || rp.len() > best_len {
+                found = true
+                best_idx = i
+                best_len = rp.len()
+            }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    let rel = clean[(best_len + 1u64)..clean.len()].clone()
+    if rel.is_empty() {
+        return .None
+    }
+    .Some((best_idx, move rel))
+}
+
+priv fn build_cached_file(
+    path: str,
+    kind: FileChangeKind,
+    is_dirty: bool,
+    base_content: Option<str>,
+    base_loaded: bool,
+    current_content: Option<str>,
+) -> CachedFile {
+    let pi_opt: Option<str> = match current_content {
+        .Some(cur_txt) => check_parse_incomplete(path, cur_txt),
+        .None => .None,
+    }
+    if pi_opt.is_some() {
+        return CachedFile {
+            path: path.clone(),
+            kind,
+            is_dirty,
+            base_content: base_content.clone(),
+            base_loaded,
+            current_content: current_content.clone(),
+            parse_incomplete: move pi_opt,
+            contract_changes: [],
+            manifest_changes: [],
+        }
+    }
+
+    let (c_diffs, m_diffs) = diff_file_contracts(path, base_content, current_content)
+    CachedFile {
+        path: path.clone(),
+        kind,
+        is_dirty,
+        base_content: base_content.clone(),
+        base_loaded,
+        current_content: current_content.clone(),
+        parse_incomplete: .None,
+        contract_changes: move c_diffs,
+        manifest_changes: move m_diffs,
+    }
+}
+
+priv fn write_atomic_str(path: str, content: str) needs { std.sys.Fs } fails { WatchError } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+    } catch {
+        e => fail WatchError.Io { message: "atomic write failed for '$path': $e" }
+    }
+}
+
+priv fn append_jsonl_line(path: str, line: str) needs { std.sys.Fs } fails { WatchError } {
+    let payload = "$line\n"
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        e => fail WatchError.Io { message: "open append failed for '$path': $e" }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of())
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res is .Err(e) {
+        fail WatchError.Io { message: "append write failed for '$path': $e" }
+    }
+    if close_res is .Err(e) {
+        fail WatchError.Io { message: "close failed for '$path': $e" }
+    }
+}
+
+priv fn lane_alert_signature(alerts: Vec<CollisionAlert>, incomplete: Vec<ParseIncompleteFile>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for a in alerts {
+        buf.push_str(a.kind)
+        buf.push_byte(124u8)
+        buf.push_str(a.lane_a)
+        buf.push_byte(58u8)
+        buf.push_str(a.file_a)
+        buf.push_byte(58u8)
+        buf.push_u64(a.line_a)
+        buf.push_byte(124u8)
+        buf.push_str(a.lane_b)
+        buf.push_byte(58u8)
+        buf.push_str(a.file_b)
+        buf.push_byte(58u8)
+        buf.push_u64(a.line_b)
+        buf.push_byte(124u8)
+        buf.push_str(a.change_a)
+        buf.push_byte(10u8)
+    }
+    for p in incomplete {
+        buf.push_str("PI|")
+        buf.push_str(p.lane)
+        buf.push_byte(58u8)
+        buf.push_str(p.file)
+        buf.push_byte(58u8)
+        buf.push_str(p.reason)
+        buf.push_byte(10u8)
+    }
+    let h = std.hash.fnv1a(buf.view_of())
+    hex_u64(h)
+}
+
+priv fn persist_watch_alerts(
+    mut state: WatchState,
+    event_name: str,
+    triggered_lane: str,
+    triggered_file: str,
+    files_reparsed: u64,
+    elapsed_ms: u64,
+    elapsed_us: u64,
+    force_write_lanes: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let lanes_dir = std.path.join(state.alerts_dir, "lanes")
+    try {
+        std.sys.Fs.make_dir_all(lanes_dir)?
+    } catch {
+        e => fail WatchError.Io { message: "failed to create alerts dir '$lanes_dir': $e" }
+    }
+
+    let ts_ms = now_wall_ms()
+    let index_entries: Vec<LaneIndexEntry> = Vec.with_capacity(state.worktrees.len())
+    let active_wt_count: u64 = 0u64
+
+    for wi in 0..state.worktrees.len() {
+        if state.worktrees[wi].files.len() > 0u64 {
+            active_wt_count = active_wt_count + 1u64
+        }
+        let lane = state.worktrees[wi].lane_name.clone()
+        let lane_alerts: Vec<CollisionAlert> = []
+        for al in state.last_alerts {
+            if al.lane_a == lane || al.lane_b == lane {
+                lane_alerts.push(al.clone())
+            }
+        }
+        let lane_pi: Vec<ParseIncompleteFile> = []
+        for pi in state.last_parse_incomplete {
+            if pi.lane == lane {
+                lane_pi.push(pi.clone())
+            }
+        }
+
+        let sig = lane_alert_signature(lane_alerts, lane_pi)
+        let should_write = force_write_lanes || sig != state.worktrees[wi].last_alert_sig
+        if should_write {
+            state.worktrees[wi].last_alert_sig = sig
+            let lane_file = LaneAlertFile {
+                version: version(),
+                repo: state.repo_path.clone(),
+                lane: lane.clone(),
+                branch: state.worktrees[wi].branch.clone(),
+                worktree: state.worktrees[wi].path.clone(),
+                canonical_worktree: state.worktrees[wi].canonical_path.clone(),
+                updated_at_ms: ts_ms,
+                cycle: state.cycle,
+                alerts: lane_alerts.clone(),
+                parse_incomplete: lane_pi.clone(),
+            }
+            let lane_abs = std.path.join(state.alerts_dir, state.worktrees[wi].alert_file_rel)
+            write_atomic_str(lane_abs, std.json.encode(lane_file))?
+        }
+
+        index_entries.push(LaneIndexEntry {
+            lane: move lane,
+            branch: state.worktrees[wi].branch.clone(),
+            worktree: state.worktrees[wi].path.clone(),
+            canonical_worktree: state.worktrees[wi].canonical_path.clone(),
+            file: state.worktrees[wi].alert_file_rel.clone(),
+            alert_count: lane_alerts.len(),
+            parse_incomplete_count: lane_pi.len(),
+        })
+    }
+
+    let summary = WatchSummaryFile {
+        version: version(),
+        repo: state.repo_path.clone(),
+        base: state.base_ref.clone(),
+        base_sha: state.base_sha.clone(),
+        updated_at_ms: ts_ms,
+        cycle: state.cycle,
+        active_worktrees: active_wt_count,
+        total_worktrees: state.worktrees.len(),
+        alerts: state.last_alerts.clone(),
+        parse_incomplete: state.last_parse_incomplete.clone(),
+    }
+    write_atomic_str(std.path.join(state.alerts_dir, "summary.json"), std.json.encode(summary))?
+
+    let idx = AlertsIndexFile {
+        version: version(),
+        repo: state.repo_path.clone(),
+        base: state.base_ref.clone(),
+        base_sha: state.base_sha.clone(),
+        updated_at_ms: ts_ms,
+        cycle: state.cycle,
+        total_alerts: state.last_alerts.len(),
+        parse_incomplete_count: state.last_parse_incomplete.len(),
+        lanes: move index_entries,
+    }
+    write_atomic_str(std.path.join(state.alerts_dir, "index.json"), std.json.encode(idx))?
+
+    let rec = WatchEventRecord {
+        event: event_name.clone(),
+        cycle: state.cycle,
+        timestamp_ms: ts_ms,
+        elapsed_ms,
+        elapsed_us,
+        triggered_lane: triggered_lane.clone(),
+        triggered_file: triggered_file.clone(),
+        files_reparsed,
+        alert_count: state.last_alerts.len(),
+        parse_incomplete_count: state.last_parse_incomplete.len(),
+        alerts: state.last_alerts.clone(),
+        parse_incomplete: state.last_parse_incomplete.clone(),
+    }
+    append_jsonl_line(std.path.join(state.alerts_dir, "events.jsonl"), std.json.encode(rec))?
+}
+
+priv fn recompute_watch_collisions(
+    mut state: WatchState,
+) -> (Vec<CollisionAlert>, Vec<ParseIncompleteFile>, u64) needs { std.sys.Process } {
+    let active_wts: Vec<WorktreeInfo> = []
+    let lane_contracts: Vec<LaneContracts> = []
+    let parse_incomplete: Vec<ParseIncompleteFile> = []
+    let incomplete_keys: Set<str> = Set.new()
+
+    for wi in 0..state.worktrees.len() {
+        if state.worktrees[wi].files.len() == 0u64 {
+            continue
+        }
+        let lane = state.worktrees[wi].lane_name.clone()
+        let wt_files: Vec<ChangedFile> = Vec.with_capacity(state.worktrees[wi].files.len())
+        let wt_changes: Vec<ContractChange> = []
+        let wt_manifests: Map<str, Vec<ManifestKeyChange>> = Map.new()
+        let dirty_count: u64 = 0u64
+
+        let keys_v = state.worktrees[wi].files.keys_view()
+        for k in keys_v {
+            if state.worktrees[wi].files.get_view(k) is .Some(cf) {
+                if cf.is_dirty {
+                    dirty_count = dirty_count + 1u64
+                }
+                wt_files.push(ChangedFile {
+                    path: cf.path.clone(),
+                    kind: cf.kind,
+                    is_dirty: cf.is_dirty,
+                    base_content: cf.base_content.clone(),
+                    current_content: cf.current_content.clone(),
+                })
+                if cf.parse_incomplete is .Some(reason) {
+                    incomplete_keys.insert("$lane:${cf.path}")
+                    parse_incomplete.push(ParseIncompleteFile {
+                        status: "parse_incomplete",
+                        lane: lane.clone(),
+                        file: cf.path.clone(),
+                        reason: reason.clone(),
+                    })
+                } else {
+                    for ch in cf.contract_changes.view_of() {
+                        wt_changes.push(ch.clone())
+                    }
+                    if !cf.manifest_changes.is_empty() {
+                        let m_copy: Vec<ManifestKeyChange> = Vec.with_capacity(cf.manifest_changes.len())
+                        for mc in cf.manifest_changes.view_of() {
+                            m_copy.push(mc.clone())
+                        }
+                        wt_manifests.insert(cf.path.clone(), move m_copy)
+                    }
+                }
+            }
+        }
+
+        active_wts.push(WorktreeInfo {
+            path: state.worktrees[wi].path.clone(),
+            branch: state.worktrees[wi].branch.clone(),
+            lane_name: move lane,
+            head_sha: state.worktrees[wi].head_sha.clone(),
+            merge_base: state.worktrees[wi].merge_base.clone(),
+            commits_ahead: state.worktrees[wi].commits_ahead,
+            dirty_count,
+            files: move wt_files,
+        })
+        lane_contracts.push(LaneContracts {
+            changes: move wt_changes,
+            manifest_by_file: move wt_manifests,
+        })
+    }
+
+    let n_active = active_wts.len()
+    let (alerts, _counts) = analyze_precomputed_collisions(
+        state.repo_path,
+        active_wts,
+        lane_contracts,
+        incomplete_keys,
+        mut state.pair_mb_cache,
+        mut state.pair_blob_cache,
+    )
+    (move alerts, move parse_incomplete, n_active)
+}
+
+priv fn validate_alerts_dir_outside_repo(
+    alerts_dir: str,
+    canonical_repo: str,
+    worktrees: Vec<CachedWorktree>,
+) needs { std.sys.Fs } fails { WatchError } {
+    if alerts_dir.trim().is_empty() {
+        fail WatchError.InvalidAlertsDir {
+            path: alerts_dir.clone(),
+            reason: "alerts directory path cannot be empty",
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(alerts_dir)?
+    } catch {
+        e => fail WatchError.InvalidAlertsDir {
+            path: alerts_dir.clone(),
+            reason: "cannot create alerts directory: $e",
+        }
+    }
+    let canon_alerts = std.sys.Fs.resolve(alerts_dir) ?? alerts_dir.clone()
+    if path_is_within(canon_alerts, canonical_repo) {
+        fail WatchError.InvalidAlertsDir {
+            path: alerts_dir.clone(),
+            reason: "alerts directory must live outside the target repository (read-only invariant)",
+        }
+    }
+    for wt in worktrees {
+        if path_is_within(canon_alerts, wt.canonical_path) {
+            fail WatchError.InvalidAlertsDir {
+                path: alerts_dir.clone(),
+                reason: "alerts directory must live outside target worktree '${wt.lane_name}'",
+            }
+        }
+    }
+}
+
+pub fn watch_state_init(
+    repo_path: str,
+    base_ref: str,
+    base_explicit: bool,
+    alerts_dir: str,
+) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let timer = std.time.Timer.start()
+    let disc = try {
+        discover_worktrees(repo_path, base_ref, base_explicit)?
+    } catch {
+        e => fail WatchError.Scan(e)
+    }
+
+    let canonical_repo = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
+
+    // Index initial active worktrees by lane_name for O(1) attachment onto all_worktrees
+    let active_by_lane: Map<str, u64> = Map.new()
+    for ai in 0..disc.active.len() {
+        active_by_lane.insert(disc.active[ai].lane_name.clone(), ai)
+    }
+
+    let cached_wts: Vec<CachedWorktree> = Vec.with_capacity(disc.all_worktrees.len())
+    let files_parsed: u64 = 0u64
+
+    for kw in disc.all_worktrees {
+        let f_map: Map<str, CachedFile> = Map.new()
+        if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
+            for cf in disc.active[ai].files {
+                let cfile = build_cached_file(
+                    cf.path,
+                    cf.kind,
+                    cf.is_dirty,
+                    cf.base_content,
+                    true,
+                    cf.current_content,
+                )
+                f_map.insert(cf.path.clone(), move cfile)
+                files_parsed = files_parsed + 1u64
+            }
+        }
+        let alert_rel = sanitize_lane_slug(kw.lane_name, kw.canonical_path)
+        cached_wts.push(CachedWorktree {
+            path: kw.path.clone(),
+            canonical_path: kw.canonical_path.clone(),
+            branch: kw.branch.clone(),
+            lane_name: kw.lane_name.clone(),
+            head_sha: kw.head_sha.clone(),
+            merge_base: kw.merge_base.clone(),
+            commits_ahead: kw.commits_ahead,
+            alert_file_rel: move alert_rel,
+            last_alert_sig: "",
+            files: move f_map,
+        })
+    }
+
+    validate_alerts_dir_outside_repo(alerts_dir, canonical_repo, cached_wts)?
+
+    let base_checkout_idx: Option<u64> = .None
+    for wi in 0..cached_wts.len() {
+        if cached_wts[wi].head_sha == disc.base_sha
+            && !cached_wts[wi].commits_ahead
+            && cached_wts[wi].files.len() == 0u64
+        {
+            base_checkout_idx = .Some(wi)
+            break
+        }
+    }
+
+    let state = WatchState {
+        repo_path: repo_path.clone(),
+        canonical_repo_path: move canonical_repo,
+        base_ref: disc.base_ref.clone(),
+        base_sha: disc.base_sha.clone(),
+        alerts_dir: alerts_dir.clone(),
+        base_checkout_idx,
+        worktrees: move cached_wts,
+        root_id_to_wt: Map.new(),
+        base_blob_cache: Map.new(),
+        pair_mb_cache: Map.new(),
+        pair_blob_cache: Map.new(),
+        cycle: 0u64,
+        total_secret_events_blocked: disc.secret_files_skipped,
+        total_files_read: files_parsed,
+        last_alerts: [],
+        last_parse_incomplete: [],
+    }
+
+    let (alerts, pi, active_count) = recompute_watch_collisions(mut state)
+    state.last_alerts = alerts.clone()
+    state.last_parse_incomplete = pi.clone()
+    let elapsed_ns = timer.elapsed_ns()
+    let elapsed_ms = elapsed_ns / 1000000u64
+    let elapsed_us = elapsed_ns / 1000u64
+
+    persist_watch_alerts(
+        mut state,
+        "snapshot",
+        "",
+        "",
+        files_parsed,
+        elapsed_ms,
+        elapsed_us,
+        true,
+    )?
+
+    let res = WatchCycleResult {
+        cycle: 0u64,
+        elapsed_ms,
+        elapsed_us,
+        files_reparsed: files_parsed,
+        events_received: 0u64,
+        events_ignored: 0u64,
+        secret_events_blocked: disc.secret_files_skipped,
+        active_worktrees: active_count,
+        alerts: move alerts,
+        parse_incomplete: move pi,
+    }
+    (move state, move res)
+}
+
+priv fn load_single_base_blob(
+    mut state: WatchState,
+    merge_base: str,
+    rel_path: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if merge_base.is_empty() || is_secret_fenced_path(rel_path) {
+        return .None
+    }
+    let spec = "$merge_base:$rel_path"
+    if state.base_blob_cache.get_view(spec) is .Some(cached) {
+        return cached.to_owned()
+    }
+
+    // Zero-fork fast path: when merge_base matches the clean base checkout and rel_path
+    // is clean in that checkout, read directly from disk in ~40 us instead of spawning git!
+    if merge_base == state.base_sha {
+        if state.base_checkout_idx is .Some(base_wi) {
+            if !state.worktrees[base_wi].files.contains(rel_path) {
+                let base_abs = std.path.join(state.worktrees[base_wi].path, rel_path)
+                let res_opt: Option<str> = if std.sys.Fs.exists(base_abs) ?? false {
+                    read_disk_text_safe(base_abs)
+                } else {
+                    .None
+                }
+                state.base_blob_cache.insert(move spec, res_opt.clone())
+                return res_opt
+            }
+        }
+    }
+
+    let blobs = fetch_git_blobs_batch(state.repo_path, [(merge_base.clone(), rel_path.clone())])
+    let res_opt: Option<str> = match blobs.get_view(spec) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    state.base_blob_cache.insert(move spec, res_opt.clone())
+    res_opt
+}
+
+priv fn update_single_file_in_cache(
+    mut state: WatchState,
+    wt_idx: u64,
+    rel_path: str,
+    ev_kind: watch.Kind,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    // Double-enforce secret fence before ANY stat/read/git operation
+    if is_secret_fenced_path(rel_path) {
+        state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+        return false
+    }
+
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let merge_base = state.worktrees[wt_idx].merge_base.clone()
+    let abs_path = std.path.join(wt_path, rel_path)
+
+    let exists_on_disk = if ev_kind is .Delete {
+        std.sys.Fs.exists(abs_path) ?? false
+    } else {
+        std.sys.Fs.exists(abs_path) ?? false
+    }
+
+    // Retrieve cached base content if already loaded (0 git commands on re-saves!)
+    let have_cached = false
+    let cached_base: Option<str> = .None
+    let cached_cur: Option<str> = .None
+    if state.worktrees[wt_idx].files.get_view(rel_path) is .Some(existing) {
+        have_cached = existing.base_loaded
+        cached_base = existing.base_content.clone()
+        cached_cur = existing.current_content.clone()
+    }
+
+    if !exists_on_disk {
+        let base_opt: Option<str> = if have_cached {
+            move cached_base
+        } else {
+            load_single_base_blob(mut state, merge_base, rel_path)
+        }
+        if base_opt.is_none() {
+            // Untracked/new file removed -> drop from changed map completely
+            let removed = state.worktrees[wt_idx].files.remove(rel_path)
+            return removed.is_some()
+        }
+        let updated = build_cached_file(
+            rel_path,
+            FileChangeKind.Deleted,
+            true,
+            base_opt,
+            true,
+            .None,
+        )
+        state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+        return true
+    }
+
+    // Ignore directory events without reading them as files
+    if (try std.sys.Fs.stat(abs_path)) is .Ok(st) {
+        if !(st.kind is std.sys.FileKind.File) {
+            return false
+        }
+    }
+
+    state.total_files_read = state.total_files_read + 1u64
+    let cur_opt = read_disk_text_safe(abs_path)
+
+    // Fast path: duplicate filesystem event with identical content -> skip re-parse!
+    if have_cached && cur_opt == cached_cur {
+        return false
+    }
+
+    let base_opt: Option<str> = if have_cached {
+        move cached_base
+    } else {
+        load_single_base_blob(mut state, merge_base, rel_path)
+    }
+
+    // If file was reverted back to exact merge_base content -> drop from changed map!
+    if base_opt.is_some() && cur_opt == base_opt {
+        let _removed = state.worktrees[wt_idx].files.remove(rel_path)
+        return true
+    }
+
+    let kind = if base_opt.is_some() {
+        FileChangeKind.Modified
+    } else {
+        FileChangeKind.Added
+    }
+
+    let updated = build_cached_file(
+        rel_path,
+        kind,
+        true,
+        base_opt,
+        true,
+        cur_opt,
+    )
+    state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+    true
+}
+
+// Incrementally apply a batch of filesystem events:
+//   - STRICT secret fence checked first (0 reads, 0 git calls, 0 logs)
+//   - Re-parses ONLY the changed worktree + changed file(s)
+//   - Syntax-clean debounce: half-saved `parse_incomplete` files record diagnostic quietly without false SEMANTIC_BREAK spam
+//   - Atomically updates ONLY affected per-worktree alert files + summary/index + JSONL stream
+pub fn watch_state_apply_events(
+    mut state: WatchState,
+    events: Vec<watch.Event>,
+) -> WatchCycleResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let timer = std.time.Timer.start()
+    let events_received = events.len()
+    let events_ignored: u64 = 0u64
+    let secret_blocked: u64 = 0u64
+    let files_reparsed: u64 = 0u64
+    let first_lane = ""
+    let first_file = ""
+
+    // Deduplicate (wt_idx, rel_path) within a single batch keeping last kind
+    let dedup_keys: Vec<(u64, str, watch.Kind)> = []
+    let seen_idx: Map<str, u64> = Map.new()
+
+    for ev in events {
+        // STRICT SECRET FENCE FIRST: never read, stat, git-inspect, or log secret paths!
+        if is_secret_fenced_path(ev.path) {
+            secret_blocked = secret_blocked + 1u64
+            state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+            continue
+        }
+
+        let matched = match_event_to_worktree(state.worktrees, ev.path)
+        let (wt_idx, rel_path) = match move matched {
+            .Some(pair) => move pair,
+            .None => {
+                events_ignored = events_ignored + 1u64
+                continue
+            },
+        }
+
+        if is_secret_fenced_path(rel_path) {
+            secret_blocked = secret_blocked + 1u64
+            state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+            continue
+        }
+
+        if is_watch_ignored_rel(rel_path) {
+            events_ignored = events_ignored + 1u64
+            continue
+        }
+
+        let dk = "$wt_idx:$rel_path"
+        match seen_idx.get_view(dk) {
+            .Some(pos) => {
+                dedup_keys[pos] = (wt_idx, move rel_path, ev.kind)
+            },
+            .None => {
+                let pos = dedup_keys.len()
+                seen_idx.insert(move dk, pos)
+                dedup_keys.push((wt_idx, move rel_path, ev.kind))
+            },
+        }
+    }
+
+    for item in dedup_keys {
+        let changed = update_single_file_in_cache(mut state, item.0, item.1, item.2)
+        if changed {
+            files_reparsed = files_reparsed + 1u64
+            if first_lane.is_empty() {
+                first_lane = state.worktrees[item.0].lane_name.clone()
+                first_file = item.1.clone()
+            }
+        }
+    }
+
+    // If every event in the batch was secret-fenced, ignored, or a no-op duplicate: zero work & zero leaks!
+    if files_reparsed == 0u64 {
+        let elapsed_ns = timer.elapsed_ns()
+        let active_count: u64 = 0u64
+        for wt in state.worktrees {
+            if wt.files.len() > 0u64 {
+                active_count = active_count + 1u64
+            }
+        }
+        return WatchCycleResult {
+            cycle: state.cycle,
+            elapsed_ms: elapsed_ns / 1000000u64,
+            elapsed_us: elapsed_ns / 1000u64,
+            files_reparsed: 0u64,
+            events_received,
+            events_ignored,
+            secret_events_blocked: secret_blocked,
+            active_worktrees: active_count,
+            alerts: state.last_alerts.clone(),
+            parse_incomplete: state.last_parse_incomplete.clone(),
+        }
+    }
+
+    state.cycle = state.cycle + 1u64
+    let prev_alert_count = state.last_alerts.len()
+    let prev_pi_count = state.last_parse_incomplete.len()
+    let (alerts, pi, active_count) = recompute_watch_collisions(mut state)
+    state.last_alerts = alerts.clone()
+    state.last_parse_incomplete = pi.clone()
+
+    let event_name = if !pi.is_empty() && alerts.is_empty() {
+        "parse_incomplete"
+    } else if alerts.is_empty() && pi.is_empty() && (prev_alert_count > 0u64 || prev_pi_count > 0u64) {
+        "alerts_cleared"
+    } else if !alerts.is_empty() {
+        "alerts_updated"
+    } else {
+        "recheck"
+    }
+
+    let elapsed_ns = timer.elapsed_ns()
+    let elapsed_ms = elapsed_ns / 1000000u64
+    let elapsed_us = elapsed_ns / 1000u64
+
+    persist_watch_alerts(
+        mut state,
+        event_name,
+        first_lane,
+        first_file,
+        files_reparsed,
+        elapsed_ms,
+        elapsed_us,
+        false,
+    )?
+
+    WatchCycleResult {
+        cycle: state.cycle,
+        elapsed_ms,
+        elapsed_us,
+        files_reparsed,
+        events_received,
+        events_ignored,
+        secret_events_blocked: secret_blocked,
+        active_worktrees: active_count,
+        alerts: move alerts,
+        parse_incomplete: move pi,
+    }
+}
+
+priv fn rescan_overflowed_worktree(
+    mut state: WatchState,
+    wt_idx: u64,
+) needs { std.sys.Process, std.sys.Fs } {
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let mb = state.worktrees[wt_idx].merge_base.clone()
+    let ahead = state.worktrees[wt_idx].commits_ahead
+    let (files, secret_skipped) = discover_single_worktree_files(state.repo_path, wt_path, mb, ahead)
+    state.total_secret_events_blocked = state.total_secret_events_blocked + secret_skipped
+    let new_map: Map<str, CachedFile> = Map.new()
+    for cf in move files {
+        let cfile = build_cached_file(
+            cf.path,
+            cf.kind,
+            cf.is_dirty,
+            cf.base_content,
+            true,
+            cf.current_content,
+        )
+        new_map.insert(cf.path.clone(), move cfile)
+    }
+    state.worktrees[wt_idx].files = move new_map
+}
+
+pub fn format_steering_alert_line(a: CollisionAlert) -> str {
+    if a.kind == "TEXT_CONFLICT" {
+        "[TEXT_CONFLICT] ${a.file_a}:${a.line_a} (${a.lane_a}) <-> ${a.file_b}:${a.line_b} (${a.lane_b}) | ${a.change_a}"
+    } else if a.kind == "MANIFEST_CONTENTION" {
+        "[MANIFEST_CONTENTION] ${a.file_a}:${a.line_a} (${a.lane_a}: ${a.change_a}) <-> ${a.lane_b} (${a.reference_b})"
+    } else {
+        "[${a.kind}] ${a.lane_a} ${a.file_a}:${a.line_a} (${a.change_a}) -> ${a.lane_b} ${a.file_b}:${a.line_b} (${a.reference_b})"
+    }
+}
+
+pub fn format_watch_cycle_line(res: WatchCycleResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(
+        "bdiff-live watch  cycle=${res.cycle}  reparsed=${res.files_reparsed}  active=${res.active_worktrees}  alerts=${res.alerts.len()}  parse_incomplete=${res.parse_incomplete.len()}  ${res.elapsed_ms} ms (${res.elapsed_us} us)\n"
+    )
+    for a in res.alerts {
+        out.push_str("  ")
+        out.push_str(format_steering_alert_line(a))
+        out.push_byte(10u8)
+    }
+    for p in res.parse_incomplete {
+        out.push_str("  [parse_incomplete] ${p.lane} ${p.file}: ${p.reason}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn run_watch_daemon(
+    opts: WatchOptions,
+) -> WatchRunSummary needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let (state, init_res) = watch_state_init(
+        opts.repo_path,
+        opts.base_ref,
+        opts.base_explicit,
+        opts.alerts_dir,
+    )?
+
+    if opts.json_mode {
+        let line = std.json.encode(init_res)
+        let _w = try std.sys.Stdio.write_out("$line\n")
+    } else {
+        let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(init_res))
+    }
+
+    if opts.once {
+        return WatchRunSummary {
+            version: version(),
+            repo: state.repo_path.clone(),
+            base: state.base_ref.clone(),
+            alerts_dir: state.alerts_dir.clone(),
+            total_worktrees: state.worktrees.len(),
+            active_worktrees: init_res.active_worktrees,
+            cycles_completed: 0u64,
+            initial_elapsed_ms: init_res.elapsed_ms,
+            last_cycle_elapsed_ms: init_res.elapsed_ms,
+            last_cycle_elapsed_us: init_res.elapsed_us,
+            total_secret_events_blocked: state.total_secret_events_blocked,
+            alert_count: state.last_alerts.len(),
+            parse_incomplete_count: state.last_parse_incomplete.len(),
+        }
+    }
+
+    let cfg = watch.Config {
+        ignore: watch_ignore_patterns(),
+        coalesce_ms: opts.debounce_ms,
+        gitignore: true,
+    }
+    let watcher = try {
+        watch.Watch.open(move cfg)?
+    } catch {
+        e => fail WatchError.Io { message: "failed to open filesystem watcher: $e" }
+    }
+
+    for wi in 0..state.worktrees.len() {
+        let root_path = state.worktrees[wi].canonical_path.clone()
+        if watcher.attach(root_path) is .Some(rid) {
+            state.root_id_to_wt.insert(rid, wi)
+        }
+    }
+
+    let cycles_completed: u64 = 0u64
+    let last_ms = init_res.elapsed_ms
+    let last_us = init_res.elapsed_us
+    let last_active = init_res.active_worktrees
+    let deadline_timer = std.time.Timer.start()
+    let loop_err: Option<WatchError> = .None
+
+    while true {
+        if opts.max_cycles > 0u64 && cycles_completed >= opts.max_cycles {
+            break
+        }
+        let wait_ms: u64 = if opts.timeout_ms > 0u64 {
+            let spent = deadline_timer.elapsed_ms()
+            if spent >= opts.timeout_ms {
+                break
+            }
+            let rem = opts.timeout_ms - spent
+            std.num.min(rem, 500u64)
+        } else {
+            500u64
+        }
+
+        let batch: Vec<watch.Event> = []
+        let nb_res = try watcher.next_batch(mut batch, wait_ms)
+        if nb_res is .Err(e) {
+            loop_err = .Some(WatchError.Io { message: "watcher poll failed: $e" })
+            break
+        }
+
+        let ovs: Vec<watch.Overflow> = []
+        let n_ov = watcher.take_overflow(mut ovs)
+        if n_ov > 0u64 {
+            let ov_timer = std.time.Timer.start()
+            for ov in ovs {
+                if state.root_id_to_wt.get_view(ov.root_id) is .Some(wi) {
+                    rescan_overflowed_worktree(mut state, wi)
+                }
+            }
+            state.cycle = state.cycle + 1u64
+            let (alerts, pi, act) = recompute_watch_collisions(mut state)
+            state.last_alerts = alerts
+            state.last_parse_incomplete = pi
+            let ov_ns = ov_timer.elapsed_ns()
+            let p_res = try persist_watch_alerts(
+                mut state,
+                "overflow_rescan",
+                "",
+                "",
+                n_ov,
+                ov_ns / 1000000u64,
+                ov_ns / 1000u64,
+                false,
+            )
+            if p_res is .Err(e) {
+                loop_err = .Some(move e)
+                break
+            }
+            last_active = act
+        }
+
+        if !batch.is_empty() {
+            let apply_res = try watch_state_apply_events(mut state, batch)
+            match move apply_res {
+                .Ok(cyc) => {
+                    if cyc.files_reparsed > 0u64 {
+                        cycles_completed = cycles_completed + 1u64
+                        last_ms = cyc.elapsed_ms
+                        last_us = cyc.elapsed_us
+                        last_active = cyc.active_worktrees
+                        if opts.json_mode {
+                            let line = std.json.encode(cyc)
+                            let _w = try std.sys.Stdio.write_out("$line\n")
+                        } else {
+                            let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(cyc))
+                        }
+                    }
+                },
+                .Err(e) => {
+                    loop_err = .Some(move e)
+                    break
+                },
+            }
+        }
+    }
+
+    watcher.close()
+    if loop_err is .Some(err) {
+        fail err
+    }
+
+    WatchRunSummary {
+        version: version(),
+        repo: state.repo_path.clone(),
+        base: state.base_ref.clone(),
+        alerts_dir: state.alerts_dir.clone(),
+        total_worktrees: state.worktrees.len(),
+        active_worktrees: last_active,
+        cycles_completed,
+        initial_elapsed_ms: init_res.elapsed_ms,
+        last_cycle_elapsed_ms: last_ms,
+        last_cycle_elapsed_us: last_us,
+        total_secret_events_blocked: state.total_secret_events_blocked,
+        alert_count: state.last_alerts.len(),
+        parse_incomplete_count: state.last_parse_incomplete.len(),
+    }
+}
+
+// ---- Ultra-fast (<1 ms) Non-Blocking Alert Reader (`bdiff-live alerts`) ----
+
+pub fn query_alerts(
+    alerts_dir: str,
+    filter_worktree: str,
+    filter_branch: str,
+) -> AlertsQueryResult needs { std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let timer = std.time.Timer.start()
+    let index_path = std.path.join(alerts_dir, "index.json")
+    let index_txt = try {
+        std.sys.Fs.read_text(index_path)?
+    } catch {
+        std.sys.IoError { .. } => fail WatchError.Io { message: "failed to read alerts index '$index_path'" },
+        std.Malformed { .. } => fail WatchError.Io { message: "invalid UTF-8 in alerts index '$index_path'" },
+    }
+    let idx = try {
+        std.json.decode<AlertsIndexFile>(index_txt)?
+    } catch {
+        e => fail WatchError.Io { message: "malformed alerts index '$index_path': $e" }
+    }
+
+    let has_wt = !filter_worktree.is_empty()
+    let has_br = !filter_branch.is_empty()
+
+    // Coordinator view (no lane filter): read single summary.json
+    if !has_wt && !has_br {
+        if idx.total_alerts == 0u64 && idx.parse_incomplete_count == 0u64 {
+            return AlertsQueryResult {
+                version: version(),
+                alerts_dir: alerts_dir.clone(),
+                filter_worktree: "",
+                filter_branch: "",
+                matched_lane: "",
+                updated_at_ms: idx.updated_at_ms,
+                cycle: idx.cycle,
+                elapsed_us: timer.elapsed_ns() / 1000u64,
+                alerts: [],
+                parse_incomplete: [],
+            }
+        }
+        let sum_path = std.path.join(alerts_dir, "summary.json")
+        let sum_txt = try {
+            std.sys.Fs.read_text(sum_path)?
+        } catch {
+            std.sys.IoError { .. } => fail WatchError.Io { message: "failed to read summary '$sum_path'" },
+            std.Malformed { .. } => fail WatchError.Io { message: "invalid UTF-8 in summary '$sum_path'" },
+        }
+        let summary = try {
+            std.json.decode<WatchSummaryFile>(sum_txt)?
+        } catch {
+            e => fail WatchError.Io { message: "malformed summary '$sum_path': $e" }
+        }
+        return AlertsQueryResult {
+            version: version(),
+            alerts_dir: alerts_dir.clone(),
+            filter_worktree: "",
+            filter_branch: "",
+            matched_lane: "",
+            updated_at_ms: summary.updated_at_ms,
+            cycle: summary.cycle,
+            elapsed_us: timer.elapsed_ns() / 1000u64,
+            alerts: move summary.alerts,
+            parse_incomplete: move summary.parse_incomplete,
+        }
+    }
+
+    let norm_wt = if has_wt { trim_trailing_slash(filter_worktree) } else { "" }
+    let resolved_wt = if has_wt {
+        trim_trailing_slash(std.sys.Fs.resolve(filter_worktree) ?? norm_wt.clone())
+    } else {
+        ""
+    }
+
+    for entry in idx.lanes {
+        let wt_ok = if has_wt {
+            let ew = trim_trailing_slash(entry.worktree)
+            let ec = trim_trailing_slash(entry.canonical_worktree)
+            ew == norm_wt || ec == norm_wt || ec == resolved_wt || ew == resolved_wt
+        } else {
+            true
+        }
+        let br_ok = if has_br {
+            entry.branch == filter_branch || entry.lane == filter_branch
+        } else {
+            true
+        }
+
+        if wt_ok && br_ok {
+            // Fast path: 0 alerts & 0 parse_incomplete -> avoid reading lane JSON at all!
+            if entry.alert_count == 0u64 && entry.parse_incomplete_count == 0u64 {
+                return AlertsQueryResult {
+                    version: version(),
+                    alerts_dir: alerts_dir.clone(),
+                    filter_worktree: filter_worktree.clone(),
+                    filter_branch: filter_branch.clone(),
+                    matched_lane: entry.lane.clone(),
+                    updated_at_ms: idx.updated_at_ms,
+                    cycle: idx.cycle,
+                    elapsed_us: timer.elapsed_ns() / 1000u64,
+                    alerts: [],
+                    parse_incomplete: [],
+                }
+            }
+            let lane_path = std.path.join(alerts_dir, entry.file)
+            let lane_txt = try {
+                std.sys.Fs.read_text(lane_path)?
+            } catch {
+                std.sys.IoError { .. } => fail WatchError.Io { message: "failed to read lane alerts '$lane_path'" },
+                std.Malformed { .. } => fail WatchError.Io { message: "invalid UTF-8 in lane alerts '$lane_path'" },
+            }
+            let lf = try {
+                std.json.decode<LaneAlertFile>(lane_txt)?
+            } catch {
+                e => fail WatchError.Io { message: "malformed lane alerts '$lane_path': $e" }
+            }
+            return AlertsQueryResult {
+                version: version(),
+                alerts_dir: alerts_dir.clone(),
+                filter_worktree: filter_worktree.clone(),
+                filter_branch: filter_branch.clone(),
+                matched_lane: lf.lane.clone(),
+                updated_at_ms: lf.updated_at_ms,
+                cycle: lf.cycle,
+                elapsed_us: timer.elapsed_ns() / 1000u64,
+                alerts: move lf.alerts,
+                parse_incomplete: move lf.parse_incomplete,
+            }
+        }
+    }
+
+    AlertsQueryResult {
+        version: version(),
+        alerts_dir: alerts_dir.clone(),
+        filter_worktree: filter_worktree.clone(),
+        filter_branch: filter_branch.clone(),
+        matched_lane: "",
+        updated_at_ms: idx.updated_at_ms,
+        cycle: idx.cycle,
+        elapsed_us: timer.elapsed_ns() / 1000u64,
+        alerts: [],
+        parse_incomplete: [],
+    }
+}
+
+pub fn format_alerts_text(res: AlertsQueryResult) -> str {
+    if res.alerts.is_empty() && res.parse_incomplete.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for a in res.alerts {
+        out.push_str(format_steering_alert_line(a))
+        out.push_byte(10u8)
+    }
+    for p in res.parse_incomplete {
+        out.push_str("[parse_incomplete] ${p.lane} ${p.file}: ${p.reason}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_alerts_json(res: AlertsQueryResult) -> str {
+    let body = std.json.encode_pretty(res)
+    "$body\n"
+}

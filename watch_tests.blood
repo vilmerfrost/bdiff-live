@@ -1,0 +1,361 @@
+namespace bdiff_live
+
+priv fn wt_git_ok(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn wt_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn wt_init_repo(root: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = wt_git_ok(root, ["init", "-b", "main"])?
+    let _2 = wt_git_ok(root, ["config", "user.name", "Watch Test Bot"])?
+    let _3 = wt_git_ok(root, ["config", "user.email", "watch-test@example.com"])?
+    let _4 = wt_git_ok(root, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn wt_commit(cwd: str, msg: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = wt_git_ok(cwd, ["add", "-A"])?
+    let _2 = wt_git_ok(cwd, ["commit", "-m", msg.clone()])?
+}
+
+priv fn wt_add(repo: str, wt_path: str, branch: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = wt_git_ok(repo, ["worktree", "add", "-b", branch.clone(), wt_path.clone(), "main"])?
+}
+
+priv fn assert_no_secret_in_alerts_dir(alerts_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files_to_check: Vec<str> = [
+        std.path.join(alerts_dir, "index.json"),
+        std.path.join(alerts_dir, "summary.json"),
+        std.path.join(alerts_dir, "events.jsonl"),
+    ]
+    let lanes_dir = std.path.join(alerts_dir, "lanes")
+    if (std.sys.Fs.exists(lanes_dir) ?? false) {
+        let entries = std.sys.Fs.list(lanes_dir)?
+        for ent in entries {
+            if ent.kind is std.sys.FileKind.File {
+                files_to_check.push(std.path.join(lanes_dir, ent.name))
+            }
+        }
+    }
+    for p in files_to_check {
+        let txt = std.sys.Fs.read_text(p)?
+        assert(!txt.contains("CANARY_WATCH_"))
+        assert(!txt.contains(".env"))
+        assert(!txt.contains("id_rsa"))
+        assert(!txt.contains("secret.pem"))
+        assert(!txt.contains("priv.key"))
+    }
+}
+
+test "watch_incremental_lifecycle_debounce_clear_secret_fence_and_alerts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_e2e_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-lane-a")?
+        let wt_b = tmp.join("wt-lane-b")?
+        let alerts_dir = tmp.join("alerts-out")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        let base_a = "def compute_total(amount, tax_rate):\n    return amount * (1 + tax_rate)\n"
+        let base_b = "from file_a import compute_total\n\ndef checkout():\n    return 0\n"
+        wt_write(std.path.join(repo, "file_a.py"), base_a)?
+        wt_write(std.path.join(repo, "file_b.py"), base_b)?
+        wt_commit(repo, "initial")?
+
+        wt_add(repo, wt_a, "lane/a")?
+        wt_add(repo, wt_b, "lane/b")?
+
+        // Lane B has a dirty file calling compute_total(100, 0.25)
+        wt_write(
+            std.path.join(wt_b, "file_b.py"),
+            "from file_a import compute_total\n\ndef checkout():\n    return compute_total(100, 0.25)\n",
+        )?
+
+        // Snapshot target repo HEAD before watcher starts (read-only verification)
+        let head_main_before = wt_git_ok(repo, ["rev-parse", "HEAD"])?
+        let head_a_before = wt_git_ok(wt_a, ["rev-parse", "HEAD"])?
+        let head_b_before = wt_git_ok(wt_b, ["rev-parse", "HEAD"])?
+
+        // Start watcher state (initial snapshot -> 0 alerts)
+        let (state, init_res) = watch_state_init(repo, "main", true, alerts_dir)?
+        assert(init_res.alerts.is_empty())
+        assert(init_res.parse_incomplete.is_empty())
+
+        // 1. Edit file_a.py in Lane A to break arity called by Lane B
+        let file_a_abs = std.path.join(wt_a, "file_a.py")
+        wt_write(
+            file_a_abs,
+            "def compute_total(amount, tax_rate, currency):\n    return (amount * (1 + tax_rate), currency)\n",
+        )?
+
+        let ev_break: Vec<watch.Event> = [
+            watch.Event { path: file_a_abs.clone(), kind: watch.Kind.Update },
+        ]
+        let r1 = watch_state_apply_events(mut state, ev_break)?
+        assert(r1.files_reparsed == 1u64)
+        assert(r1.elapsed_ms < 20u64)
+        assert(r1.alerts.len() == 1u64)
+        assert(r1.alerts[0].kind == "SEMANTIC_BREAK")
+        assert(r1.alerts[0].lane_a == "lane/a")
+        assert(r1.alerts[0].file_a == "file_a.py")
+        assert(r1.alerts[0].lane_b == "lane/b")
+        assert(r1.alerts[0].file_b == "file_b.py")
+
+        // Verify bdiff-live alerts reads Lane B's alert in <2 ms (both by --branch and --worktree)
+        let q_branch = query_alerts(alerts_dir, "", "lane/b")?
+        assert(q_branch.elapsed_us < 2000u64)
+        assert(q_branch.matched_lane == "lane/b")
+        assert(q_branch.alerts.len() == 1u64)
+        assert(q_branch.alerts[0].kind == "SEMANTIC_BREAK")
+        let line_txt = format_alerts_text(q_branch)
+        assert(line_txt.contains("[SEMANTIC_BREAK]"))
+        assert(line_txt.contains("file_a.py"))
+        assert(line_txt.contains("file_b.py"))
+
+        let q_wt = query_alerts(alerts_dir, wt_b, "")?
+        assert(q_wt.elapsed_us < 2000u64)
+        assert(q_wt.matched_lane == "lane/b")
+        assert(q_wt.alerts.len() == 1u64)
+
+        // 2. Edit file_a.py with half-saved broken syntax -> parse_incomplete recorded, ZERO false SEMANTIC_BREAK spam
+        wt_write(
+            file_a_abs,
+            "def compute_total(amount, tax_rate:\n    msg = \"half-typed\n    return {\n",
+        )?
+        let ev_broken: Vec<watch.Event> = [
+            watch.Event { path: file_a_abs.clone(), kind: watch.Kind.Update },
+        ]
+        let r2 = watch_state_apply_events(mut state, ev_broken)?
+        assert(r2.files_reparsed == 1u64)
+        assert(r2.elapsed_ms < 20u64)
+        assert(r2.alerts.is_empty())
+        assert(r2.parse_incomplete.len() == 1u64)
+        assert(r2.parse_incomplete[0].status == "parse_incomplete")
+        assert(r2.parse_incomplete[0].lane == "lane/a")
+        assert(r2.parse_incomplete[0].file == "file_a.py")
+
+        let q_b_during_broken = query_alerts(alerts_dir, "", "lane/b")?
+        assert(q_b_during_broken.elapsed_us < 2000u64)
+        assert(q_b_during_broken.alerts.is_empty())
+
+        let q_a_during_broken = query_alerts(alerts_dir, "", "lane/a")?
+        assert(q_a_during_broken.alerts.is_empty())
+        assert(q_a_during_broken.parse_incomplete.len() == 1u64)
+
+        // 3. Fix file_a.py back -> alert and parse_incomplete clear cleanly
+        wt_write(file_a_abs, base_a)?
+        let ev_fixed: Vec<watch.Event> = [
+            watch.Event { path: file_a_abs.clone(), kind: watch.Kind.Update },
+        ]
+        let r3 = watch_state_apply_events(mut state, ev_fixed)?
+        assert(r3.files_reparsed == 1u64)
+        assert(r3.elapsed_ms < 20u64)
+        assert(r3.alerts.is_empty())
+        assert(r3.parse_incomplete.is_empty())
+
+        let q_b_cleared = query_alerts(alerts_dir, wt_b, "")?
+        assert(q_b_cleared.elapsed_us < 2000u64)
+        assert(q_b_cleared.alerts.is_empty())
+        assert(q_b_cleared.parse_incomplete.is_empty())
+        assert(format_alerts_text(q_b_cleared).is_empty())
+
+        // 4. Write secret-fenced files in Lane A -> ZERO reads and ZERO leaks in alerts
+        let env_path = std.path.join(wt_a, ".env")
+        let env_local = std.path.join(wt_a, ".env.local")
+        let rsa_path = std.path.join(wt_a, "id_rsa")
+        let pem_path = std.path.join(wt_a, "secret.pem")
+        let key_path = std.path.join(wt_a, "priv.key")
+        wt_write(env_path, "API_TOKEN=CANARY_WATCH_ENV_001\n")?
+        wt_write(env_local, "DB_PASS=CANARY_WATCH_ENV_002\n")?
+        wt_write(rsa_path, "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_WATCH_RSA_003\n")?
+        wt_write(pem_path, "-----BEGIN PRIVATE KEY-----\nCANARY_WATCH_PEM_004\n")?
+        wt_write(key_path, "CANARY_WATCH_KEY_005\n")?
+
+        let reads_before_secrets = state.total_files_read
+        let ev_secrets: Vec<watch.Event> = [
+            watch.Event { path: env_path, kind: watch.Kind.Create },
+            watch.Event { path: env_local, kind: watch.Kind.Create },
+            watch.Event { path: rsa_path, kind: watch.Kind.Create },
+            watch.Event { path: pem_path, kind: watch.Kind.Create },
+            watch.Event { path: key_path, kind: watch.Kind.Create },
+        ]
+        let r4 = watch_state_apply_events(mut state, ev_secrets)?
+        assert(state.total_files_read == reads_before_secrets)
+        assert(r4.files_reparsed == 0u64)
+        assert(r4.secret_events_blocked == 5u64)
+        assert(r4.alerts.is_empty())
+        assert_no_secret_in_alerts_dir(alerts_dir)?
+
+        // Verify JSONL event stream recorded lifecycle events cleanly
+        let jsonl = std.sys.Fs.read_text(std.path.join(alerts_dir, "events.jsonl"))?
+        let jsonl_lines = jsonl.lines()
+        assert(jsonl_lines.len() >= 4u64)
+        assert(jsonl.contains("\"alerts_updated\""))
+        assert(jsonl.contains("\"parse_incomplete\""))
+        assert(jsonl.contains("\"alerts_cleared\""))
+
+        // Verify strict read-only invariant on target repo & worktrees
+        assert(wt_git_ok(repo, ["rev-parse", "HEAD"])? == head_main_before)
+        assert(wt_git_ok(wt_a, ["rev-parse", "HEAD"])? == head_a_before)
+        assert(wt_git_ok(wt_b, ["rev-parse", "HEAD"])? == head_b_before)
+        assert(!(std.sys.Fs.exists(std.path.join(repo, ".git/index.lock")) ?? false))
+    }
+}
+
+test "watch_rejects_alerts_dir_inside_target_repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_ro_guard_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "app.py"), "x = 1\n")?
+        wt_commit(repo, "init")?
+
+        let bad_alerts = std.path.join(repo, ".alerts-inside")
+        let init_res = try watch_state_init(repo, "main", true, bad_alerts)
+        match move init_res {
+            .Err(WatchError.InvalidAlertsDir { .. }) => (),
+            _ => assert(false),
+        }
+    }
+}
+
+test "watch_live_fsevents_kernel_event_and_alerts_query" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_live_fs_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "calc.py"), "def add_tax(price, rate):\n    return price * (1 + rate)\n")?
+        wt_write(std.path.join(repo, "order.py"), "from calc import add_tax\n\ndef total():\n    return 0\n")?
+        wt_commit(repo, "init")?
+
+        wt_add(repo, wt_a, "lane/calc")?
+        wt_add(repo, wt_b, "lane/order")?
+
+        wt_write(
+            std.path.join(wt_b, "order.py"),
+            "from calc import add_tax\n\ndef total():\n    return add_tax(50, 0.1)\n",
+        )?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
+
+        let cfg = watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: true,
+        }
+        let watcher = watch.Watch.open(move cfg)?
+        defer { watch.Watch.close(move watcher) }
+        for wt in state.worktrees {
+            let _rid = watcher.attach(wt.canonical_path)
+        }
+
+        // Write BOTH a secret file (.env) and a breaking edit to calc.py on disk
+        wt_write(std.path.join(wt_a, ".env"), "TOKEN=CANARY_WATCH_LIVE_999\n")?
+        wt_write(
+            std.path.join(wt_a, "calc.py"),
+            "def add_tax(price, rate, region):\n    return (price * (1 + rate), region)\n",
+        )?
+
+        // Receive real OS filesystem events via pkg/watch (FSEvents/inotify)
+        let got_alert = false
+        let recheck_ms: u64 = 999u64
+        let attempts: u64 = 0u64
+        while attempts < 8u64 && !got_alert {
+            let batch: Vec<watch.Event> = []
+            let n = watcher.next_batch(mut batch, 500u64)?
+            if n > 0u64 {
+                // Verify secret-fenced .env is NEVER emitted by watcher
+                for ev in batch {
+                    assert(!is_secret_fenced_path(ev.path))
+                }
+                let cyc = watch_state_apply_events(mut state, batch)?
+                if cyc.alerts.len() == 1u64 {
+                    got_alert = true
+                    recheck_ms = cyc.elapsed_ms
+                }
+            }
+            attempts = attempts + 1u64
+        }
+
+        assert(got_alert)
+        assert(recheck_ms < 20u64)
+
+        // Verify alerts query for Lane B succeeds in <2 ms and JSON round-trips cleanly
+        let q = query_alerts(alerts_dir, "", "lane/order")?
+        assert(q.elapsed_us < 2000u64)
+        assert(q.alerts.len() == 1u64)
+        assert(q.alerts[0].kind == "SEMANTIC_BREAK")
+        let encoded = format_alerts_json(q)
+        let decoded = std.json.decode<AlertsQueryResult>(encoded)?
+        assert(decoded.alerts.len() == 1u64)
+        assert(decoded.matched_lane == "lane/order")
+        assert_no_secret_in_alerts_dir(alerts_dir)?
+    }
+}
+
+test "watch_daemon_once_mode_populates_alerts_dir" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_once_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        let alerts_dir = tmp.join("alerts-once")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "api.py"), "def fetch(x):\n    return x\n")?
+        wt_write(std.path.join(repo, "use.py"), "from api import fetch\n\ndef go():\n    return 0\n")?
+        wt_commit(repo, "init")?
+
+        wt_add(repo, wt_a, "lane/api")?
+        wt_add(repo, wt_b, "lane/use")?
+
+        wt_write(std.path.join(wt_a, "api.py"), "def fetch(x, y):\n    return x + y\n")?
+        wt_write(std.path.join(wt_b, "use.py"), "from api import fetch\n\ndef go():\n    return fetch(1)\n")?
+
+        let opts = WatchOptions {
+            repo_path: repo,
+            base_ref: "main",
+            base_explicit: true,
+            alerts_dir: alerts_dir.clone(),
+            debounce_ms: 100u64,
+            once: true,
+            max_cycles: 0u64,
+            timeout_ms: 0u64,
+            json_mode: true,
+        }
+        let summary = run_watch_daemon(opts)?
+        assert(summary.alert_count == 1u64)
+
+        let q = query_alerts(alerts_dir, wt_b, "")?
+        assert(q.elapsed_us < 2000u64)
+        assert(q.alerts.len() == 1u64)
+        assert(q.alerts[0].kind == "SEMANTIC_BREAK")
+    }
+}

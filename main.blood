@@ -55,14 +55,291 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+}
+
+priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let clean_tmp = if tmp_root.len() > 1u64 && tmp_root.ends_with("/") {
+        tmp_root[0..(tmp_root.len() - 1u64)].clone()
+    } else {
+        tmp_root
+    }
+    let canon = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
+    let h = std.hash.fnv1a(std.bytes.of_str(canon).view_of())
+    std.path.join(clean_tmp, "bdiff-live-alerts-$h")
+}
+
+priv fn run_watch_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let repo_path = "."
+    let base_ref = "main"
+    let base_explicit = false
+    let alerts_dir = ""
+    let debounce_ms: u64 = 300u64
+    let once = false
+    let max_cycles: u64 = 0u64
+    let timeout_ms: u64 = 0u64
+    let json_mode = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--once" {
+            once = true
+            i = i + 1u64
+        } else if arg == "--repo" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --repo")
+                return 2u8
+            }
+            repo_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--repo=") {
+            repo_path = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--base" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --base")
+                return 2u8
+            }
+            base_ref = args[i + 1u64].clone()
+            base_explicit = true
+            i = i + 2u64
+        } else if arg.starts_with("--base=") {
+            base_ref = arg[7..arg.len()].clone()
+            base_explicit = true
+            i = i + 1u64
+        } else if arg == "--alerts-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --alerts-dir")
+                return 2u8
+            }
+            alerts_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--alerts-dir=") {
+            alerts_dir = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--debounce-ms" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --debounce-ms")
+                return 2u8
+            }
+            let raw = args[i + 1u64].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => debounce_ms = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --debounce-ms '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--debounce-ms=") {
+            let raw = arg[14..arg.len()].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => debounce_ms = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --debounce-ms '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if arg == "--max-cycles" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --max-cycles")
+                return 2u8
+            }
+            let raw = args[i + 1u64].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => max_cycles = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --max-cycles '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--max-cycles=") {
+            let raw = arg[13..arg.len()].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => max_cycles = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --max-cycles '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if arg == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live watch: missing value for --timeout-ms")
+                return 2u8
+            }
+            let raw = args[i + 1u64].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => timeout_ms = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --timeout-ms '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--timeout-ms=") {
+            let raw = arg[13..arg.len()].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(v) => timeout_ms = v,
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live watch: invalid --timeout-ms '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if !arg.starts_with("-") {
+            repo_path = move arg
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("bdiff-live watch: unknown option '$arg'")
+            return 2u8
+        }
+    }
+
+    if alerts_dir.is_empty() {
+        alerts_dir = default_alerts_dir_for_repo(repo_path)
+    }
+
+    let opts = WatchOptions {
+        repo_path: move repo_path,
+        base_ref: move base_ref,
+        base_explicit,
+        alerts_dir: move alerts_dir,
+        debounce_ms,
+        once,
+        max_cycles,
+        timeout_ms,
+        json_mode,
+    }
+
+    try {
+        let _summary = run_watch_daemon(opts)?
+        0u8
+    } catch {
+        WatchError.Scan(ScanError.InvalidRepo { path, reason }) => {
+            std.sys.Stdio.eprintln("bdiff-live watch: invalid repo '$path': $reason")
+            1u8
+        },
+        WatchError.Scan(ScanError.InvalidBase { base_ref, reason }) => {
+            std.sys.Stdio.eprintln("bdiff-live watch: invalid base '$base_ref': $reason")
+            1u8
+        },
+        WatchError.Scan(ScanError.GitFailed { message }) => {
+            std.sys.Stdio.eprintln("bdiff-live watch: $message")
+            1u8
+        },
+        WatchError.InvalidAlertsDir { path, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live watch: invalid --alerts-dir '$path': $reason")
+            2u8
+        },
+        WatchError.Io { message } => {
+            std.sys.Stdio.eprintln("bdiff-live watch: $message")
+            1u8
+        },
+    }
+}
+
+priv fn run_alerts_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let alerts_dir = ""
+    let filter_worktree = ""
+    let filter_branch = ""
+    let json_mode = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--alerts-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live alerts: missing value for --alerts-dir")
+                return 2u8
+            }
+            alerts_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--alerts-dir=") {
+            alerts_dir = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--worktree" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live alerts: missing value for --worktree")
+                return 2u8
+            }
+            filter_worktree = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--worktree=") {
+            filter_worktree = arg[11..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--branch" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live alerts: missing value for --branch")
+                return 2u8
+            }
+            filter_branch = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--branch=") {
+            filter_branch = arg[9..arg.len()].clone()
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("bdiff-live alerts: unknown option '$arg'")
+            return 2u8
+        }
+    }
+
+    if alerts_dir.is_empty() {
+        std.sys.Stdio.eprintln("bdiff-live alerts: missing required --alerts-dir PATH")
+        return 2u8
+    }
+
+    try {
+        let res = query_alerts(alerts_dir, filter_worktree, filter_branch)?
+        if json_mode {
+            write_stdout_str(format_alerts_json(res))
+        } else {
+            let txt = format_alerts_text(res)
+            if !txt.is_empty() {
+                write_stdout_str(txt)
+            }
+        }
+        0u8
+    } catch {
+        WatchError.Io { message } => {
+            std.sys.Stdio.eprintln("bdiff-live alerts: $message")
+            1u8
+        },
+        WatchError.InvalidAlertsDir { path, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live alerts: invalid '$path': $reason")
+            2u8
+        },
+        WatchError.Scan(_) => 1u8,
+    }
 }
 
 priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
     let _res = try std.sys.Stdio.write_out(s)
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if args.is_empty() {
         write_stdout_str(usage_text())
         return 0u8
@@ -76,6 +353,12 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, st
     if first == "--help" || first == "-h" || first == "help" {
         write_stdout_str(usage_text())
         return 0u8
+    }
+    if first == "watch" {
+        return run_watch_cli(args)
+    }
+    if first == "alerts" {
+        return run_alerts_cli(args)
     }
     if first == "torture-check" {
         let json_mode = false
@@ -94,7 +377,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, st
         return run_torture_cli(json_mode)
     }
     if first != "scan" {
-        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan' or 'torture-check')")
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'watch', 'alerts', or 'torture-check')")
         std.sys.Stdio.eprintln(usage_text())
         return 2u8
     }
@@ -169,7 +452,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         run_cli(args)
     }
