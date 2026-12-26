@@ -1,0 +1,18 @@
+namespace bdiff_live
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("bdiff-live 0.1.0 — Blood real-time multi-worktree collision radar\n")?
+    } catch {
+        _ => return 1
+    }
+    0
+}
+
+test "version_nonempty" {
+    assert(version() == "0.1.0")
+}
