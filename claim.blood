@@ -290,6 +290,183 @@ priv fn resolve_branch_worktree_from_index(
     ""
 }
 
+priv fn any_path_is_absolute(raw_files: Vec<str>) -> bool {
+    for entry in raw_files {
+        for part in entry.split(",") {
+            let t = part.trim()
+            if t.starts_with("/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Thread-safe, zero-subprocess alerts-cache reader (`needs { Fs, Clock }` only — safe inside `fork` workers!).
+pub fn run_claim_check_cached_fs(
+    opts: ClaimCheckOptions,
+) -> Option<ClaimCheckResult> needs { std.sys.Fs, std.sys.Clock } {
+    let raw_branch = strip_branch_prefix(opts.branch)
+    let norm_branch = if is_secret_fenced_path(raw_branch) { "" } else { move raw_branch }
+    if opts.alerts_dir.is_empty() {
+        return .None
+    }
+
+    let timer = std.time.Timer.start()
+    let need_canon = any_path_is_absolute(opts.files)
+
+    let sum_path = std.path.join(opts.alerts_dir, "summary.json")
+    let cache_path = std.path.join(opts.alerts_dir, "claim_cache.json")
+
+    let sum_txt_opt: Option<str> = try std.sys.Fs.read_text(sum_path)
+    let sum_opt: Option<WatchSummaryFile> = match move sum_txt_opt {
+        .Some(txt) => try std.json.decode<WatchSummaryFile>(txt),
+        .None => .None,
+    }
+    let cache_txt_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+    let cache_opt: Option<ClaimCacheFile> = match move cache_txt_opt {
+        .Some(txt) => try std.json.decode<ClaimCacheFile>(txt),
+        .None => .None,
+    }
+
+    if sum_opt.is_none() && cache_opt.is_none() {
+        return .None
+    }
+
+    let cache_repo = if !opts.repo_path.is_empty() {
+        opts.repo_path.clone()
+    } else if cache_opt is .Some(cc) {
+        cc.repo.clone()
+    } else if sum_opt is .Some(sm) {
+        sm.repo.clone()
+    } else {
+        ""
+    }
+    let canon_repo = if need_canon && !cache_repo.is_empty() {
+        std.sys.Fs.resolve(cache_repo) ?? cache_repo.clone()
+    } else {
+        ""
+    }
+
+    let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(
+        opts.files,
+        cache_repo,
+        canon_repo,
+    )
+
+    let matches: Vec<ClaimHeadsUp> = []
+    let seen: Set<str> = Set.new()
+    let text_conflict_pairs: Set<str> = Set.new()
+
+    if !clean_files.is_empty() {
+        if sum_opt is .Some(summary) {
+            collect_alert_matches(
+                summary.alerts,
+                claimed_set,
+                norm_branch,
+                mut matches,
+                mut seen,
+                mut text_conflict_pairs,
+            )
+        }
+
+        if cache_opt is .Some(claim_cache) {
+            // Check if any OTHER active lane has breaking contract changes before reading any disk files
+            let any_other_contract_changes = for ls in claim_cache.lanes {
+                if !is_same_lane(ls.lane, ls.branch, norm_branch) && !ls.contract_changes.is_empty() {
+                    break true
+                }
+            } else {
+                false
+            }
+
+            let claimed_contents: Vec<(str, str)> = if any_other_contract_changes {
+                let branch_wt = resolve_branch_worktree_from_index(opts.alerts_dir, norm_branch)
+                let primary = if !branch_wt.is_empty() { branch_wt } else { cache_repo.clone() }
+                load_claimed_contents(clean_files, primary, cache_repo)
+            } else {
+                []
+            }
+
+            for ls in claim_cache.lanes {
+                if is_same_lane(ls.lane, ls.branch, norm_branch) {
+                    continue
+                }
+                // Direct file overlap in another active lane
+                for cf in ls.changed_files {
+                    if is_secret_fenced_path(cf) {
+                        continue
+                    }
+                    if claimed_set.contains(cf) {
+                        let pair_key = "${ls.lane}|$cf"
+                        if !text_conflict_pairs.contains(pair_key) {
+                            push_heads_up(
+                                mut matches,
+                                mut seen,
+                                ClaimHeadsUp {
+                                    kind: "FILE_OVERLAP",
+                                    detector: "claim_overlap",
+                                    severity: "warning",
+                                    other_lane: ls.lane.clone(),
+                                    other_file: cf.clone(),
+                                    other_line: 1u64,
+                                    claimed_file: cf.clone(),
+                                    claimed_line: 1u64,
+                                    change: "active edit in other lane",
+                                    reference: "claimed file",
+                                    summary: "Other active lane ${ls.lane} already modifies $cf",
+                                    line: "",
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Proactive cross-file contract break check against claimed files & their imports
+                if !ls.contract_changes.is_empty() && !claimed_contents.is_empty() {
+                    let pro_alerts = match_claimed_files_against_lane(
+                        ls.lane,
+                        ls.contract_changes,
+                        norm_branch,
+                        claimed_contents,
+                    )
+                    for al in pro_alerts {
+                        push_heads_up(
+                            mut matches,
+                            mut seen,
+                            ClaimHeadsUp {
+                                kind: al.kind.clone(),
+                                detector: al.detector.clone(),
+                                severity: al.severity.clone(),
+                                other_lane: al.lane_a.clone(),
+                                other_file: al.file_a.clone(),
+                                other_line: al.line_a,
+                                claimed_file: al.file_b.clone(),
+                                claimed_line: al.line_b,
+                                change: al.change_a.clone(),
+                                reference: al.reference_b.clone(),
+                                summary: al.summary.clone(),
+                                line: "",
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(ClaimCheckResult {
+        version: version(),
+        disabled: false,
+        source: "alerts_cache",
+        branch: move norm_branch,
+        files: move clean_files,
+        secret_files_skipped: secret_skipped,
+        elapsed_us: timer.elapsed_ns() / 1000u64,
+        matches: move matches,
+    })
+}
+
 // Sub-2ms non-blocking file-claim heads-up:
 //   - Honors BDIFF_OFF=1 (instant 0-work disabled result)
 //   - Strict secret fencing before any stat/read/git call
@@ -298,12 +475,14 @@ priv fn resolve_branch_worktree_from_index(
 pub fn run_claim_check(
     opts: ClaimCheckOptions,
 ) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_branch = strip_branch_prefix(opts.branch)
+    let norm_branch = if is_secret_fenced_path(raw_branch) { "" } else { move raw_branch }
     if is_bdiff_off() {
         return ClaimCheckResult {
             version: version(),
             disabled: true,
             source: "disabled",
-            branch: strip_branch_prefix(opts.branch),
+            branch: move norm_branch,
             files: [],
             secret_files_skipped: 0u64,
             elapsed_us: 0u64,
@@ -311,160 +490,12 @@ pub fn run_claim_check(
         }
     }
 
-    let timer = std.time.Timer.start()
-    let norm_branch = strip_branch_prefix(opts.branch)
-
     // Path A: Ultra-fast (<2 ms) read from `bdiff-live watch` alerts cache
-    if !opts.alerts_dir.is_empty() {
-        let sum_path = std.path.join(opts.alerts_dir, "summary.json")
-        let cache_path = std.path.join(opts.alerts_dir, "claim_cache.json")
-
-        let sum_txt_opt: Option<str> = try std.sys.Fs.read_text(sum_path)
-        let sum_opt: Option<WatchSummaryFile> = match move sum_txt_opt {
-            .Some(txt) => try std.json.decode<WatchSummaryFile>(txt),
-            .None => .None,
-        }
-        let cache_txt_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
-        let cache_opt: Option<ClaimCacheFile> = match move cache_txt_opt {
-            .Some(txt) => try std.json.decode<ClaimCacheFile>(txt),
-            .None => .None,
-        }
-
-        if sum_opt.is_some() || cache_opt.is_some() {
-            let cache_repo = if !opts.repo_path.is_empty() {
-                opts.repo_path.clone()
-            } else if cache_opt is .Some(cc) {
-                cc.repo.clone()
-            } else if sum_opt is .Some(sm) {
-                sm.repo.clone()
-            } else {
-                ""
-            }
-            let canon_repo = if !cache_repo.is_empty() {
-                std.sys.Fs.resolve(cache_repo) ?? cache_repo.clone()
-            } else {
-                ""
-            }
-
-            let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(
-                opts.files,
-                cache_repo,
-                canon_repo,
-            )
-
-            let matches: Vec<ClaimHeadsUp> = []
-            let seen: Set<str> = Set.new()
-            let text_conflict_pairs: Set<str> = Set.new()
-
-            if !clean_files.is_empty() {
-                if sum_opt is .Some(summary) {
-                    collect_alert_matches(
-                        summary.alerts,
-                        claimed_set,
-                        norm_branch,
-                        mut matches,
-                        mut seen,
-                        mut text_conflict_pairs,
-                    )
-                }
-
-                if cache_opt is .Some(claim_cache) {
-                    // Check if any OTHER active lane has breaking contract changes before reading any disk files
-                    let any_other_contract_changes = for ls in claim_cache.lanes {
-                        if !is_same_lane(ls.lane, ls.branch, norm_branch) && !ls.contract_changes.is_empty() {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-
-                    let claimed_contents: Vec<(str, str)> = if any_other_contract_changes {
-                        let branch_wt = resolve_branch_worktree_from_index(opts.alerts_dir, norm_branch)
-                        let primary = if !branch_wt.is_empty() { branch_wt } else { cache_repo.clone() }
-                        load_claimed_contents(clean_files, primary, cache_repo)
-                    } else {
-                        []
-                    }
-
-                    for ls in claim_cache.lanes {
-                        if is_same_lane(ls.lane, ls.branch, norm_branch) {
-                            continue
-                        }
-                        // Direct file overlap in another active lane
-                        for cf in ls.changed_files {
-                            if is_secret_fenced_path(cf) {
-                                continue
-                            }
-                            if claimed_set.contains(cf) {
-                                let pair_key = "${ls.lane}|$cf"
-                                if !text_conflict_pairs.contains(pair_key) {
-                                    push_heads_up(
-                                        mut matches,
-                                        mut seen,
-                                        ClaimHeadsUp {
-                                            kind: "FILE_OVERLAP",
-                                            detector: "claim_overlap",
-                                            severity: "warning",
-                                            other_lane: ls.lane.clone(),
-                                            other_file: cf.clone(),
-                                            other_line: 1u64,
-                                            claimed_file: cf.clone(),
-                                            claimed_line: 1u64,
-                                            change: "active edit in other lane",
-                                            reference: "claimed file",
-                                            summary: "Other active lane ${ls.lane} already modifies $cf",
-                                            line: "",
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        // Proactive cross-file contract break check against claimed files & their imports
-                        if !ls.contract_changes.is_empty() && !claimed_contents.is_empty() {
-                            let pro_alerts = match_claimed_files_against_lane(
-                                ls.lane,
-                                ls.contract_changes,
-                                norm_branch,
-                                claimed_contents,
-                            )
-                            for al in pro_alerts {
-                                push_heads_up(
-                                    mut matches,
-                                    mut seen,
-                                    ClaimHeadsUp {
-                                        kind: al.kind.clone(),
-                                        detector: al.detector.clone(),
-                                        severity: al.severity.clone(),
-                                        other_lane: al.lane_a.clone(),
-                                        other_file: al.file_a.clone(),
-                                        other_line: al.line_a,
-                                        claimed_file: al.file_b.clone(),
-                                        claimed_line: al.line_b,
-                                        change: al.change_a.clone(),
-                                        reference: al.reference_b.clone(),
-                                        summary: al.summary.clone(),
-                                        line: "",
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            return ClaimCheckResult {
-                version: version(),
-                disabled: false,
-                source: "alerts_cache",
-                branch: move norm_branch,
-                files: move clean_files,
-                secret_files_skipped: secret_skipped,
-                elapsed_us: timer.elapsed_ns() / 1000u64,
-                matches: move matches,
-            }
-        }
+    if run_claim_check_cached_fs(opts) is .Some(cached) {
+        return cached
     }
+
+    let timer = std.time.Timer.start()
 
     // Path B: Fallback quick read-only scan when --alerts-dir is omitted or uninitialized
     let repo = opts.repo_path.clone()

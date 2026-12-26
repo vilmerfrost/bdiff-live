@@ -55,7 +55,7 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -571,7 +571,7 @@ priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
     let _res = try std.sys.Stdio.write_out(s)
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     if args.is_empty() {
         write_stdout_str(usage_text())
         return 0u8
@@ -607,6 +607,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             let a = args[idx].clone()
             if a == "--json" {
                 json_mode = true
+            } else if a == "--all" {
+                // Default runs full 8-check adversarial torture suite
             } else if a == "--help" || a == "-h" {
                 write_stdout_str(usage_text())
                 return 0u8
@@ -693,7 +695,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
         run_cli(args)
     }

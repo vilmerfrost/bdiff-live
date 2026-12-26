@@ -90,6 +90,8 @@ priv struct IndexedCall {
     snippet: str,
     arg_count: u64,
     has_spread: bool,
+    has_kw_spread: bool,
+    passed_kwargs: Vec<str>,
     preceded_by_dot: bool,
 }
 
@@ -300,8 +302,30 @@ priv fn is_export_def_line(trimmed: str, lang: Lang) -> bool {
     }
 }
 
-// Count call arguments from balanced `(...)` starting at `open_idx` in `lines[start_line]`
-priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64, bool) {
+priv fn extract_kwarg_name(seg: str) -> Option<str> {
+    let n = seg.len()
+    if n < 3u64 || !is_ident_start(seg.byte(0)) {
+        return .None
+    }
+    let j: u64 = 1u64
+    while j < n && is_ident_char(seg.byte(j)) {
+        j = j + 1u64
+    }
+    let k = j
+    while k < n && (seg.byte(k) == 32u8 || seg.byte(k) == 9u8) {
+        k = k + 1u64
+    }
+    if k < n && seg.byte(k) == 61u8 {
+        let next_b = if k + 1u64 < n { seg.byte(k + 1u64) } else { 0u8 }
+        if next_b != 61u8 && next_b != 62u8 {
+            return .Some(seg[0..j].clone())
+        }
+    }
+    .None
+}
+
+// Count call arguments and extract keyword argument names from balanced `(...)`
+priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64, bool, bool, Vec<str>) {
     let out = std.bytes.Bytes.new()
     let depth: i64 = 0
     let quote: u8 = 0u8
@@ -345,12 +369,14 @@ priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64
     let body = out.to_str() ?? ""
     let trimmed = body.trim()
     if trimmed.is_empty() {
-        return (0u64, false)
+        return (0u64, false, false, [])
     }
 
     let n = trimmed.len()
     let count: u64 = 0
     let has_spread = false
+    let has_kw_spread = false
+    let passed_kwargs: Vec<str> = []
     let dp: i64 = 0
     let db: i64 = 0
     let dc: i64 = 0
@@ -378,8 +404,13 @@ priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64
             let seg = trimmed[seg_start..i].trim()
             if !seg.is_empty() {
                 count = count + 1u64
-                if seg.starts_with("*") || seg.starts_with("...") {
+                if seg.starts_with("**") {
                     has_spread = true
+                    has_kw_spread = true
+                } else if seg.starts_with("*") || seg.starts_with("...") {
+                    has_spread = true
+                } else if extract_kwarg_name(seg) is .Some(kw) {
+                    passed_kwargs.push(move kw)
                 }
             }
             seg_start = i + 1u64
@@ -389,13 +420,38 @@ priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64
         let tail = trimmed[seg_start..n].trim()
         if !tail.is_empty() {
             count = count + 1u64
-            if tail.starts_with("*") || tail.starts_with("...") {
+            if tail.starts_with("**") {
                 has_spread = true
+                has_kw_spread = true
+            } else if tail.starts_with("*") || tail.starts_with("...") {
+                has_spread = true
+            } else if extract_kwarg_name(tail) is .Some(kw) {
+                passed_kwargs.push(move kw)
             }
         }
     }
 
-    (count, has_spread)
+    (count, has_spread, has_kw_spread, move passed_kwargs)
+}
+
+priv fn call_breaks_contract(ch: ContractChange, cs: IndexedCall) -> bool {
+    match ch.kind {
+        .FuncRemoved | .FuncRenamed => true,
+        .FuncArityChanged => {
+            if !cs.has_spread && (cs.arg_count < ch.new_min_args || cs.arg_count > ch.new_max_args) {
+                return true
+            }
+            if !cs.has_kw_spread && !ch.new_req_kwonly.is_empty() {
+                for rk in ch.new_req_kwonly {
+                    if !cs.passed_kwargs.contains(rk) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 priv fn push_indexed_call(
@@ -451,31 +507,42 @@ priv fn index_file_references(
     let want_exports = !targets.exports.is_empty()
     let want_fields = !targets.fields.is_empty()
 
+    let in_sql_block = false
     for li in 0..lines.len() {
         let raw = lines[li].clone()
         let code = strip_line_comment(raw, lang)
         let trimmed = code.trim()
         if trimmed.is_empty() {
+            in_sql_block = false
             continue
         }
         let is_fn_def = is_def_header_line(trimmed, lang)
         let is_exp_def = is_export_def_line(trimmed, lang)
         let line_no = li + 1u64
 
-        // Check SQL-like line once if needed for field matching
+        // Check SQL-like line (including multi-line embedded SQL blocks) if needed for field matching
         let looks_sql = false
         if want_fields {
             if lang is .Sql {
                 looks_sql = true
-            } else if raw.contains("SELECT ")
-                || raw.contains("select ")
-                || raw.contains("INSERT ")
-                || raw.contains("UPDATE ")
-                || raw.contains("DELETE ")
-                || raw.contains("WHERE ")
-                || raw.contains("FROM ")
-            {
-                looks_sql = true
+            } else {
+                let starts_sql = raw.contains("SELECT ")
+                    || raw.contains("select ")
+                    || raw.contains("INSERT ")
+                    || raw.contains("UPDATE ")
+                    || raw.contains("DELETE ")
+                let has_sql_kw = starts_sql
+                    || raw.contains("WHERE ")
+                    || raw.contains("FROM ")
+                if starts_sql {
+                    in_sql_block = true
+                }
+                if has_sql_kw || in_sql_block {
+                    looks_sql = true
+                }
+                if in_sql_block && (raw.contains(";") || trimmed == "\"\"\"" || trimmed == "'''") {
+                    in_sql_block = false
+                }
             }
         }
 
@@ -533,14 +600,15 @@ priv fn index_file_references(
                     if targets.fields.contains(tok) {
                         let exact_quoted = (i > 0u64 && code.byte(i - 1u64) == quote)
                             && (j < n && code.byte(j) == quote)
-                        if exact_quoted || looks_sql {
+                        let tmpl_dot = quote == 96u8 && i > 0u64 && code.byte(i - 1u64) == 46u8
+                        if exact_quoted || tmpl_dot || looks_sql {
                             push_indexed_ref(mut idx.field_keys, mut idx.field_buckets, tok, IndexedRef {
                                 wt_idx,
                                 file_idx,
                                 line: line_no,
                                 snippet: trimmed.clone(),
                                 is_quoted: exact_quoted,
-                                is_dot: false,
+                                is_dot: tmpl_dot,
                                 is_colon: false,
                                 looks_sql,
                             })
@@ -621,7 +689,7 @@ priv fn index_file_references(
                 let is_call = p_call < n && code.byte(p_call) == 40u8
 
                 if want_funcs && is_call && !is_fn_def && targets.funcs.contains(tok) {
-                    let (argc, has_spread) = count_call_args(lines, li, p_call)
+                    let (argc, has_spread, has_kw_spread, passed_kwargs) = count_call_args(lines, li, p_call)
                     push_indexed_call(mut idx.call_keys, mut idx.call_buckets, tok, IndexedCall {
                         wt_idx,
                         file_idx,
@@ -629,6 +697,8 @@ priv fn index_file_references(
                         snippet: trimmed.clone(),
                         arg_count: argc,
                         has_spread,
+                        has_kw_spread,
+                        passed_kwargs: move passed_kwargs,
                         preceded_by_dot,
                     })
                 }
@@ -991,14 +1061,7 @@ pub fn analyze_precomputed_collisions(
                                 let lane_b = active[cs.wt_idx].lane_name.clone()
                                 let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                 if seen_alert_keys.contains(dedup) { continue }
-                                let breaks = match ch.kind {
-                                    .FuncRemoved | .FuncRenamed => true,
-                                    .FuncArityChanged => {
-                                        !cs.has_spread
-                                            && (cs.arg_count < ch.new_min_args || cs.arg_count > ch.new_max_args)
-                                    },
-                                    _ => false,
-                                }
+                                let breaks = call_breaks_contract(ch, cs)
                                 if !breaks { continue }
                                 if !files_are_coupled(ch, active[cs.wt_idx].files[cs.file_idx], false) {
                                     continue
@@ -1347,14 +1410,7 @@ pub fn match_claimed_files_against_lane(
                         if fb_path == ch.file && cs.line == ch.line { continue }
                         let dedup = "sig:$other_lane:${ch.file}:${ch.name}:$fb_path"
                         if seen.contains(dedup) { continue }
-                        let breaks = match ch.kind {
-                            .FuncRemoved | .FuncRenamed => true,
-                            .FuncArityChanged => {
-                                !cs.has_spread
-                                    && (cs.arg_count < ch.new_min_args || cs.arg_count > ch.new_max_args)
-                            },
-                            _ => false,
-                        }
+                        let breaks = call_breaks_contract(ch, cs)
                         if !breaks { continue }
                         if !files_are_coupled(ch, pseudo_files[cs.file_idx], false) { continue }
                         seen.insert(move dedup)

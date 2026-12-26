@@ -298,9 +298,10 @@ pub fn compute_train_order(
                 candidates.push(move bb)
             }
         }
+        // Sort lexicographically when --branches was not explicitly ordered so
+        // live_scan and alerts_dir always produce 100% deterministic ordering.
+        candidates.sort()
     }
-
-    // Filter worktrees & alerts to candidate scope when requested_branches was explicit
     let scoped_worktrees: Vec<WorktreeSummary> = []
     for wt in worktrees {
         let br = strip_branch_prefix(wt.branch)

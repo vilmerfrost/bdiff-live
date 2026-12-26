@@ -87,6 +87,25 @@ priv fn val_str_list(obj: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
+priv fn mcp_has_secret_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    if is_secret_fenced_path(p) {
+        return true
+    }
+    for seg in p.split("/") {
+        if !seg.is_empty() && is_secret_fenced_path(seg) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcp_redact_if_secret(p: str) -> str {
+    if mcp_has_secret_path(p) { "<redacted>" } else { p.clone() }
+}
+
 priv fn handle_mcp_tool_call(
     id_json: str,
     params: std.json.Value,
@@ -119,6 +138,9 @@ priv fn handle_mcp_tool_call(
         if repo.is_empty() {
             return mcp_response_ok(id_json, mcp_tool_result_json("error: missing required argument 'repo'", true))
         }
+        if mcp_has_secret_path(repo) {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }
@@ -134,10 +156,12 @@ priv fn handle_mcp_tool_call(
             mcp_response_ok(id_json, mcp_tool_result_json(out, false))
         } catch {
             ScanError.InvalidRepo { path, reason } => {
-                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$path': $reason", true))
+                let safe_p = mcp_redact_if_secret(path)
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$safe_p': $reason", true))
             },
             ScanError.InvalidBase { base_ref: br, reason } => {
-                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$br': $reason", true))
+                let safe_b = mcp_redact_if_secret(br)
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$safe_b': $reason", true))
             },
             ScanError.GitFailed { message } => {
                 mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
@@ -156,6 +180,9 @@ priv fn handle_mcp_tool_call(
         }
         let wt = val_opt_str(args_val, "worktree")
         let br = val_opt_str(args_val, "branch")
+        if mcp_has_secret_path(eff_dir) || mcp_has_secret_path(wt) || mcp_has_secret_path(br) {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+        }
         let fmt = val_opt_str(args_val, "format")
 
         return try {
@@ -171,7 +198,8 @@ priv fn handle_mcp_tool_call(
                 mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
             },
             WatchError.InvalidAlertsDir { path, reason } => {
-                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid alerts_dir '$path': $reason", true))
+                let safe_p = mcp_redact_if_secret(path)
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid alerts_dir '$safe_p': $reason", true))
             },
             WatchError.Scan(_) => {
                 mcp_response_ok(id_json, mcp_tool_result_json("error: alerts scan failed", true))
@@ -189,6 +217,9 @@ priv fn handle_mcp_tool_call(
         let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
         let branch = val_opt_str(args_val, "branch")
         let repo = val_opt_str(args_val, "repo")
+        if mcp_has_secret_path(eff_dir) || mcp_has_secret_path(repo) {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }
@@ -221,10 +252,19 @@ priv fn handle_mcp_tool_call(
                 mcp_tool_result_json("error: provide 'repo' or 'alerts_dir'", true),
             )
         }
+        if mcp_has_secret_path(repo) || mcp_has_secret_path(eff_dir) {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }
-        let branches = val_str_list(args_val, "branches")
+        let raw_branches = val_str_list(args_val, "branches")
+        let branches: Vec<str> = []
+        for b in raw_branches {
+            if !mcp_has_secret_path(b) {
+                branches.push(b.clone())
+            }
+        }
         let fmt = val_opt_str(args_val, "format")
 
         return try {
@@ -244,10 +284,12 @@ priv fn handle_mcp_tool_call(
             mcp_response_ok(id_json, mcp_tool_result_json(out, false))
         } catch {
             ScanError.InvalidRepo { path, reason } => {
-                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$path': $reason", true))
+                let safe_p = mcp_redact_if_secret(path)
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$safe_p': $reason", true))
             },
             ScanError.InvalidBase { base_ref: br, reason } => {
-                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$br': $reason", true))
+                let safe_b = mcp_redact_if_secret(br)
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$safe_b': $reason", true))
             },
             ScanError.GitFailed { message } => {
                 mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
@@ -255,7 +297,8 @@ priv fn handle_mcp_tool_call(
         }
     }
 
-    mcp_response_err(id_json, -32602, "unknown tool: $tool_name")
+    let safe_tool = mcp_redact_if_secret(tool_name)
+    mcp_response_err(id_json, -32602, "unknown tool: $safe_tool")
 }
 
 // Pure JSON-RPC 2.0 message handler (directly unit-testable)
@@ -412,44 +455,54 @@ priv fn drain_prefix(mut buf: std.bytes.Bytes, count: u64) {
     buf = move next
 }
 
+pub const MCP_MAX_CONTENT_LENGTH: u64 = 4194304u64
+
 // Processes all complete messages from `buf`, appending framed responses to `out_frames`.
-// Shared between `run_mcp_stdio` and in-memory framing tests.
+// Uses an O(N) read cursor and compacts once at the end.
 priv fn drain_mcp_buffer(
     mut buf: std.bytes.Bytes,
     default_alerts_dir: str,
     mut out_frames: Vec<str>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let total = buf.len()
+    let offset: u64 = 0u64
     let progressed = true
-    while progressed && buf.len() > 0u64 {
-        progressed = false
 
-        let ws_skip: u64 = 0u64
-        while ws_skip < buf.len() {
-            let ch = buf.view_of()[ws_skip]
+    while progressed && offset < total {
+        progressed = false
+        let view = buf.view_of()
+
+        while offset < total {
+            let ch = view[offset]
             if ch == 10u8 || ch == 13u8 || ch == 32u8 || ch == 9u8 {
-                ws_skip = ws_skip + 1u64
+                offset = offset + 1u64
             } else {
                 break
             }
         }
-        if ws_skip > 0u64 {
-            drain_prefix(mut buf, ws_skip)
-            if buf.len() == 0u64 {
-                break
-            }
+        if offset >= total {
+            break
         }
 
-        if starts_with_ci(buf.view_of(), "content-length:") {
-            match find_subslice(buf.view_of(), crlfcrlf.view_of()) {
+        let rem = view[offset..total]
+        if starts_with_ci(rem, "content-length:") {
+            match find_subslice(rem, crlfcrlf.view_of()) {
                 .Some(hdr_end) => {
-                    let hdr_str = std.text.from_utf8_lossy(buf.view_of()[0..hdr_end])
+                    let hdr_str = std.text.from_utf8_lossy(rem[0..hdr_end])
                     let body_start = hdr_end + 4u64
                     match parse_content_length(hdr_str) {
                         .Some(body_len) => {
-                            if buf.len() >= body_start + body_len {
-                                let body_str = std.text.from_utf8_lossy(buf.view_of()[body_start..(body_start + body_len)])
-                                drain_prefix(mut buf, body_start + body_len)
+                            if body_len > MCP_MAX_CONTENT_LENGTH {
+                                offset = offset + body_start
+                                out_frames.push(format_framed_response(
+                                    mcp_response_err("null", -32600, "invalid request: Content-Length exceeds limit"),
+                                    true,
+                                ))
+                                progressed = true
+                            } else if rem.len >= body_start + body_len {
+                                let body_str = std.text.from_utf8_lossy(rem[body_start..(body_start + body_len)])
+                                offset = offset + body_start + body_len
                                 if handle_mcp_message(body_str, default_alerts_dir) is .Some(resp) {
                                     out_frames.push(format_framed_response(resp, true))
                                 }
@@ -457,7 +510,11 @@ priv fn drain_mcp_buffer(
                             }
                         },
                         .None => {
-                            drain_prefix(mut buf, body_start)
+                            offset = offset + body_start
+                            out_frames.push(format_framed_response(
+                                mcp_response_err("null", -32700, "parse error: invalid Content-Length header"),
+                                true,
+                            ))
                             progressed = true
                         },
                     }
@@ -466,21 +523,25 @@ priv fn drain_mcp_buffer(
             }
         } else {
             let nl_pos: Option<u64> = .None
-            for i in 0..buf.len() {
-                if buf.view_of()[i] == 10u8 {
+            for i in 0..rem.len {
+                if rem[i] == 10u8 {
                     nl_pos = .Some(i)
                     break
                 }
             }
             if nl_pos is .Some(pos) {
-                let line_str = std.text.from_utf8_lossy(buf.view_of()[0..pos])
-                drain_prefix(mut buf, pos + 1u64)
+                let line_str = std.text.from_utf8_lossy(rem[0..pos])
+                offset = offset + pos + 1u64
                 if handle_mcp_message(line_str, default_alerts_dir) is .Some(resp) {
                     out_frames.push(format_framed_response(resp, false))
                 }
                 progressed = true
             }
         }
+    }
+
+    if offset > 0u64 {
+        drain_prefix(mut buf, offset)
     }
 }
 

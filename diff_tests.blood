@@ -458,3 +458,38 @@ test "torture_3_mid_edit_resilience_and_secret_fence" {
         assert(res.passed)
     }
 }
+
+test "torture_4_high_churn_watch_and_concurrent_readers" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let res = run_torture_high_churn_watch_and_concurrent_readers()
+        assert(res.passed)
+    }
+}
+
+test "torture_5_hostile_files_20mb_binary_symlinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let res = run_torture_hostile_files()
+        assert(res.passed)
+    }
+}
+
+test "torture_6_multi_language_sneaky_breaks" {
+    provide { std.sys.Host } {
+        let res = run_torture_multi_language_sneaky_breaks()
+        assert(res.passed)
+    }
+}
+
+test "torture_7_train_order_complex_graph_and_bmerge_compat" {
+    provide { std.sys.Host } {
+        let res = run_torture_train_order_complex_graph()
+        assert(res.passed)
+    }
+}
+
+test "torture_8_mcp_hammer_and_secret_fence" {
+    provide { std.sys.Host } {
+        let res = run_torture_mcp_hammer_and_secret_fence()
+        assert(res.passed)
+    }
+}

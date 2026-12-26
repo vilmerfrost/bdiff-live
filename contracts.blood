@@ -18,6 +18,7 @@ pub struct FuncSig {
     pub name: str,
     pub min_args: u64,
     pub max_args: u64,
+    pub req_kwonly: Vec<str>,
     pub is_method: bool,
     pub file: str,
     pub line: u64,
@@ -82,6 +83,7 @@ pub struct ContractChange {
     pub after: str,
     pub new_min_args: u64,
     pub new_max_args: u64,
+    pub new_req_kwonly: Vec<str>,
     pub is_method: bool,
 }
 
@@ -431,20 +433,33 @@ priv fn format_arity(min_a: u64, max_a: u64) -> str {
 
 // ---- Python Extractor ----
 
-priv fn parse_python_params(param_body: str, is_method: bool) -> (u64, u64) {
+priv fn parse_python_params(param_body: str, is_method: bool) -> (u64, u64, Vec<str>) {
     let parts = split_top_level_commas(param_body)
     let min_args: u64 = 0
     let max_args: u64 = 0
+    let req_kwonly: Vec<str> = []
     let variadic = false
+    let after_star = false
     let first = true
 
     for p in parts {
         let t = p.trim()
-        if t.is_empty() || t == "/" || t == "*" {
+        if t.is_empty() || t == "/" {
             continue
         }
-        if t.starts_with("**") || t.starts_with("*") {
+        if t == "*" {
+            after_star = true
+            first = false
+            continue
+        }
+        if t.starts_with("**") {
             variadic = true
+            first = false
+            continue
+        }
+        if t.starts_with("*") {
+            variadic = true
+            after_star = true
             first = false
             continue
         }
@@ -460,13 +475,19 @@ priv fn parse_python_params(param_body: str, is_method: bool) -> (u64, u64) {
         max_args = max_args + 1u64
         if !has_top_level_equals(t) {
             min_args = min_args + 1u64
+            if after_star {
+                let (kw_name, _) = read_ident(t, 0u64)
+                if !kw_name.is_empty() {
+                    req_kwonly.push(move kw_name)
+                }
+            }
         }
     }
 
     if variadic {
-        (min_args, VARIADIC_ARGS)
+        (min_args, VARIADIC_ARGS, move req_kwonly)
     } else {
-        (min_args, max_args)
+        (min_args, max_args, move req_kwonly)
     }
 }
 
@@ -922,12 +943,13 @@ priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
                     let raw_open = raw.find("(") ?? 0u64
                     let body = collect_paren_body(lines, li, raw_open)
                     let is_method = !in_class.is_empty() && indent > class_indent
-                    let (min_a, max_a) = parse_python_params(body, is_method)
+                    let (min_a, max_a, req_kw) = parse_python_params(body, is_method)
                     let sig_text = "$fname(${body.trim()})"
                     contract.funcs.push(FuncSig {
                         name: move fname,
                         min_args: min_a,
                         max_args: max_a,
+                        req_kwonly: move req_kw,
                         is_method,
                         file: file.clone(),
                         line: li + 1u64,
@@ -1114,6 +1136,7 @@ priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
                         name: full_name.clone(),
                         min_args: min_a,
                         max_args: max_a,
+                        req_kwonly: [],
                         is_method: false,
                         file: file.clone(),
                         line: li + 1u64,
@@ -1125,6 +1148,7 @@ priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
                             name: move method_short,
                             min_args: m_min,
                             max_args: m_max,
+                            req_kwonly: [],
                             is_method: true,
                             file: file.clone(),
                             line: li + 1u64,
@@ -1363,6 +1387,7 @@ priv fn extract_typescript(file: str, lines: Vec<str>, mut contract: FileContrac
                         name: fname.clone(),
                         min_args: min_a,
                         max_args: max_a,
+                        req_kwonly: [],
                         is_method: false,
                         file: file.clone(),
                         line: li + 1u64,
@@ -1433,6 +1458,7 @@ priv fn extract_typescript(file: str, lines: Vec<str>, mut contract: FileContrac
                         name: cname.clone(),
                         min_args: min_a,
                         max_args: max_a,
+                        req_kwonly: [],
                         is_method: false,
                         file: file.clone(),
                         line: li + 1u64,
@@ -1500,8 +1526,80 @@ priv fn to_ascii_upper(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+priv fn normalize_sql_table_name(raw: str) -> str {
+    let cleaned = strip_sql_ident_quotes(raw)
+    // Strip schema qualifier (e.g. `public.invoices` -> `invoices`)
+    let parts = cleaned.split(".")
+    if parts.is_empty() {
+        return cleaned
+    }
+    strip_sql_ident_quotes(parts[parts.len() - 1u64].clone())
+}
+
+priv fn extract_alter_drop_clause(
+    clause: str,
+    tname: str,
+    file: str,
+    line_no: u64,
+    mut dropped: Vec<FieldItem>,
+) {
+    let sub_parts = clause.split(",")
+    for sp in sub_parts {
+        let trimmed = sp.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let up = to_ascii_upper(trimmed)
+        let col_part: Option<str> = if up.starts_with("DROP COLUMN ") {
+            .Some(trimmed[12..trimmed.len()].trim())
+        } else if up.starts_with("DROP ") {
+            let maybe = trimmed[5..trimmed.len()].trim()
+            let up_m = to_ascii_upper(maybe)
+            if up_m.starts_with("CONSTRAINT ")
+                || up_m.starts_with("INDEX ")
+                || up_m.starts_with("FOREIGN ")
+                || up_m.starts_with("PRIMARY ")
+                || up_m.starts_with("UNIQUE ")
+                || up_m.starts_with("CHECK ")
+            {
+                .None
+            } else {
+                .Some(move maybe)
+            }
+        } else {
+            .None
+        }
+        if col_part is .Some(cp) {
+            let cp_clean = cp.clone()
+            let up_cp = to_ascii_upper(cp_clean)
+            if up_cp.starts_with("IF EXISTS ") {
+                cp_clean = cp_clean[10..cp_clean.len()].trim()
+            }
+            let end_c: u64 = 0
+            while end_c < cp_clean.len() {
+                let b = cp_clean.byte(end_c)
+                if is_space(b) || b == 59u8 || b == 44u8 {
+                    break
+                }
+                end_c = end_c + 1u64
+            }
+            let col_name = strip_sql_ident_quotes(cp_clean[0..end_c].clone())
+            if !tname.is_empty() && !col_name.is_empty() {
+                dropped.push(FieldItem {
+                    owner: tname.clone(),
+                    name: move col_name,
+                    kind: "column",
+                    file: file.clone(),
+                    line: line_no,
+                })
+            }
+        }
+    }
+}
+
 priv fn extract_sql(file: str, lines: Vec<str>, mut contract: FileContract) {
     let in_table = ""
+    let in_alter_table = ""
     let paren_depth: i64 = 0
 
     for li in 0..lines.len() {
@@ -1516,52 +1614,35 @@ priv fn extract_sql(file: str, lines: Vec<str>, mut contract: FileContract) {
         }
         let upper = to_ascii_upper(trimmed)
 
+        if !in_alter_table.is_empty() {
+            extract_alter_drop_clause(trimmed, in_alter_table, file, li + 1u64, mut contract.dropped_fields)
+            if trimmed.contains(";") {
+                in_alter_table = ""
+            }
+            continue
+        }
+
         if in_table.is_empty() && upper.starts_with("ALTER TABLE ") {
             let rest = trimmed[12..trimmed.len()].trim()
+            let up_rest = to_ascii_upper(rest)
+            if up_rest.starts_with("IF EXISTS ") {
+                rest = rest[10..rest.len()].trim()
+                up_rest = to_ascii_upper(rest)
+            }
+            if up_rest.starts_with("ONLY ") {
+                rest = rest[5..rest.len()].trim()
+            }
             let end_t: u64 = 0
-            while end_t < rest.len() && !is_space(rest.byte(end_t)) {
+            while end_t < rest.len() && !is_space(rest.byte(end_t)) && rest.byte(end_t) != 59u8 {
                 end_t = end_t + 1u64
             }
-            let tname = strip_sql_ident_quotes(rest[0..end_t].clone())
+            let tname = normalize_sql_table_name(rest[0..end_t].clone())
             let after_t = rest[end_t..rest.len()].trim()
-            let upper_after = to_ascii_upper(after_t)
-            let col_part: Option<str> = if upper_after.starts_with("DROP COLUMN ") {
-                .Some(after_t[12..after_t.len()].trim())
-            } else if upper_after.starts_with("DROP ") {
-                let maybe = after_t[5..after_t.len()].trim()
-                let up_m = to_ascii_upper(maybe)
-                if up_m.starts_with("CONSTRAINT ") || up_m.starts_with("INDEX ") {
-                    .None
-                } else {
-                    .Some(move maybe)
-                }
-            } else {
-                .None
+            if !after_t.is_empty() {
+                extract_alter_drop_clause(after_t, tname, file, li + 1u64, mut contract.dropped_fields)
             }
-            if col_part is .Some(cp) {
-                let cp_clean = cp.clone()
-                let up_cp = to_ascii_upper(cp_clean)
-                if up_cp.starts_with("IF EXISTS ") {
-                    cp_clean = cp_clean[10..cp_clean.len()].trim()
-                }
-                let end_c: u64 = 0
-                while end_c < cp_clean.len() {
-                    let b = cp_clean.byte(end_c)
-                    if is_space(b) || b == 59u8 || b == 44u8 {
-                        break
-                    }
-                    end_c = end_c + 1u64
-                }
-                let col_name = strip_sql_ident_quotes(cp_clean[0..end_c].clone())
-                if !tname.is_empty() && !col_name.is_empty() {
-                    contract.dropped_fields.push(FieldItem {
-                        owner: move tname,
-                        name: move col_name,
-                        kind: "column",
-                        file: file.clone(),
-                        line: li + 1u64,
-                    })
-                }
+            if !trimmed.contains(";") && !tname.is_empty() {
+                in_alter_table = move tname
             }
             continue
         }
@@ -1581,7 +1662,7 @@ priv fn extract_sql(file: str, lines: Vec<str>, mut contract: FileContract) {
                 }
                 end_t = end_t + 1u64
             }
-            let tname = strip_sql_ident_quotes(rest[0..end_t])
+            let tname = normalize_sql_table_name(rest[0..end_t])
             if !tname.is_empty() {
                 contract.exports.push(ExportItem {
                     kind: "table",
@@ -2059,6 +2140,7 @@ pub fn diff_file_contracts(
                         after: "renamed -> $renamed_to",
                         new_min_args: 0,
                         new_max_args: 0,
+                        new_req_kwonly: [],
                         is_method: old_f.is_method,
                     })
                 } else {
@@ -2073,13 +2155,22 @@ pub fn diff_file_contracts(
                         after: "REMOVED",
                         new_min_args: 0,
                         new_max_args: 0,
+                        new_req_kwonly: [],
                         is_method: old_f.is_method,
                     })
                 }
             },
             .Some(new_f) => {
-                // Breaking arity change: required min increased OR max decreased
-                if new_f.min_args > old_f.min_args || new_f.max_args < old_f.max_args {
+                // Breaking arity / keyword-only change:
+                // required min increased, max decreased, OR new required keyword-only arg added!
+                let added_req_kw = for kw in new_f.req_kwonly.view_of() {
+                    if !old_f.req_kwonly.contains(kw) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if new_f.min_args > old_f.min_args || new_f.max_args < old_f.max_args || added_req_kw {
                     let old_a = format_arity(old_f.min_args, old_f.max_args)
                     let new_a = format_arity(new_f.min_args, new_f.max_args)
                     changes.push(ContractChange {
@@ -2093,6 +2184,7 @@ pub fn diff_file_contracts(
                         after: "${new_f.raw_sig} ($new_a)",
                         new_min_args: new_f.min_args,
                         new_max_args: new_f.max_args,
+                        new_req_kwonly: new_f.req_kwonly.clone(),
                         is_method: new_f.is_method,
                     })
                 }
@@ -2118,6 +2210,7 @@ pub fn diff_file_contracts(
                 after: "REMOVED",
                 new_min_args: 0,
                 new_max_args: 0,
+                new_req_kwonly: [],
                 is_method: false,
             })
         }
@@ -2141,6 +2234,7 @@ pub fn diff_file_contracts(
                 after: "REMOVED",
                 new_min_args: 0,
                 new_max_args: 0,
+                new_req_kwonly: [],
                 is_method: false,
             })
         }
@@ -2169,6 +2263,7 @@ pub fn diff_file_contracts(
                 after: "REMOVED",
                 new_min_args: 0,
                 new_max_args: 0,
+                new_req_kwonly: [],
                 is_method: false,
             })
         }
@@ -2193,6 +2288,7 @@ pub fn diff_file_contracts(
                 after: "DROPPED",
                 new_min_args: 0,
                 new_max_args: 0,
+                new_req_kwonly: [],
                 is_method: false,
             })
         }

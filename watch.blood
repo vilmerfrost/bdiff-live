@@ -596,7 +596,11 @@ priv fn persist_watch_alerts(
                             c_changes.push(ch.clone())
                             claim_sig_buf.push_str(ch.name)
                             claim_sig_buf.push_byte(124u8)
+                            claim_sig_buf.push_str(ch.before)
+                            claim_sig_buf.push_byte(124u8)
                             claim_sig_buf.push_str(ch.after)
+                            claim_sig_buf.push_byte(58u8)
+                            claim_sig_buf.push_u64(ch.line)
                             claim_sig_buf.push_byte(10u8)
                         }
                     }
@@ -923,12 +927,63 @@ priv fn load_single_base_blob(
     res_opt
 }
 
+priv fn prune_missing_children_in_cache(
+    mut state: WatchState,
+    wt_idx: u64,
+    dir_rel: str,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let prefix = "$dir_rel/"
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let merge_base = state.worktrees[wt_idx].merge_base.clone()
+    let to_check: Vec<str> = []
+    for k in state.worktrees[wt_idx].files.keys_view() {
+        if k.starts_with(prefix) {
+            to_check.push(k.clone())
+        }
+    }
+    let any_changed = false
+    for child_rel in to_check {
+        let child_abs = std.path.join(wt_path, child_rel)
+        if (try std.sys.Fs.lstat(child_abs)) is .Err(_) {
+            let have_base = false
+            let cached_base: Option<str> = .None
+            if state.worktrees[wt_idx].files.get_view(child_rel) is .Some(ex) {
+                have_base = ex.base_loaded
+                cached_base = ex.base_content.clone()
+            }
+            let base_opt: Option<str> = if have_base {
+                move cached_base
+            } else {
+                load_single_base_blob(mut state, merge_base, child_rel)
+            }
+            if base_opt.is_none() {
+                if state.worktrees[wt_idx].files.remove(child_rel).is_some() {
+                    any_changed = true
+                }
+            } else {
+                let updated = build_cached_file(
+                    child_rel,
+                    FileChangeKind.Deleted,
+                    true,
+                    base_opt,
+                    true,
+                    .None,
+                )
+                state.worktrees[wt_idx].files.insert(child_rel.clone(), move updated)
+                any_changed = true
+            }
+        }
+    }
+    any_changed
+}
+
 priv fn update_single_file_in_cache(
     mut state: WatchState,
     wt_idx: u64,
     rel_path: str,
     ev_kind: watch.Kind,
 ) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let _ = ev_kind
     // Double-enforce secret fence before ANY stat/read/git operation
     if is_secret_fenced_path(rel_path) {
         state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
@@ -939,57 +994,102 @@ priv fn update_single_file_in_cache(
     let merge_base = state.worktrees[wt_idx].merge_base.clone()
     let abs_path = std.path.join(wt_path, rel_path)
 
-    let exists_on_disk = if ev_kind is .Delete {
-        std.sys.Fs.exists(abs_path) ?? false
-    } else {
-        std.sys.Fs.exists(abs_path) ?? false
-    }
-
     // Retrieve cached base content if already loaded (0 git commands on re-saves!)
     let have_cached = false
     let cached_base: Option<str> = .None
     let cached_cur: Option<str> = .None
+    let cached_deleted = false
     if state.worktrees[wt_idx].files.get_view(rel_path) is .Some(existing) {
         have_cached = existing.base_loaded
         cached_base = existing.base_content.clone()
         cached_cur = existing.current_content.clone()
+        cached_deleted = existing.kind is FileChangeKind.Deleted
     }
 
-    if !exists_on_disk {
-        let base_opt: Option<str> = if have_cached {
-            move cached_base
-        } else {
-            load_single_base_blob(mut state, merge_base, rel_path)
-        }
-        if base_opt.is_none() {
-            // Untracked/new file removed -> drop from changed map completely
-            let removed = state.worktrees[wt_idx].files.remove(rel_path)
-            return removed.is_some()
-        }
-        let updated = build_cached_file(
-            rel_path,
-            FileChangeKind.Deleted,
-            true,
-            base_opt,
-            true,
-            .None,
-        )
-        state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
-        return true
-    }
-
-    // Ignore directory events without reading them as files
-    if (try std.sys.Fs.stat(abs_path)) is .Ok(st) {
-        if !(st.kind is std.sys.FileKind.File) {
-            return false
-        }
+    // Use lstat FIRST so broken symlinks, symlink loops, directories, and >512KB blobs
+    // are detected and skipped WITHOUT following symlinks or allocating buffers!
+    let lstat_res = try std.sys.Fs.lstat(abs_path)
+    match lstat_res {
+        .Err(_) => {
+            // Path does not exist on disk: prune any cached descendants (e.g. deleted/renamed dir)
+            let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
+            let base_opt: Option<str> = if have_cached {
+                move cached_base
+            } else {
+                load_single_base_blob(mut state, merge_base, rel_path)
+            }
+            if base_opt.is_none() {
+                // Untracked/new file removed -> drop from changed map completely (0 ghost alerts!)
+                let removed = state.worktrees[wt_idx].files.remove(rel_path)
+                return removed.is_some() || pruned_kids
+            }
+            if cached_deleted {
+                return pruned_kids
+            }
+            let updated = build_cached_file(
+                rel_path,
+                FileChangeKind.Deleted,
+                true,
+                base_opt,
+                true,
+                .None,
+            )
+            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+            return true
+        },
+        .Ok(st) => {
+            // Skip symlinks (including broken/loop symlinks), directories, FIFOs, and >512KB files safely
+            if !(st.kind is std.sys.FileKind.File) {
+                let pruned = if st.kind is std.sys.FileKind.Dir {
+                    prune_missing_children_in_cache(mut state, wt_idx, rel_path)
+                } else {
+                    false
+                }
+                let removed = state.worktrees[wt_idx].files.remove(rel_path)
+                return removed.is_some() || pruned
+            }
+            if st.len > MAX_TEXT_FILE_BYTES {
+                let removed = state.worktrees[wt_idx].files.remove(rel_path)
+                return removed.is_some()
+            }
+        },
     }
 
     state.total_files_read = state.total_files_read + 1u64
     let cur_opt = read_disk_text_safe(abs_path)
 
+    // Handle hostile unreadable/binary/invalid-UTF-8 files OR file deleted mid-read:
+    if cur_opt.is_none() {
+        if (try std.sys.Fs.lstat(abs_path)) is .Err(_) {
+            // File vanished right between lstat and read
+            let base_opt: Option<str> = if have_cached {
+                move cached_base
+            } else {
+                load_single_base_blob(mut state, merge_base, rel_path)
+            }
+            if base_opt.is_none() {
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+            }
+            if cached_deleted {
+                return false
+            }
+            let updated = build_cached_file(
+                rel_path,
+                FileChangeKind.Deleted,
+                true,
+                base_opt,
+                true,
+                .None,
+            )
+            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+            return true
+        }
+        // Hostile file (NUL bytes, invalid UTF-8, >512KB): drop cleanly without ghost alerts!
+        return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+    }
+
     // Fast path: duplicate filesystem event with identical content -> skip re-parse!
-    if have_cached && cur_opt == cached_cur {
+    if have_cached && !cached_deleted && cur_opt == cached_cur {
         return false
     }
 
