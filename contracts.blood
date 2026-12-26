@@ -60,7 +60,7 @@ pub struct FileContract {
     pub manifest_entries: Vec<ManifestEntry>,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum ContractChangeKind {
     FuncRemoved,
     FuncRenamed,
@@ -70,6 +70,7 @@ pub enum ContractChangeKind {
     FieldRemoved,
 }
 
+@derive(std.Json)
 pub struct ContractChange {
     pub kind: ContractChangeKind,
     pub name: str,

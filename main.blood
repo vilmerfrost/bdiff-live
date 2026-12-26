@@ -55,7 +55,7 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -335,6 +335,238 @@ priv fn run_alerts_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
     }
 }
 
+priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    // Instant 0-byte exit 0 when BDIFF_OFF=1 (never blocks a claim!)
+    if is_bdiff_off() {
+        return 0u8
+    }
+
+    let alerts_dir = ""
+    let files: Vec<str> = []
+    let branch = ""
+    let repo_path = ""
+    let base_ref = "main"
+    let base_explicit = false
+    let json_mode = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--alerts-dir" {
+            if i + 1u64 >= args.len() {
+                return 0u8
+            }
+            alerts_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--alerts-dir=") {
+            alerts_dir = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--files" || arg == "--file" {
+            if i + 1u64 >= args.len() {
+                return 0u8
+            }
+            files.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg.starts_with("--files=") {
+            files.push(arg[8..arg.len()].clone())
+            i = i + 1u64
+        } else if arg.starts_with("--file=") {
+            files.push(arg[7..arg.len()].clone())
+            i = i + 1u64
+        } else if arg == "--branch" {
+            if i + 1u64 >= args.len() {
+                return 0u8
+            }
+            branch = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--branch=") {
+            branch = arg[9..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--repo" {
+            if i + 1u64 >= args.len() {
+                return 0u8
+            }
+            repo_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--repo=") {
+            repo_path = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--base" {
+            if i + 1u64 >= args.len() {
+                return 0u8
+            }
+            base_ref = args[i + 1u64].clone()
+            base_explicit = true
+            i = i + 2u64
+        } else if arg.starts_with("--base=") {
+            base_ref = arg[7..arg.len()].clone()
+            base_explicit = true
+            i = i + 1u64
+        } else if !arg.starts_with("-") {
+            files.push(move arg)
+            i = i + 1u64
+        } else {
+            // Non-blocking invariant: never block a claim on unknown flag
+            i = i + 1u64
+        }
+    }
+
+    let res = run_claim_check(ClaimCheckOptions {
+        alerts_dir: move alerts_dir,
+        files: move files,
+        branch: move branch,
+        repo_path: move repo_path,
+        base_ref: move base_ref,
+        base_explicit,
+        json_mode,
+    })
+
+    if json_mode {
+        write_stdout_str(format_claim_check_json(res))
+    } else {
+        let txt = format_claim_check_text(res)
+        if !txt.is_empty() {
+            write_stdout_str(txt)
+        }
+    }
+    0u8
+}
+
+priv fn run_train_order_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let repo_path = ""
+    let base_ref = "main"
+    let base_explicit = false
+    let branches: Vec<str> = []
+    let alerts_dir = ""
+    let json_mode = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--repo" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live train-order: missing value for --repo")
+                return 2u8
+            }
+            repo_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--repo=") {
+            repo_path = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--base" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live train-order: missing value for --base")
+                return 2u8
+            }
+            base_ref = args[i + 1u64].clone()
+            base_explicit = true
+            i = i + 2u64
+        } else if arg.starts_with("--base=") {
+            base_ref = arg[7..arg.len()].clone()
+            base_explicit = true
+            i = i + 1u64
+        } else if arg == "--branches" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live train-order: missing value for --branches")
+                return 2u8
+            }
+            branches.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg.starts_with("--branches=") {
+            branches.push(arg[11..arg.len()].clone())
+            i = i + 1u64
+        } else if arg == "--alerts-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live train-order: missing value for --alerts-dir")
+                return 2u8
+            }
+            alerts_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--alerts-dir=") {
+            alerts_dir = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else if !arg.starts_with("-") {
+            repo_path = move arg
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("bdiff-live train-order: unknown option '$arg'")
+            return 2u8
+        }
+    }
+
+    if repo_path.is_empty() && alerts_dir.is_empty() {
+        repo_path = "."
+    }
+
+    try {
+        let report = run_train_order(TrainOrderOptions {
+            repo_path: move repo_path,
+            base_ref: move base_ref,
+            base_explicit,
+            branches: move branches,
+            alerts_dir: move alerts_dir,
+            json_mode,
+        })?
+        if json_mode {
+            write_stdout_str(format_train_order_json(report))
+        } else {
+            write_stdout_str(format_train_order_text(report))
+        }
+        0u8
+    } catch {
+        ScanError.InvalidRepo { path, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live train-order: invalid repo '$path': $reason")
+            1u8
+        },
+        ScanError.InvalidBase { base_ref: br, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live train-order: invalid base '$br': $reason")
+            1u8
+        },
+        ScanError.GitFailed { message } => {
+            std.sys.Stdio.eprintln("bdiff-live train-order: $message")
+            1u8
+        },
+    }
+}
+
+priv fn run_mcp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let alerts_dir = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--alerts-dir" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live mcp: missing value for --alerts-dir")
+                return 2u8
+            }
+            alerts_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--alerts-dir=") {
+            alerts_dir = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("bdiff-live mcp: unknown option '$arg'")
+            return 2u8
+        }
+    }
+    run_mcp_stdio(McpOptions { alerts_dir: move alerts_dir })
+}
+
 priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
     let _res = try std.sys.Stdio.write_out(s)
 }
@@ -360,6 +592,15 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     if first == "alerts" {
         return run_alerts_cli(args)
     }
+    if first == "claim-check" {
+        return run_claim_check_cli(args)
+    }
+    if first == "train-order" {
+        return run_train_order_cli(args)
+    }
+    if first == "mcp" {
+        return run_mcp_cli(args)
+    }
     if first == "torture-check" {
         let json_mode = false
         for idx in 1..args.len() {
@@ -377,7 +618,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
         return run_torture_cli(json_mode)
     }
     if first != "scan" {
-        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'watch', 'alerts', or 'torture-check')")
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'watch', 'alerts', 'claim-check', 'train-order', 'mcp', or 'torture-check')")
         std.sys.Stdio.eprintln(usage_text())
         return 2u8
     }

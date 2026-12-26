@@ -1,0 +1,636 @@
+namespace bdiff_live
+
+pub struct TrainOrderOptions {
+    pub repo_path: str,
+    pub base_ref: str,
+    pub base_explicit: bool,
+    pub branches: Vec<str>,
+    pub alerts_dir: str,
+    pub json_mode: bool,
+}
+
+@derive(std.Json)
+pub struct TrainOrderingHint {
+    pub producer: str,
+    pub consumer: str,
+    pub producer_lane: str,
+    pub consumer_lane: str,
+    pub source: str,
+    pub detector: str,
+    pub kind: str,
+    pub reason: str,
+    pub detail: str,
+    pub file_a: str,
+    pub line_a: u64,
+    pub file_b: str,
+    pub line_b: u64,
+}
+
+@derive(std.Json)
+pub struct TrainOrderingCycle {
+    pub branches: Vec<str>,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct PreFlightConflict {
+    pub branch_a: str,
+    pub branch_b: str,
+    pub lane_a: str,
+    pub lane_b: str,
+    pub file: str,
+    pub line_a: u64,
+    pub line_b: u64,
+    pub kind: str,
+    pub detector: str,
+    pub summary: str,
+}
+
+@derive(std.Json)
+pub struct TrainOrderReport {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub base_sha: str,
+    pub elapsed_ms: u64,
+    pub branches: Vec<str>,
+    pub worktrees: Vec<WorktreeSummary>,
+    pub ordering_hints: Vec<TrainOrderingHint>,
+    pub ordering_cycles: Vec<TrainOrderingCycle>,
+    pub pre_flight_text_conflicts: Vec<PreFlightConflict>,
+    pub safe_batch_candidates: Vec<Vec<str>>,
+    pub recommended_order: Vec<str>,
+    pub reordered: bool,
+    pub alerts: Vec<CollisionAlert>,
+}
+
+priv fn is_directed_contract_alert(detector: str, kind: str) -> bool {
+    if detector == "merge3" || detector == "manifest" {
+        return false
+    }
+    if detector == "signature" || detector == "flag_export" || detector == "schema" {
+        return true
+    }
+    kind == "SEMANTIC_BREAK"
+        || kind == "FLAG_BREAK"
+        || kind == "EXPORT_BREAK"
+        || kind == "SCHEMA_BREAK"
+}
+
+priv fn resolve_branch_name(
+    raw: str,
+    lane_to_branch: Map<str, str>,
+) -> str {
+    let cleaned = strip_branch_prefix(raw)
+    if lane_to_branch.get_view(cleaned) is .Some(mapped) {
+        let br = strip_branch_prefix(mapped.to_owned())
+        if !br.is_empty() {
+            return br
+        }
+    }
+    cleaned
+}
+
+priv fn find_cycle_in_unplaced(
+    n: u64,
+    placed: Vec<bool>,
+    in_adj: Vec<Vec<u64>>,
+) -> Vec<u64> {
+    let start: u64 = 0u64
+    for i in 0..n {
+        if !placed[i] {
+            start = i
+            break
+        }
+    }
+
+    let path: Vec<u64> = []
+    let pos_in_path: Map<u64, u64> = Map.new()
+    let cur = start
+    while true {
+        if pos_in_path.get_cloned(cur) is .Some(loop_start) {
+            let cycle: Vec<u64> = []
+            for k in loop_start..path.len() {
+                cycle.push(path[k])
+            }
+            return cycle
+        }
+        pos_in_path.insert(cur, path.len())
+        path.push(cur)
+
+        let next_pred = std.u64.MAX
+        let preds = in_adj[cur]
+        for p in preds {
+            if !placed[p] && p < next_pred {
+                next_pred = p
+            }
+        }
+        if next_pred == std.u64.MAX {
+            return [cur]
+        }
+        cur = next_pred
+    }
+    [start]
+}
+
+priv fn build_safe_batches(
+    recommended_order: Vec<str>,
+    hints: Vec<TrainOrderingHint>,
+    conflicts: Vec<PreFlightConflict>,
+) -> Vec<Vec<str>> {
+    let n = recommended_order.len()
+    if n == 0u64 {
+        return []
+    }
+
+    let pos: Map<str, u64> = Map.new()
+    for i in 0..n {
+        pos.insert(recommended_order[i].clone(), i)
+    }
+
+    // Forward-only precedence constraints matching recommended_order (cycles already broken!)
+    let preds: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        preds.push([])
+    }
+    for h in hints {
+        if pos.get_cloned(h.producer) is .Some(pi) {
+            if pos.get_cloned(h.consumer) is .Some(ci) {
+                if pi < ci {
+                    preds[ci].push(pi)
+                }
+            }
+        }
+    }
+
+    // Symmetric text-conflict pair set so conflicting branches never land in the same batch
+    let conflict_pairs: Set<str> = Set.new()
+    for c in conflicts {
+        conflict_pairs.insert("${c.branch_a}|${c.branch_b}")
+        conflict_pairs.insert("${c.branch_b}|${c.branch_a}")
+    }
+
+    let assigned: Vec<bool> = []
+    for _ in 0..n {
+        assigned.push(false)
+    }
+    let remaining = n
+    let batches: Vec<Vec<str>> = []
+
+    while remaining > 0u64 {
+        let wave_idxs: Vec<u64> = []
+        let wave_names: Vec<str> = []
+
+        for i in 0..n {
+            if assigned[i] {
+                continue
+            }
+            // All forward producers must already be assigned in an earlier wave
+            let ready = for p in preds[i] {
+                if !assigned[p] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !ready {
+                continue
+            }
+            // Must have no 3-way text conflict with any branch already placed in this wave
+            let b = recommended_order[i].clone()
+            let has_conflict = for w in wave_names {
+                if conflict_pairs.contains("$b|$w") {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_conflict {
+                continue
+            }
+            wave_idxs.push(i)
+            wave_names.push(move b)
+        }
+
+        // Defensive progress guarantee
+        if wave_idxs.is_empty() {
+            for i in 0..n {
+                if !assigned[i] {
+                    wave_idxs.push(i)
+                    wave_names.push(recommended_order[i].clone())
+                    break
+                }
+            }
+        }
+
+        for wi in wave_idxs {
+            assigned[wi] = true
+            remaining = remaining - 1u64
+        }
+        batches.push(move wave_names)
+    }
+
+    batches
+}
+
+// Pure deterministic merge-train ordering & preflight engine.
+// Produces exact `bmerge plan --bdiff-json`-compatible output:
+//   - `worktrees` (`lane` -> `branch` mapping)
+//   - directed producer -> consumer `ordering_hints`
+//   - `pre_flight_text_conflicts` flagging 3-way text conflicts before boarding
+//   - `safe_batch_candidates` (conflict-free, dependency-ordered speculative waves)
+//   - `recommended_order` via stable Kahn topological sort with deterministic cycle breaking
+pub fn compute_train_order(
+    repo: str,
+    base: str,
+    base_sha: str,
+    worktrees: Vec<WorktreeSummary>,
+    alerts: Vec<CollisionAlert>,
+    requested_branches: Vec<str>,
+    elapsed_ms: u64,
+) -> TrainOrderReport {
+    let norm_base = strip_branch_prefix(base)
+
+    // Map lane <-> branch from discovered worktrees
+    let lane_to_branch: Map<str, str> = Map.new()
+    for wt in worktrees {
+        let br = strip_branch_prefix(wt.branch)
+        let eff_br = if br.is_empty() { strip_branch_prefix(wt.lane) } else { move br }
+        if !wt.lane.is_empty() && !eff_br.is_empty() {
+            lane_to_branch.insert(wt.lane.clone(), eff_br.clone())
+            lane_to_branch.insert(strip_branch_prefix(wt.lane), move eff_br)
+        }
+    }
+
+    // Build deduplicated ordered candidate branch list
+    let candidates: Vec<str> = []
+    let candidate_set: Set<str> = Set.new()
+    if !requested_branches.is_empty() {
+        for raw in requested_branches {
+            let parts = raw.split(",")
+            for part in parts {
+                let b = resolve_branch_name(part, lane_to_branch)
+                if !b.is_empty() && !candidate_set.contains(b) {
+                    candidate_set.insert(b.clone())
+                    candidates.push(move b)
+                }
+            }
+        }
+    } else {
+        for wt in worktrees {
+            let br = strip_branch_prefix(wt.branch)
+            let eff = if br.is_empty() { strip_branch_prefix(wt.lane) } else { move br }
+            if !eff.is_empty() && eff != norm_base && !candidate_set.contains(eff) {
+                candidate_set.insert(eff.clone())
+                candidates.push(move eff)
+            }
+        }
+        // Also include any branches referenced in alerts even if absent from worktrees list
+        for a in alerts {
+            let ba = resolve_branch_name(a.lane_a, lane_to_branch)
+            if !ba.is_empty() && ba != norm_base && !candidate_set.contains(ba) {
+                candidate_set.insert(ba.clone())
+                candidates.push(move ba)
+            }
+            let bb = resolve_branch_name(a.lane_b, lane_to_branch)
+            if !bb.is_empty() && bb != norm_base && !candidate_set.contains(bb) {
+                candidate_set.insert(bb.clone())
+                candidates.push(move bb)
+            }
+        }
+    }
+
+    // Filter worktrees & alerts to candidate scope when requested_branches was explicit
+    let scoped_worktrees: Vec<WorktreeSummary> = []
+    for wt in worktrees {
+        let br = strip_branch_prefix(wt.branch)
+        let eff = if br.is_empty() { strip_branch_prefix(wt.lane) } else { move br }
+        if candidate_set.contains(eff) || requested_branches.is_empty() {
+            scoped_worktrees.push(WorktreeSummary {
+                lane: wt.lane.clone(),
+                path: wt.path.clone(),
+                branch: eff,
+                head_sha: wt.head_sha.clone(),
+                merge_base: wt.merge_base.clone(),
+                commits_ahead: wt.commits_ahead,
+                dirty_files: wt.dirty_files,
+                changed_files: wt.changed_files,
+            })
+        }
+    }
+
+    let n = candidates.len()
+    let branch_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        branch_idx.insert(candidates[i].clone(), i)
+    }
+
+    let out_adj: Vec<Vec<u64>> = []
+    let in_adj: Vec<Vec<u64>> = []
+    let in_degree: Vec<u64> = []
+    for _ in 0..n {
+        out_adj.push([])
+        in_adj.push([])
+        in_degree.push(0u64)
+    }
+
+    let hints: Vec<TrainOrderingHint> = []
+    let cycles: Vec<TrainOrderingCycle> = []
+    let preflight_conflicts: Vec<PreFlightConflict> = []
+    let scoped_alerts: Vec<CollisionAlert> = []
+    let seen_edges: Set<str> = Set.new()
+    let seen_conflicts: Set<str> = Set.new()
+
+    for a in alerts {
+        let ba = resolve_branch_name(a.lane_a, lane_to_branch)
+        let bb = resolve_branch_name(a.lane_b, lane_to_branch)
+        if !candidate_set.contains(ba) || !candidate_set.contains(bb) {
+            continue
+        }
+        scoped_alerts.push(a.clone())
+
+        if a.kind == "TEXT_CONFLICT" || a.detector == "merge3" {
+            let ck = if ba <= bb {
+                "$ba|$bb|${a.file_a}|${a.line_a}|${a.line_b}"
+            } else {
+                "$bb|$ba|${a.file_a}|${a.line_b}|${a.line_a}"
+            }
+            if !seen_conflicts.contains(ck) {
+                seen_conflicts.insert(move ck)
+                preflight_conflicts.push(PreFlightConflict {
+                    branch_a: ba.clone(),
+                    branch_b: bb.clone(),
+                    lane_a: a.lane_a.clone(),
+                    lane_b: a.lane_b.clone(),
+                    file: a.file_a.clone(),
+                    line_a: a.line_a,
+                    line_b: a.line_b,
+                    kind: a.kind.clone(),
+                    detector: a.detector.clone(),
+                    summary: a.summary.clone(),
+                })
+            }
+            continue
+        }
+
+        if is_directed_contract_alert(a.detector, a.kind) {
+            let p_opt = branch_idx.get_cloned(ba)
+            let c_opt = branch_idx.get_cloned(bb)
+            if p_opt is .Some(p_idx) {
+                if c_opt is .Some(c_idx) {
+                    if p_idx == c_idx {
+                        let sk = "$p_idx->$c_idx"
+                        if !seen_edges.contains(sk) {
+                            seen_edges.insert(move sk)
+                            cycles.push(TrainOrderingCycle {
+                                branches: [ba.clone()],
+                                detail: "self-dependency cycle on '$ba' ignored",
+                            })
+                        }
+                        continue
+                    }
+                    let ek = "$p_idx->$c_idx"
+                    if !seen_edges.contains(ek) {
+                        seen_edges.insert(move ek)
+                        out_adj[p_idx].push(c_idx)
+                        in_adj[c_idx].push(p_idx)
+                        in_degree[c_idx] = in_degree[c_idx] + 1u64
+                        let src = if !a.detector.is_empty() {
+                            "bdiff-live:${a.detector}"
+                        } else {
+                            "bdiff-live"
+                        }
+                        let reason = if !a.summary.is_empty() {
+                            a.summary.clone()
+                        } else {
+                            "$ba updates contract (${a.change_a}) referenced by $bb"
+                        }
+                        hints.push(TrainOrderingHint {
+                            producer: ba.clone(),
+                            consumer: bb.clone(),
+                            producer_lane: a.lane_a.clone(),
+                            consumer_lane: a.lane_b.clone(),
+                            source: move src,
+                            detector: a.detector.clone(),
+                            kind: a.kind.clone(),
+                            reason: reason.clone(),
+                            detail: move reason,
+                            file_a: a.file_a.clone(),
+                            line_a: a.line_a,
+                            file_b: a.file_b.clone(),
+                            line_b: a.line_b,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Stable Kahn topological sort with deterministic cycle breaking
+    let placed: Vec<bool> = []
+    for _ in 0..n {
+        placed.push(false)
+    }
+    let ordered: Vec<str> = []
+    let placed_count: u64 = 0u64
+
+    while placed_count < n {
+        let chosen = std.u64.MAX
+        for i in 0..n {
+            if !placed[i] && in_degree[i] == 0u64 {
+                chosen = i
+                break
+            }
+        }
+
+        if chosen == std.u64.MAX {
+            let cycle_idxs = find_cycle_in_unplaced(n, placed, in_adj)
+            cycle_idxs.sort()
+            let cycle_names: Vec<str> = []
+            for ci in cycle_idxs {
+                cycle_names.push(candidates[ci].clone())
+            }
+            let break_idx = cycle_idxs[0]
+            let break_name = candidates[break_idx].clone()
+            let joined = std.text.join(cycle_names, ", ")
+            cycles.push(TrainOrderingCycle {
+                branches: move cycle_names,
+                detail: "dependency cycle detected among [$joined]; breaking at '$break_name' to preserve deterministic order",
+            })
+            chosen = break_idx
+        }
+
+        placed[chosen] = true
+        placed_count = placed_count + 1u64
+        ordered.push(candidates[chosen].clone())
+
+        for v in out_adj[chosen] {
+            if !placed[v] && in_degree[v] > 0u64 {
+                in_degree[v] = in_degree[v] - 1u64
+            }
+        }
+    }
+
+    let safe_batches = build_safe_batches(ordered, hints, preflight_conflicts)
+    let reordered = ordered != candidates
+
+    TrainOrderReport {
+        version: version(),
+        repo: repo.clone(),
+        base: base.clone(),
+        base_sha: base_sha.clone(),
+        elapsed_ms,
+        branches: move candidates,
+        worktrees: move scoped_worktrees,
+        ordering_hints: move hints,
+        ordering_cycles: move cycles,
+        pre_flight_text_conflicts: move preflight_conflicts,
+        safe_batch_candidates: move safe_batches,
+        recommended_order: move ordered,
+        reordered,
+        alerts: move scoped_alerts,
+    }
+}
+
+priv fn try_train_order_from_alerts_dir(
+    opts: TrainOrderOptions,
+    timer: std.time.Timer,
+) -> Option<TrainOrderReport> needs { std.sys.Fs, std.sys.Clock } {
+    if opts.alerts_dir.is_empty() {
+        return .None
+    }
+    let idx_path = std.path.join(opts.alerts_dir, "index.json")
+    let sum_path = std.path.join(opts.alerts_dir, "summary.json")
+    let idx_txt_opt: Option<str> = try std.sys.Fs.read_text(idx_path)
+    let idx_txt = idx_txt_opt?
+    let sum_txt_opt: Option<str> = try std.sys.Fs.read_text(sum_path)
+    let sum_txt = sum_txt_opt?
+    let idx_opt: Option<AlertsIndexFile> = try std.json.decode<AlertsIndexFile>(idx_txt)
+    let idx = idx_opt?
+    let sum_opt: Option<WatchSummaryFile> = try std.json.decode<WatchSummaryFile>(sum_txt)
+    let sum = sum_opt?
+
+    let wt_summaries: Vec<WorktreeSummary> = []
+    for ent in idx.lanes {
+        wt_summaries.push(WorktreeSummary {
+            lane: ent.lane.clone(),
+            path: ent.worktree.clone(),
+            branch: strip_branch_prefix(ent.branch),
+            head_sha: "",
+            merge_base: "",
+            commits_ahead: false,
+            dirty_files: 0u64,
+            changed_files: 0u64,
+        })
+    }
+
+    let eff_repo = if !opts.repo_path.is_empty() { opts.repo_path } else { sum.repo }
+    let eff_base = if opts.base_explicit { opts.base_ref } else { sum.base }
+    .Some(compute_train_order(
+        eff_repo,
+        eff_base,
+        sum.base_sha,
+        wt_summaries,
+        sum.alerts,
+        opts.branches,
+        timer.elapsed_ms(),
+    ))
+}
+
+pub fn run_train_order(
+    opts: TrainOrderOptions,
+) -> TrainOrderReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+    let timer = std.time.Timer.start()
+    if try_train_order_from_alerts_dir(opts, timer) is .Some(cached) {
+        return cached
+    }
+
+    let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
+    let disc = discover_worktrees(opts.repo_path, base_ref, opts.base_explicit)?
+    let all_wts = disc.all_worktrees.clone()
+    let report = analyze_collisions(disc, 0u64)
+
+    // Ensure requested clean worktrees also have lane -> branch mappings in worktrees[]
+    let merged_wts: Vec<WorktreeSummary> = report.worktrees.clone()
+    let seen_lanes: Set<str> = Set.new()
+    for w in merged_wts {
+        seen_lanes.insert(w.lane.clone())
+    }
+    for kw in all_wts {
+        if !seen_lanes.contains(kw.lane_name) {
+            seen_lanes.insert(kw.lane_name.clone())
+            merged_wts.push(WorktreeSummary {
+                lane: kw.lane_name.clone(),
+                path: kw.path.clone(),
+                branch: strip_branch_prefix(kw.branch),
+                head_sha: kw.head_sha.clone(),
+                merge_base: kw.merge_base.clone(),
+                commits_ahead: kw.commits_ahead,
+                dirty_files: 0u64,
+                changed_files: 0u64,
+            })
+        }
+    }
+
+    compute_train_order(
+        report.repo,
+        report.base,
+        report.base_sha,
+        merged_wts,
+        report.alerts,
+        opts.branches,
+        timer.elapsed_ms(),
+    )
+}
+
+pub fn format_train_order_text(report: TrainOrderReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let short_sha = if report.base_sha.len() >= 7u64 {
+        report.base_sha[0..7].clone()
+    } else {
+        report.base_sha.clone()
+    }
+    out.push_str("bdiff-live train-order  repo=${report.repo}  base=${report.base} ($short_sha)  ${report.elapsed_ms} ms\n")
+    let order_str = if report.recommended_order.is_empty() {
+        "(none)"
+    } else {
+        std.text.join(report.recommended_order, " -> ")
+    }
+    out.push_str("recommended order: $order_str\n")
+
+    if !report.ordering_hints.is_empty() {
+        out.push_str("\nordering hints (${report.ordering_hints.len()}):\n")
+        for h in report.ordering_hints {
+            out.push_str("  ${h.producer} -> ${h.consumer} [${h.source}] ${h.reason}\n")
+        }
+    }
+
+    if !report.ordering_cycles.is_empty() {
+        out.push_str("\ncycles (${report.ordering_cycles.len()}):\n")
+        for cyc in report.ordering_cycles {
+            out.push_str("  [cycle] ${cyc.detail}\n")
+        }
+    }
+
+    if !report.pre_flight_text_conflicts.is_empty() {
+        out.push_str("\npre-flight text conflicts (${report.pre_flight_text_conflicts.len()}):\n")
+        for c in report.pre_flight_text_conflicts {
+            out.push_str("  [TEXT_CONFLICT] ${c.branch_a} <-> ${c.branch_b} on ${c.file}:${c.line_a}/${c.line_b}\n")
+        }
+    }
+
+    if !report.safe_batch_candidates.is_empty() {
+        out.push_str("\nsafe batch candidates (${report.safe_batch_candidates.len()}):\n")
+        for i in 0..report.safe_batch_candidates.len() {
+            let wave = std.text.join(report.safe_batch_candidates[i], ", ")
+            out.push_str("  batch ${i + 1u64}: [$wave]\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn format_train_order_json(report: TrainOrderReport) -> str {
+    let body = std.json.encode_pretty(report)
+    "$body\n"
+}

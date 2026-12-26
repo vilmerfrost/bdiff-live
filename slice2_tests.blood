@@ -1,0 +1,575 @@
+namespace bdiff_live
+
+priv fn s2_git_ok(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn s2_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn s2_init_repo(root: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = s2_git_ok(root, ["init", "-b", "main"])?
+    let _2 = s2_git_ok(root, ["config", "user.name", "Slice2 Test Bot"])?
+    let _3 = s2_git_ok(root, ["config", "user.email", "slice2-test@example.com"])?
+    let _4 = s2_git_ok(root, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn s2_commit(cwd: str, msg: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = s2_git_ok(cwd, ["add", "-A"])?
+    let _2 = s2_git_ok(cwd, ["commit", "-m", msg.clone()])?
+}
+
+priv fn s2_wt_add(repo: str, wt_path: str, branch: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = s2_git_ok(repo, ["worktree", "add", "-b", branch.clone(), wt_path.clone(), "main"])?
+}
+
+priv fn s2_pos_of(items: Vec<str>, target: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return i
+        }
+    }
+    999999u64
+}
+
+priv fn s2_frame_cl(body: str) -> str {
+    let n = std.bytes.of_str(body).len()
+    "Content-Length: $n\r\n\r\n$body"
+}
+
+priv fn s2_process_mcp_stream(
+    raw_stream: str,
+    default_alerts_dir: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(raw_stream.len())
+    buf.push_str(raw_stream)
+    let frames: Vec<str> = []
+    drain_mcp_buffer(mut buf, default_alerts_dir, mut frames)
+    if buf.len() > 0u64 && !starts_with_ci(buf.view_of(), "content-length:") {
+        let tail = std.text.from_utf8_lossy(buf.view_of())
+        if handle_mcp_message(tail, default_alerts_dir) is .Some(resp) {
+            frames.push(format_framed_response(resp, false))
+        }
+    }
+    frames
+}
+
+priv fn s2_extract_tool_text(rpc_resp: str) -> (str, bool) fails { std.json.Bad } {
+    let doc = std.json.Value.parse(rpc_resp)?
+    let res = doc.get_view("result")
+    assert(res.is_some())
+    let .Some(rv) = res else { return ("", true) }
+    let is_err = match rv.get_view("isError") {
+        .Some(ev) => ev.as_bool() ?? false,
+        .None => false,
+    }
+    let content = rv.get_view("content")
+    assert(content.is_some())
+    let .Some(cv) = content else { return ("", true) }
+    assert(cv.is_array() && cv.len() >= 1u64)
+    let .Some(first) = cv.at_view(0u64) else { return ("", true) }
+    let txt = match first.get_view("text") {
+        .Some(tv) => tv.as_str() ?? "",
+        .None => "",
+    }
+    (move txt, is_err)
+}
+
+test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_off" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_s2_claim_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_prod = tmp.join("wt-producer")?
+        let wt_cons = tmp.join("wt-consumer")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        s2_init_repo(repo)?
+        s2_write(
+            std.path.join(repo, "billing.py"),
+            "def compute_invoice(amount, rate):\n    return amount * (1 + rate)\n",
+        )?
+        s2_write(
+            std.path.join(repo, "cli.py"),
+            "def parse(parser):\n    parser.add_argument('--strict-tax', action='store_true')\n",
+        )?
+        s2_write(
+            std.path.join(repo, "checkout.py"),
+            "from billing import compute_invoice\n\ndef run_checkout():\n    return compute_invoice(100, 0.25)\n",
+        )?
+        s2_write(
+            std.path.join(repo, "runner.py"),
+            "import cli\n\ndef invoke():\n    return ['tool', '--strict-tax']\n",
+        )?
+        s2_write(
+            std.path.join(repo, "shared.py"),
+            "VERSION = '1.0'\nMODE = 'standard'\n",
+        )?
+        s2_write(
+            std.path.join(repo, "unrelated.py"),
+            "def helper_zero():\n    return 42\n",
+        )?
+        s2_commit(repo, "base")?
+
+        s2_wt_add(repo, wt_prod, "lane/producer")?
+        s2_wt_add(repo, wt_cons, "lane/consumer")?
+
+        // Producer lane breaks compute_invoice arity, removes --strict-tax flag, edits shared.py,
+        // and creates a secret .env file that MUST be fenced!
+        s2_write(
+            std.path.join(wt_prod, "billing.py"),
+            "def compute_invoice(amount, rate, currency):\n    return (amount * (1 + rate), currency)\n",
+        )?
+        s2_write(
+            std.path.join(wt_prod, "cli.py"),
+            "def parse(parser):\n    parser.add_argument('--tax-mode', default='auto')\n",
+        )?
+        s2_write(
+            std.path.join(wt_prod, "shared.py"),
+            "VERSION = '2.0'\nMODE = 'standard'\n",
+        )?
+        s2_write(
+            std.path.join(wt_prod, ".env"),
+            "SECRET_TOKEN=CANARY_CLAIM_ENV_001\n",
+        )?
+
+        // Populate live alert cache via watch_state_init (note: lane/consumer hasn't even edited yet!)
+        let (_state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
+
+        // 1. Consumer claims checkout.py + runner.py -> catches BOTH arity break AND flag break in <2 ms!
+        let r_break = run_claim_check(ClaimCheckOptions {
+            alerts_dir: alerts_dir.clone(),
+            files: ["checkout.py,runner.py"],
+            branch: "lane/consumer",
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            json_mode: false,
+        })
+        assert(!r_break.disabled)
+        assert(r_break.source == "alerts_cache")
+        assert(r_break.elapsed_us < 2000u64)
+        assert(r_break.matches.len() == 2u64)
+
+        let has_arity = false
+        let has_flag = false
+        for m in r_break.matches {
+            if m.kind == "SEMANTIC_BREAK" && m.other_lane == "lane/producer" && m.claimed_file == "checkout.py" {
+                has_arity = true
+            }
+            if m.kind == "FLAG_BREAK" && m.other_lane == "lane/producer" && m.claimed_file == "runner.py" {
+                has_flag = true
+            }
+        }
+        assert(has_arity)
+        assert(has_flag)
+        let txt_break = format_claim_check_text(r_break)
+        assert(txt_break.contains("bdiff-live heads-up:"))
+        assert(txt_break.contains("[SEMANTIC_BREAK]"))
+        assert(txt_break.contains("[FLAG_BREAK]"))
+        assert(!txt_break.contains("CANARY_CLAIM_"))
+
+        // 2. Claiming shared.py flags FILE_OVERLAP with lane/producer in <2 ms
+        let r_overlap = run_claim_check(ClaimCheckOptions {
+            alerts_dir: alerts_dir.clone(),
+            files: ["shared.py"],
+            branch: "lane/consumer",
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            json_mode: false,
+        })
+        assert(r_overlap.elapsed_us < 2000u64)
+        assert(r_overlap.matches.len() == 1u64)
+        assert(r_overlap.matches[0].kind == "FILE_OVERLAP")
+        assert(r_overlap.matches[0].other_lane == "lane/producer")
+
+        // 3. Producer claiming its OWN files gets 0 self-alerts!
+        let r_self = run_claim_check(ClaimCheckOptions {
+            alerts_dir: alerts_dir.clone(),
+            files: ["shared.py", "checkout.py"],
+            branch: "lane/producer",
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            json_mode: false,
+        })
+        assert(r_self.elapsed_us < 2000u64)
+        assert(r_self.matches.is_empty())
+
+        // 4. Unrelated claim + secret-fenced paths -> clean empty, 0 leaks, secret files skipped!
+        let r_clean = run_claim_check(ClaimCheckOptions {
+            alerts_dir: alerts_dir.clone(),
+            files: [".env,.env.local,id_rsa,secret.pem,unrelated.py"],
+            branch: "lane/consumer",
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            json_mode: true,
+        })
+        assert(r_clean.elapsed_us < 2000u64)
+        assert(r_clean.matches.is_empty())
+        assert(r_clean.secret_files_skipped == 4u64)
+        assert(r_clean.files.len() == 1u64)
+        assert(r_clean.files[0] == "unrelated.py")
+        assert(format_claim_check_text(r_clean).is_empty())
+        let clean_json = format_claim_check_json(r_clean)
+        assert(!clean_json.contains(".env"))
+        assert(!clean_json.contains("id_rsa"))
+        assert(!clean_json.contains("secret.pem"))
+        assert(!clean_json.contains("CANARY_CLAIM_"))
+
+        // 5. Fallback quick scan (no --alerts-dir) ALSO catches cross-lane break
+        let r_fallback = run_claim_check(ClaimCheckOptions {
+            alerts_dir: "",
+            files: ["checkout.py"],
+            branch: "lane/consumer",
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            json_mode: false,
+        })
+        assert(r_fallback.source == "live_scan")
+        assert(r_fallback.matches.len() == 1u64)
+        assert(r_fallback.matches[0].kind == "SEMANTIC_BREAK")
+
+        // 6. BDIFF_OFF=1 -> instant disabled 0-byte result
+        let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let r_off = run_claim_check(ClaimCheckOptions {
+                alerts_dir: alerts_dir.clone(),
+                files: ["checkout.py"],
+                branch: "lane/consumer",
+                repo_path: repo.clone(),
+                base_ref: "main",
+                base_explicit: true,
+                json_mode: false,
+            })
+            assert(r_off.disabled)
+            assert(r_off.matches.is_empty())
+            assert(format_claim_check_text(r_off).is_empty())
+        }
+    }
+}
+
+test "slice2_train_order_bmerge_compatible_conflicts_and_cycle_handling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_s2_train_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_cons = tmp.join("wt-cons")?
+        let wt_prod = tmp.join("wt-prod")?
+        let wt_ca = tmp.join("wt-ca")?
+        let wt_cb = tmp.join("wt-cb")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        s2_init_repo(repo)?
+        s2_write(
+            std.path.join(repo, "tax.py"),
+            "def calc_tax(amount, rate):\n    return amount * rate\n",
+        )?
+        s2_write(
+            std.path.join(repo, "cart.py"),
+            "from tax import calc_tax\n\ndef cart_total():\n    return 0\n",
+        )?
+        s2_write(
+            std.path.join(repo, "config.py"),
+            "RETRY_LIMIT = 3\nTIMEOUT = 30\n",
+        )?
+        s2_commit(repo, "init")?
+
+        s2_wt_add(repo, wt_cons, "lane/consumer")?
+        s2_wt_add(repo, wt_prod, "lane/producer")?
+        s2_wt_add(repo, wt_ca, "lane/conflict_a")?
+        s2_wt_add(repo, wt_cb, "lane/conflict_b")?
+
+        // Producer updates calc_tax arity; Consumer calls old calc_tax(50, 0.2)
+        s2_write(
+            std.path.join(wt_prod, "tax.py"),
+            "def calc_tax(amount, rate, region):\n    return (amount * rate, region)\n",
+        )?
+        s2_commit(wt_prod, "producer updates calc_tax")?
+
+        s2_write(
+            std.path.join(wt_cons, "cart.py"),
+            "from tax import calc_tax\n\ndef cart_total():\n    return calc_tax(50, 0.2)\n",
+        )?
+        s2_commit(wt_cons, "consumer calls calc_tax")?
+
+        // conflict_a and conflict_b create a real 3-way TEXT_CONFLICT on config.py:1
+        s2_write(std.path.join(wt_ca, "config.py"), "RETRY_LIMIT = 5\nTIMEOUT = 30\n")?
+        s2_commit(wt_ca, "conflict a")?
+
+        s2_write(std.path.join(wt_cb, "config.py"), "RETRY_LIMIT = 9\nTIMEOUT = 30\n")?
+        s2_commit(wt_cb, "conflict b")?
+
+        // Consumer intentionally passed BEFORE Producer in --branches!
+        let report = run_train_order(TrainOrderOptions {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            branches: ["lane/consumer,lane/producer,lane/conflict_a,lane/conflict_b"],
+            alerts_dir: "",
+            json_mode: true,
+        })?
+
+        // Producer MUST be placed strictly ahead of Consumer
+        let p_pos = s2_pos_of(report.recommended_order, "lane/producer")
+        let c_pos = s2_pos_of(report.recommended_order, "lane/consumer")
+        assert(p_pos < c_pos)
+        assert(report.reordered)
+        assert(report.recommended_order.len() == 4u64)
+
+        // Exact bmerge --bdiff-json fields present & valid
+        assert(report.ordering_hints.len() == 1u64)
+        assert(report.ordering_hints[0].producer == "lane/producer")
+        assert(report.ordering_hints[0].consumer == "lane/consumer")
+        assert(report.ordering_hints[0].source == "bdiff-live:signature")
+        assert(!report.ordering_hints[0].reason.is_empty())
+        assert(!report.ordering_hints[0].detail.is_empty())
+        assert(report.worktrees.len() >= 4u64)
+
+        // Pre-flight 3-way text conflict flagged before boarding train
+        assert(report.pre_flight_text_conflicts.len() == 1u64)
+        assert(report.pre_flight_text_conflicts[0].file == "config.py")
+        let ca_cb_match = (report.pre_flight_text_conflicts[0].branch_a == "lane/conflict_a"
+            && report.pre_flight_text_conflicts[0].branch_b == "lane/conflict_b")
+            || (report.pre_flight_text_conflicts[0].branch_a == "lane/conflict_b"
+            && report.pre_flight_text_conflicts[0].branch_b == "lane/conflict_a")
+        assert(ca_cb_match)
+
+        // safe_batch_candidates MUST NOT co-batch conflicting branches OR producer+consumer
+        let prod_wave: u64 = 999u64
+        let cons_wave: u64 = 999u64
+        let ca_wave: u64 = 999u64
+        let cb_wave: u64 = 999u64
+        for wi in 0..report.safe_batch_candidates.len() {
+            for b in report.safe_batch_candidates[wi] {
+                if b == "lane/producer" { prod_wave = wi }
+                if b == "lane/consumer" { cons_wave = wi }
+                if b == "lane/conflict_a" { ca_wave = wi }
+                if b == "lane/conflict_b" { cb_wave = wi }
+            }
+        }
+        assert(prod_wave < cons_wave)
+        assert(ca_wave != cb_wave)
+
+        // JSON round-trip check & schema verification for `bmerge plan --bdiff-json`
+        let json_txt = format_train_order_json(report)
+        let decoded = std.json.decode<TrainOrderReport>(json_txt)?
+        assert(decoded.recommended_order == report.recommended_order)
+        assert(decoded.ordering_hints.len() == 1u64)
+        assert(decoded.pre_flight_text_conflicts.len() == 1u64)
+
+        // Verify alerts-dir fast-path also produces identical ordering
+        let (_state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
+        let cached_report = run_train_order(TrainOrderOptions {
+            repo_path: repo.clone(),
+            base_ref: "main",
+            base_explicit: true,
+            branches: ["lane/consumer,lane/producer,lane/conflict_a,lane/conflict_b"],
+            alerts_dir: alerts_dir.clone(),
+            json_mode: true,
+        })?
+        assert(s2_pos_of(cached_report.recommended_order, "lane/producer")
+            < s2_pos_of(cached_report.recommended_order, "lane/consumer"))
+        assert(cached_report.pre_flight_text_conflicts.len() == 1u64)
+
+        // Cycle handling: 3-node cycle + self-loop MUST NOT hang and MUST keep all branches!
+        let cyc_alerts: Vec<CollisionAlert> = [
+            CollisionAlert {
+                kind: "SEMANTIC_BREAK",
+                detector: "signature",
+                severity: "error",
+                lane_a: "b1",
+                file_a: "a.py",
+                line_a: 1u64,
+                change_a: "f(x) -> f(x, y)",
+                lane_b: "b2",
+                file_b: "b.py",
+                line_b: 2u64,
+                reference_b: "f(1)",
+                summary: "b1 breaks b2",
+            },
+            CollisionAlert {
+                kind: "SEMANTIC_BREAK",
+                detector: "signature",
+                severity: "error",
+                lane_a: "b2",
+                file_a: "b.py",
+                line_a: 1u64,
+                change_a: "g(x) -> g(x, y)",
+                lane_b: "b3",
+                file_b: "c.py",
+                line_b: 2u64,
+                reference_b: "g(1)",
+                summary: "b2 breaks b3",
+            },
+            CollisionAlert {
+                kind: "SEMANTIC_BREAK",
+                detector: "signature",
+                severity: "error",
+                lane_a: "b3",
+                file_a: "c.py",
+                line_a: 1u64,
+                change_a: "h(x) -> h(x, y)",
+                lane_b: "b1",
+                file_b: "a.py",
+                line_b: 2u64,
+                reference_b: "h(1)",
+                summary: "b3 breaks b1",
+            },
+            CollisionAlert {
+                kind: "SEMANTIC_BREAK",
+                detector: "signature",
+                severity: "error",
+                lane_a: "b1",
+                file_a: "a.py",
+                line_a: 3u64,
+                change_a: "self",
+                lane_b: "b1",
+                file_b: "a.py",
+                line_b: 4u64,
+                reference_b: "self",
+                summary: "self loop",
+            },
+        ]
+        let cyc_rep = compute_train_order(
+            repo,
+            "main",
+            "abc1234",
+            [],
+            cyc_alerts,
+            ["b1", "b2", "b3", "b4"],
+            0u64,
+        )
+        assert(cyc_rep.recommended_order.len() == 4u64)
+        assert(cyc_rep.ordering_cycles.len() >= 2u64)
+        assert(s2_pos_of(cyc_rep.recommended_order, "b1") < 4u64)
+        assert(s2_pos_of(cyc_rep.recommended_order, "b2") < 4u64)
+        assert(s2_pos_of(cyc_rep.recommended_order, "b3") < 4u64)
+        assert(s2_pos_of(cyc_rep.recommended_order, "b4") < 4u64)
+    }
+}
+
+test "slice2_mcp_jsonrpc_roundtrip_both_framings_all_tools_secret_fence_and_bdiff_off" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_s2_mcp_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        s2_init_repo(repo)?
+        s2_write(std.path.join(repo, "math_api.py"), "def scale(x, factor):\n    return x * factor\n")?
+        s2_write(std.path.join(repo, "app.py"), "from math_api import scale\n\ndef render():\n    return scale(10, 2)\n")?
+        s2_commit(repo, "init")?
+
+        s2_wt_add(repo, wt_a, "lane/api")?
+        s2_wt_add(repo, wt_b, "lane/app")?
+
+        s2_write(std.path.join(wt_a, "math_api.py"), "def scale(x, factor, clamp):\n    return (x * factor, clamp)\n")?
+        s2_write(std.path.join(wt_a, ".env"), "SECRET=CANARY_MCP_SECRET_777\n")?
+        s2_write(std.path.join(wt_b, "app.py"), "from math_api import scale\n\ndef render():\n    return scale(20, 3)\n")?
+
+        let (_state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
+
+        let repo_j = std.json.encode(repo)
+        let req_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+        let req_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let req_list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+        let req_scan = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_scan\",\"arguments\":{\"repo\":$repo_j}}}"
+        let req_alerts = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_alerts\",\"arguments\":{\"branch\":\"lane/app\"}}}"
+        let req_claim = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_claim_check\",\"arguments\":{\"files\":[\".env\",\"app.py\"],\"branch\":\"lane/app\",\"repo\":$repo_j}}}"
+        let req_train = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_train_order\",\"arguments\":{\"repo\":$repo_j,\"branches\":[\"lane/app\",\"lane/api\"]}}}"
+
+        // 1. Newline-delimited JSON-RPC stream (notification must produce 0 frames -> 6 responses total)
+        let nl_stream = "$req_init\n$req_notif\n$req_list\n$req_scan\n$req_alerts\n$req_claim\n$req_train\n"
+        let nl_frames = s2_process_mcp_stream(nl_stream, alerts_dir)
+        assert(nl_frames.len() == 6u64)
+
+        // Check initialize
+        assert(nl_frames[0].contains("\"name\":\"bdiff-live\""))
+        assert(nl_frames[0].contains("\"protocolVersion\":\"2024-11-05\""))
+
+        // Check tools/list exposes all 4 tools
+        assert(nl_frames[1].contains("\"bdiff_scan\""))
+        assert(nl_frames[1].contains("\"bdiff_alerts\""))
+        assert(nl_frames[1].contains("\"bdiff_claim_check\""))
+        assert(nl_frames[1].contains("\"bdiff_train_order\""))
+
+        // Check bdiff_scan result
+        let (scan_txt, scan_err) = s2_extract_tool_text(nl_frames[2])?
+        assert(!scan_err)
+        assert(!scan_txt.contains("CANARY_MCP_SECRET"))
+        let scan_rep = std.json.decode<ScanReport>(scan_txt)?
+        assert(scan_rep.alerts.len() == 1u64)
+        assert(scan_rep.alerts[0].kind == "SEMANTIC_BREAK")
+
+        // Check bdiff_alerts result (uses default --alerts-dir!)
+        let (alerts_txt, alerts_err) = s2_extract_tool_text(nl_frames[3])?
+        assert(!alerts_err)
+        let alerts_res = std.json.decode<AlertsQueryResult>(alerts_txt)?
+        assert(alerts_res.matched_lane == "lane/app")
+        assert(alerts_res.alerts.len() == 1u64)
+
+        // Check bdiff_claim_check result (secret-fenced .env + catches SEMANTIC_BREAK on app.py!)
+        let (claim_txt, claim_err) = s2_extract_tool_text(nl_frames[4])?
+        assert(!claim_err)
+        assert(!claim_txt.contains(".env"))
+        assert(!claim_txt.contains("CANARY_MCP_SECRET"))
+        let claim_res = std.json.decode<ClaimCheckResult>(claim_txt)?
+        assert(claim_res.secret_files_skipped == 1u64)
+        assert(claim_res.matches.len() >= 1u64)
+        assert(claim_res.matches[0].kind == "SEMANTIC_BREAK")
+
+        // Check bdiff_train_order result (puts producer lane/api ahead of consumer lane/app!)
+        let (train_txt, train_err) = s2_extract_tool_text(nl_frames[5])?
+        assert(!train_err)
+        let train_rep = std.json.decode<TrainOrderReport>(train_txt)?
+        assert(s2_pos_of(train_rep.recommended_order, "lane/api")
+            < s2_pos_of(train_rep.recommended_order, "lane/app"))
+
+        // 2. Content-Length framing round-trip
+        let cl_stream = "${s2_frame_cl(req_init)}${s2_frame_cl(req_list)}${s2_frame_cl(req_claim)}"
+        let cl_frames = s2_process_mcp_stream(cl_stream, alerts_dir)
+        assert(cl_frames.len() == 3u64)
+        for frame in cl_frames {
+            assert(frame.starts_with("Content-Length: "))
+            assert(frame.contains("\r\n\r\n"))
+        }
+
+        // 3. BDIFF_OFF=1 honors kill switch on all MCP tools without touching repo/cache
+        let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let off_stream = "$req_init\n$req_list\n$req_scan\n$req_claim\n"
+            let off_frames = s2_process_mcp_stream(off_stream, alerts_dir)
+            assert(off_frames.len() == 4u64)
+            assert(off_frames[0].contains("\"bdiff-live\""))
+            assert(off_frames[1].contains("\"bdiff_train_order\""))
+            let (off_scan_txt, off_scan_err) = s2_extract_tool_text(off_frames[2])?
+            assert(!off_scan_err)
+            assert(off_scan_txt.contains("\"disabled\":true"))
+            let (off_claim_txt, off_claim_err) = s2_extract_tool_text(off_frames[3])?
+            assert(!off_claim_err)
+            assert(off_claim_txt.contains("\"disabled\":true"))
+        }
+    }
+}

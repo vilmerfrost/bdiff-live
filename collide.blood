@@ -1269,3 +1269,216 @@ pub fn analyze_collisions(
         alerts: move alerts,
     }
 }
+
+// Fast single-pass contract matcher for `bdiff-live claim-check`:
+// checks whether `other_lane`'s breaking contract changes affect any of `claimed_files`
+// (reusing the exact same indexing, arity, and coupling rules as `scan`/`watch`).
+pub fn match_claimed_files_against_lane(
+    other_lane: str,
+    other_changes: Vec<ContractChange>,
+    claim_lane: str,
+    claimed_files: Vec<(str, str)>,
+) -> Vec<CollisionAlert> {
+    if other_changes.is_empty() || claimed_files.is_empty() {
+        return []
+    }
+
+    let targets = TargetSets {
+        funcs: Set.new(),
+        flags: Set.new(),
+        exports: Set.new(),
+        fields: Set.new(),
+    }
+    for c in other_changes {
+        match c.kind {
+            .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
+                targets.funcs.insert(c.name.clone())
+            },
+            .FlagRemoved => {
+                targets.flags.insert(c.name.clone())
+            },
+            .ExportRemoved => {
+                targets.exports.insert(c.name.clone())
+            },
+            .FieldRemoved => {
+                targets.fields.insert(c.name.clone())
+            },
+        }
+    }
+
+    let ref_idx = RefIndexes {
+        call_keys: Map.new(),
+        call_buckets: [],
+        flag_keys: Map.new(),
+        flag_buckets: [],
+        export_keys: Map.new(),
+        export_buckets: [],
+        field_keys: Map.new(),
+        field_buckets: [],
+    }
+
+    let pseudo_files: Vec<ChangedFile> = Vec.with_capacity(claimed_files.len())
+    for fi in 0..claimed_files.len() {
+        let fpath = claimed_files[fi].0.clone()
+        let txt = claimed_files[fi].1.clone()
+        if !is_lockfile_path(fpath) && txt.len() <= 262144u64 {
+            index_file_references(0u64, fi, fpath, txt, targets, mut ref_idx)
+        }
+        pseudo_files.push(ChangedFile {
+            path: move fpath,
+            kind: FileChangeKind.Modified,
+            is_dirty: false,
+            base_content: .None,
+            current_content: .Some(move txt),
+        })
+    }
+
+    let alerts: Vec<CollisionAlert> = []
+    let seen: Set<str> = Set.new()
+    let target_lane = if claim_lane.is_empty() { "claim" } else { claim_lane }
+
+    for ch in other_changes {
+        match ch.kind {
+            .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
+                if ref_idx.call_keys.get_view(ch.name) is .Some(bi) {
+                    for cs in ref_idx.call_buckets[bi] {
+                        if ch.is_method && !cs.preceded_by_dot { continue }
+                        let fb_path = pseudo_files[cs.file_idx].path.clone()
+                        if fb_path == ch.file && cs.line == ch.line { continue }
+                        let dedup = "sig:$other_lane:${ch.file}:${ch.name}:$fb_path"
+                        if seen.contains(dedup) { continue }
+                        let breaks = match ch.kind {
+                            .FuncRemoved | .FuncRenamed => true,
+                            .FuncArityChanged => {
+                                !cs.has_spread
+                                    && (cs.arg_count < ch.new_min_args || cs.arg_count > ch.new_max_args)
+                            },
+                            _ => false,
+                        }
+                        if !breaks { continue }
+                        if !files_are_coupled(ch, pseudo_files[cs.file_idx], false) { continue }
+                        seen.insert(move dedup)
+                        let change_desc = truncate_str("${ch.before} -> ${ch.after}", 140u64)
+                        let snip = truncate_str(cs.snippet, 140u64)
+                        alerts.push(CollisionAlert {
+                            kind: "SEMANTIC_BREAK",
+                            detector: "signature",
+                            severity: "error",
+                            lane_a: other_lane.clone(),
+                            file_a: ch.file.clone(),
+                            line_a: ch.line,
+                            change_a: change_desc.clone(),
+                            lane_b: target_lane.clone(),
+                            file_b: fb_path.clone(),
+                            line_b: cs.line,
+                            reference_b: move snip,
+                            summary: "Signature break on '${ch.name}': $other_lane (${ch.file}:${ch.line}) $change_desc affects $fb_path:${cs.line} calling with ${cs.arg_count} arg(s)",
+                        })
+                    }
+                }
+            },
+            .FlagRemoved => {
+                if ref_idx.flag_keys.get_view(ch.name) is .Some(bi) {
+                    for r in ref_idx.flag_buckets[bi] {
+                        let fb_path = pseudo_files[r.file_idx].path.clone()
+                        if fb_path == ch.file { continue }
+                        let dedup = "flag:$other_lane:${ch.file}:${ch.name}:$fb_path"
+                        if seen.contains(dedup) { continue }
+                        if !files_are_coupled(ch, pseudo_files[r.file_idx], true) { continue }
+                        seen.insert(move dedup)
+                        let snip = truncate_str(r.snippet, 140u64)
+                        alerts.push(CollisionAlert {
+                            kind: "FLAG_BREAK",
+                            detector: "flag_export",
+                            severity: "error",
+                            lane_a: other_lane.clone(),
+                            file_a: ch.file.clone(),
+                            line_a: ch.line,
+                            change_a: "CLI flag '${ch.name}' removed",
+                            lane_b: target_lane.clone(),
+                            file_b: fb_path.clone(),
+                            line_b: r.line,
+                            reference_b: move snip,
+                            summary: "CLI flag break: $other_lane (${ch.file}:${ch.line}) removed '${ch.name}' still used by $fb_path:${r.line}",
+                        })
+                    }
+                }
+            },
+            .ExportRemoved => {
+                if ref_idx.export_keys.get_view(ch.name) is .Some(bi) {
+                    for r in ref_idx.export_buckets[bi] {
+                        let fb_path = pseudo_files[r.file_idx].path.clone()
+                        if fb_path == ch.file { continue }
+                        let dedup = "export:$other_lane:${ch.file}:${ch.name}:$fb_path"
+                        if seen.contains(dedup) { continue }
+                        if !files_are_coupled(ch, pseudo_files[r.file_idx], false) { continue }
+                        seen.insert(move dedup)
+                        let snip = truncate_str(r.snippet, 140u64)
+                        alerts.push(CollisionAlert {
+                            kind: "EXPORT_BREAK",
+                            detector: "flag_export",
+                            severity: "error",
+                            lane_a: other_lane.clone(),
+                            file_a: ch.file.clone(),
+                            line_a: ch.line,
+                            change_a: "${ch.before} -> REMOVED",
+                            lane_b: target_lane.clone(),
+                            file_b: fb_path.clone(),
+                            line_b: r.line,
+                            reference_b: move snip,
+                            summary: "Export break: $other_lane (${ch.file}:${ch.line}) removed ${ch.before} referenced by $fb_path:${r.line}",
+                        })
+                    }
+                }
+            },
+            .FieldRemoved => {
+                if ch.name.len() <= 2u64 && ch.owner.is_empty() {
+                    continue
+                }
+                if ref_idx.field_keys.get_view(ch.name) is .Some(bi) {
+                    for r in ref_idx.field_buckets[bi] {
+                        let fb_path = pseudo_files[r.file_idx].path.clone()
+                        if fb_path == ch.file { continue }
+                        let valid_ref = if ch.detail_kind == "column" {
+                            r.is_quoted || r.is_dot || r.looks_sql
+                        } else if ch.detail_kind == "json_key"
+                            || ch.detail_kind == "toml_key"
+                            || ch.detail_kind == "dict_key"
+                        {
+                            r.is_quoted || r.is_dot
+                        } else {
+                            r.is_dot || r.is_quoted || r.is_colon
+                        }
+                        if !valid_ref { continue }
+                        let dedup = "schema:$other_lane:${ch.file}:${ch.name}:$fb_path"
+                        if seen.contains(dedup) { continue }
+                        if !files_are_coupled(ch, pseudo_files[r.file_idx], false) { continue }
+                        seen.insert(move dedup)
+                        let snip = truncate_str(r.snippet, 140u64)
+                        let alert_kind = if ch.detail_kind == "dict_key" {
+                            "SEMANTIC_BREAK"
+                        } else {
+                            "SCHEMA_BREAK"
+                        }
+                        alerts.push(CollisionAlert {
+                            kind: move alert_kind,
+                            detector: "schema",
+                            severity: "error",
+                            lane_a: other_lane.clone(),
+                            file_a: ch.file.clone(),
+                            line_a: ch.line,
+                            change_a: "${ch.before} -> REMOVED",
+                            lane_b: target_lane.clone(),
+                            file_b: fb_path.clone(),
+                            line_b: r.line,
+                            reference_b: move snip,
+                            summary: "Schema break: $other_lane (${ch.file}:${ch.line}) removed ${ch.before} referenced by $fb_path:${r.line}",
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    alerts
+}

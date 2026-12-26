@@ -1,7 +1,7 @@
 # bdiff-live Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 1 complete & verified** (`bdiff-live scan` + `bdiff-live watch` + `bdiff-live alerts` + `bdiff-live torture-check`)
+- **Status:** **Slice 2 complete & verified** (`bdiff-live scan` + `bdiff-live watch` + `bdiff-live alerts` + `bdiff-live claim-check` + `bdiff-live train-order` + `bdiff-live mcp` + `bdiff-live torture-check`)
 
 ## Milestones
 
@@ -10,8 +10,8 @@
 | Repo bootstrap & architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `bdiff-live scan` read-only multi-worktree text-conflict + signature/flag/schema/manifest scanner | Done | 5 detectors, 15/15 tests passing, `0` lint findings |
 | **Slice 0 Adversarial Torture Suite:** `bdiff-live torture-check` | Done | All 3 adversarial suites passing (merge-base math, sneaky Python break-modes, mid-edit `parse_incomplete` + `.git/index.lock` + secret-fence isolation) |
-| **Slice 1:** `bdiff-live watch` + `bdiff-live alerts` live FSEvents/inotify daemon & sub-ms alert reader | Done | `pkg/watch` FSEvents/inotify, `~0.19 ms` incremental re-check, `12.0 MB` idle RSS across 16 worktrees, `~0.19 ms` alert query, 19/19 tests passing, `0` lint findings, release binary `~1.5 MB` |
-| **Slice 2:** Claim heads-up + merge-train sequencing advisor | Next | Recommends producer-before-consumer merge order |
+| **Slice 1:** `bdiff-live watch` + `bdiff-live alerts` live FSEvents/inotify daemon & sub-ms alert reader | Done | `pkg/watch` FSEvents/inotify, `~0.19 ms` incremental re-check, `12.0 MB` idle RSS across 16 worktrees, `~0.19 ms` alert query, 19/19 tests passing, `0` lint findings |
+| **Slice 2:** `bdiff-live claim-check` + `bdiff-live train-order` + `bdiff-live mcp` | Done | `~0.12 ms` (`116–122 µs`) file-claim heads-up, `bmerge plan --bdiff-json`-compatible ordering & preflight text conflicts with cycle-safe Kahn sort, thin offline stdio MCP server (4 tools, newline + `Content-Length` framing, `BDIFF_OFF=1`), 22/22 tests passing, `0` lint findings, `3/3` torture checks passing, release binary `~1.7 MB` |
 
 ## Slice 0 Architecture & Verification
 
@@ -21,9 +21,13 @@
   - `merge3.blood` — strictly read-only in-memory Myers O(ND) 3-way line merge engine distinguishing `CLEAN_AUTO_MERGE` (0 false positives) from `TEXT_CONFLICT` with exact line numbers on both committed and dirty uncommitted files.
   - `collide.blood` — `O(W * F * L)` bucket-indexed 5-detector pairwise collision engine (`merge3`, `signature`, `flag_export`, `schema`, `manifest`) with coupling filters, `parse_incomplete` reporting, and `@derive(std.Json)` report schema.
   - `torture.blood` — self-contained `bdiff-live torture-check [--json]` harness running all 3 adversarial torture suites in isolated temporary git worktree repos.
-  - `watch.blood` — persistent `pkg/watch` (FSEvents/inotify) live watcher daemon (`WatchState`), incremental single-worktree/single-file contract cache with zero-fork clean-base fast path, syntax-clean `parse_incomplete` debounce (zero false `SEMANTIC_BREAK` spam), double-layered secret-path fence (ignore rules + pre-read guard), atomic external `--alerts-dir` writer (`index.json`, `summary.json`, per-lane `lanes/*.json`, append-only `events.jsonl`), and sub-millisecond `bdiff-live alerts` reader.
+  - `watch.blood` — persistent `pkg/watch` (FSEvents/inotify) live watcher daemon (`WatchState`), incremental single-worktree/single-file contract cache with zero-fork clean-base fast path, syntax-clean `parse_incomplete` debounce (zero false `SEMANTIC_BREAK` spam), double-layered secret-path fence (ignore rules + pre-read guard), atomic external `--alerts-dir` writer (`index.json`, `summary.json`, `claim_cache.json`, per-lane `lanes/*.json`, append-only `events.jsonl`), and sub-millisecond `bdiff-live alerts` reader.
+  - `claim.blood` — sub-2ms non-blocking file-claim heads-up (`bdiff-live claim-check`), reading `watch`'s live alert & contract cache (or falling back to quick read-only scan), proactively catching cross-lane signature/arity/flag/schema breaks on claimed files & imports plus file overlaps/text conflicts, strict secret fencing, and instant 0-byte `BDIFF_OFF=1` exit 0.
+  - `train_order.blood` — merge-train ordering & preflight advisor (`bdiff-live train-order`) emitting `bmerge plan --bdiff-json`-compatible JSON (`worktrees`, directed producer->consumer `ordering_hints`, `pre_flight_text_conflicts`, `safe_batch_candidates`, `recommended_order`, `ordering_cycles`) via stable Kahn topological sort with deterministic cycle breaking.
+  - `mcp.blood` — thin offline stdio JSON-RPC 2.0 MCP server (`bdiff-live mcp`) exposing `bdiff_scan`, `bdiff_alerts`, `bdiff_claim_check`, and `bdiff_train_order` with both newline-delimited JSON and `Content-Length` framing, `BDIFF_OFF=1` kill switch, and strict secret fencing.
   - `watch_tests.blood` — 4 live watch & alerts integration tests (incremental arity break `<20 ms`, half-saved broken syntax `parse_incomplete` without false `SEMANTIC_BREAK`, clean alert clearing, secret-fence 0-reads/0-leaks, external `--alerts-dir` read-only guard, live kernel FSEvents delivery, and `<2 ms` `bdiff-live alerts` queries).
-  - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live torture-check`), text/JSON formatters, and timing.
+  - `slice2_tests.blood` — 3 Slice 2 integration & unit test suites proving sub-2ms `claim-check` (cross-lane arity/flag breaks, file overlaps, clean claims, secret fencing, fallback scan, `BDIFF_OFF=1`), `train-order` (`bmerge --bdiff-json` schema compatibility, producer-before-consumer ordering, pre-flight text conflict flagging, conflict-free safe batches, 3-node + self-loop cycle handling), and end-to-end `mcp` JSON-RPC 2.0 round-trips (newline + `Content-Length` framing, all 4 tools, secret fencing, `BDIFF_OFF=1`).
+  - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 15 unit, real multi-worktree git integration, and adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, and strict read-only verification.
 
 ## Adversarial Torture Suite (`./bdiff-live torture-check`)
@@ -67,4 +71,14 @@ Synthetic 16-worktree / 200-file Python repo with `bdiff-live watch --debounce-m
 | Secret-fenced `.env` write in active worktree | `0` reads / `0` events | Blocked at watcher filter + handler guard; `0` leaks |
 | `bdiff-live alerts --alerts-dir PATH --branch NAME` | **`0.19 ms`** (`191 µs`) internal | `6.7 ms` full CLI process spawn; zero git/repo reads |
 
-*Note: On standard 10–20 worktree repos, `scan` peak memory footprint is `~1.5 MB` (`<30 MB` target) and scan latency is `~40–77 ms`. With Slice 1 (`bdiff-live watch` + `bdiff-live alerts`), incremental re-checks run in `<1 ms` (`~0.19 ms`) at `12 MB` idle RSS with zero polling `git status` overhead, and hooks read per-lane steering alerts in `<1 ms`.*
+### Slice 2 Claim-Check, Train-Order & MCP Benchmarks (macOS, release build)
+
+| Operation | Measured Latency | Notes |
+|---|---:|---|
+| `bdiff-live claim-check` (cross-lane arity/flag break via `--alerts-dir`) | **`0.12 ms`** (`116–122 µs`) internal | `<2 ms` target; catches breaks on claimed files & imports; exit `0` always |
+| `bdiff-live claim-check` (unrelated clean claim) | **`0.13 ms`** (`130 µs`) internal | `0`-byte text output; secret-fenced paths skipped with `0` reads/leaks |
+| `bdiff-live claim-check` with `BDIFF_OFF=1` | **`0 µs`** | Instant `0`-byte stdout, exit `0` |
+| `bdiff-live train-order --json` | `~55 ms` (scan) / `<1 ms` (`--alerts-dir`) | Verified end-to-end with `bmerge plan --bdiff-json`; flags 3-way text conflicts & breaks cycles deterministically |
+| `bdiff-live mcp` (4 tools, stdio JSON-RPC 2.0) | `<1 ms` (`alerts`/`claim-check`) | Verified newline-delimited JSON + `Content-Length` framing + `BDIFF_OFF=1` + secret fencing |
+
+*Note: On standard 10–20 worktree repos, `scan` peak memory footprint is `~1.5 MB` (`<30 MB` target) and scan latency is `~40–77 ms`. With Slices 1–2 (`watch`, `alerts`, `claim-check`, `train-order`, `mcp`), incremental re-checks run in `<1 ms` (`~0.19 ms`) at `12 MB` idle RSS, file-claim heads-ups run in `~0.12 ms` (`119 µs`), and merge-train preflight emits `bmerge --bdiff-json`-compatible sequencing directly.*

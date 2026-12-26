@@ -1,0 +1,519 @@
+namespace bdiff_live
+
+// Thin offline MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio (`bdiff-live mcp`).
+// Exposes: `bdiff_scan`, `bdiff_alerts`, `bdiff_claim_check`, `bdiff_train_order`.
+// Supports BOTH newline-delimited JSON-RPC (MCP 2024-11-05+) and Content-Length framing,
+// honors BDIFF_OFF=1, and enforces strict read-only + secret-fencing guarantees.
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+pub struct McpOptions {
+    pub alerts_dir: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct McpTextContent {
+    pub r#type: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct McpToolCallResult {
+    pub content: Vec<McpTextContent>,
+    pub isError: bool,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct McpJsonRpcError {
+    pub code: i64,
+    pub message: str,
+}
+
+priv fn mcp_response_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+priv fn mcp_response_err(id_json: str, code: i64, msg: str) -> str {
+    let err_obj = std.json.encode(McpJsonRpcError { code, message: msg.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":$err_obj}"
+}
+
+priv fn mcp_tool_result_json(text: str, is_error: bool) -> str {
+    let items: Vec<McpTextContent> = [McpTextContent { r#type: "text", text: text.clone() }]
+    std.json.encode(McpToolCallResult { content: move items, isError: is_error })
+}
+
+priv fn mcp_tools_list_json() -> str {
+    let scan_tool = "{\"name\":\"bdiff_scan\",\"description\":\"Strictly read-only multi-worktree collision scan detecting 3-way text conflicts, function signature/arity breaks, CLI flag/export removals, schema/JSON/SQL breaks, and shared manifest contentions. Strictly secret-fenced.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target git repository (read-only)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}},\"required\":[\"repo\"]}}"
+    let alerts_tool = "{\"name\":\"bdiff_alerts\",\"description\":\"Sub-millisecond reader for live watcher alerts written by bdiff-live watch. Zero git/repo reads.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory (optional if --alerts-dir configured on server)\"},\"worktree\":{\"type\":\"string\",\"description\":\"Optional worktree path filter\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional branch or lane name filter\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
+    let claim_tool = "{\"name\":\"bdiff_claim_check\",\"description\":\"Sub-2ms non-blocking file-claim heads-up. Checks whether another active lane has a breaking signature/flag/schema change affecting the claimed files or their imports, or already has a text conflict/edit on those files. Secret-fenced and honors BDIFF_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Claimed file paths (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory from bdiff-live watch (optional if server default is set)\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional claiming branch or lane name (excluded from self-alerts)\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional target repo path (used to check claimed file imports or fallback scan)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref for fallback scan (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"json\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}},\"required\":[\"files\"]}}"
+    let train_tool = "{\"name\":\"bdiff_train_order\",\"description\":\"Merge-train ordering & preflight advisor. Emits bmerge plan --bdiff-json-compatible JSON with worktrees, directed producer->consumer ordering_hints, pre_flight_text_conflicts, safe_batch_candidates, and cycle-safe recommended_order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target git repository (read-only; optional if alerts_dir is populated)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"branches\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional candidate branches to order (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"Optional live alerts directory cache\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
+    "{\"tools\":[$scan_tool,$alerts_tool,$claim_tool,$train_tool]}"
+}
+
+priv fn val_opt_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn val_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.is_str() {
+                let raw = v.as_str() ?? ""
+                let parts = raw.split(",")
+                for p in parts {
+                    let t = p.trim()
+                    if !t.is_empty() {
+                        out.push(move t)
+                    }
+                }
+            } else if v.is_array() {
+                for i in 0..v.len() {
+                    if v.at_view(i) is .Some(item) {
+                        let s = (item.as_str() ?? "").trim()
+                        if !s.is_empty() {
+                            out.push(move s)
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn handle_mcp_tool_call(
+    id_json: str,
+    params: std.json.Value,
+    default_alerts_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let tool_name = val_opt_str(params, "name")
+    if tool_name.is_empty() {
+        return mcp_response_err(id_json, -32602, "missing tool name in params.name")
+    }
+
+    let args_val = match params.get_view("arguments") {
+        .Some(av) => av.to_owned(),
+        .None => std.json.Value.parse("{}") ?? params.clone(),
+    }
+
+    // Honor BDIFF_OFF=1 cleanly without reading any repo/cache files or spawning git!
+    if is_bdiff_off() {
+        let fmt = val_opt_str(args_val, "format")
+        if tool_name == "bdiff_claim_check" && fmt == "text" {
+            return mcp_response_ok(id_json, mcp_tool_result_json("", false))
+        }
+        return mcp_response_ok(
+            id_json,
+            mcp_tool_result_json("{\"disabled\":true,\"reason\":\"BDIFF_OFF=1\"}", false),
+        )
+    }
+
+    if tool_name == "bdiff_scan" {
+        let repo = val_opt_str(args_val, "repo")
+        if repo.is_empty() {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: missing required argument 'repo'", true))
+        }
+        let raw_base = val_opt_str(args_val, "base")
+        let base_explicit = !raw_base.is_empty()
+        let base_ref = if base_explicit { move raw_base } else { "main" }
+        let fmt = val_opt_str(args_val, "format")
+
+        return try {
+            let report = run_scan(repo, base_ref, base_explicit)?
+            let out = if fmt == "text" {
+                format_text_report(report)
+            } else {
+                std.json.encode(report)
+            }
+            mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+        } catch {
+            ScanError.InvalidRepo { path, reason } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$path': $reason", true))
+            },
+            ScanError.InvalidBase { base_ref: br, reason } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$br': $reason", true))
+            },
+            ScanError.GitFailed { message } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
+            },
+        }
+    }
+
+    if tool_name == "bdiff_alerts" {
+        let arg_dir = val_opt_str(args_val, "alerts_dir")
+        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
+        if eff_dir.is_empty() {
+            return mcp_response_ok(
+                id_json,
+                mcp_tool_result_json("error: missing 'alerts_dir' (pass argument or start server with --alerts-dir)", true),
+            )
+        }
+        let wt = val_opt_str(args_val, "worktree")
+        let br = val_opt_str(args_val, "branch")
+        let fmt = val_opt_str(args_val, "format")
+
+        return try {
+            let res = query_alerts(eff_dir, wt, br)?
+            let out = if fmt == "text" {
+                format_alerts_text(res)
+            } else {
+                std.json.encode(res)
+            }
+            mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+        } catch {
+            WatchError.Io { message } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
+            },
+            WatchError.InvalidAlertsDir { path, reason } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid alerts_dir '$path': $reason", true))
+            },
+            WatchError.Scan(_) => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: alerts scan failed", true))
+            },
+        }
+    }
+
+    if tool_name == "bdiff_claim_check" {
+        let files = val_str_list(args_val, "files")
+        let single_file = val_opt_str(args_val, "file").trim()
+        if !single_file.is_empty() {
+            files.push(move single_file)
+        }
+        let arg_dir = val_opt_str(args_val, "alerts_dir")
+        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
+        let branch = val_opt_str(args_val, "branch")
+        let repo = val_opt_str(args_val, "repo")
+        let raw_base = val_opt_str(args_val, "base")
+        let base_explicit = !raw_base.is_empty()
+        let base_ref = if base_explicit { move raw_base } else { "main" }
+        let fmt = val_opt_str(args_val, "format")
+
+        let res = run_claim_check(ClaimCheckOptions {
+            alerts_dir: move eff_dir,
+            files: move files,
+            branch: move branch,
+            repo_path: move repo,
+            base_ref: move base_ref,
+            base_explicit,
+            json_mode: fmt != "text",
+        })
+        let out = if fmt == "text" {
+            format_claim_check_text(res)
+        } else {
+            std.json.encode(res)
+        }
+        return mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+    }
+
+    if tool_name == "bdiff_train_order" {
+        let repo = val_opt_str(args_val, "repo")
+        let arg_dir = val_opt_str(args_val, "alerts_dir")
+        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
+        if repo.is_empty() && eff_dir.is_empty() {
+            return mcp_response_ok(
+                id_json,
+                mcp_tool_result_json("error: provide 'repo' or 'alerts_dir'", true),
+            )
+        }
+        let raw_base = val_opt_str(args_val, "base")
+        let base_explicit = !raw_base.is_empty()
+        let base_ref = if base_explicit { move raw_base } else { "main" }
+        let branches = val_str_list(args_val, "branches")
+        let fmt = val_opt_str(args_val, "format")
+
+        return try {
+            let report = run_train_order(TrainOrderOptions {
+                repo_path: move repo,
+                base_ref: move base_ref,
+                base_explicit,
+                branches: move branches,
+                alerts_dir: move eff_dir,
+                json_mode: fmt != "text",
+            })?
+            let out = if fmt == "text" {
+                format_train_order_text(report)
+            } else {
+                std.json.encode(report)
+            }
+            mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+        } catch {
+            ScanError.InvalidRepo { path, reason } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid repo '$path': $reason", true))
+            },
+            ScanError.InvalidBase { base_ref: br, reason } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: invalid base '$br': $reason", true))
+            },
+            ScanError.GitFailed { message } => {
+                mcp_response_ok(id_json, mcp_tool_result_json("error: $message", true))
+            },
+        }
+    }
+
+    mcp_response_err(id_json, -32602, "unknown tool: $tool_name")
+}
+
+// Pure JSON-RPC 2.0 message handler (directly unit-testable)
+pub fn handle_mcp_message(
+    raw_json: str,
+    default_alerts_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let doc = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(mcp_response_err("null", -32700, "parse error: invalid JSON"))
+        },
+    }
+
+    if !doc.is_object() {
+        return .Some(mcp_response_err("null", -32600, "invalid request: expected JSON object"))
+    }
+
+    let id_json_opt: Option<str> = match doc.get_view("id") {
+        .Some(id_v) => .Some(id_v.encode()),
+        .None => .None,
+    }
+
+    let method = val_opt_str(doc, "method")
+    if method.is_empty() {
+        match id_json_opt {
+            .Some(id_json) => return .Some(mcp_response_err(id_json, -32600, "invalid request: missing method")),
+            .None => return .None,
+        }
+    }
+
+    // Notifications (no `id`) produce no response per JSON-RPC 2.0 / MCP spec
+    let .Some(id_json) = id_json_opt else {
+        return .None
+    }
+
+    let params = match doc.get_view("params") {
+        .Some(pv) => pv.to_owned(),
+        .None => std.json.Value.parse("{}") ?? doc.clone(),
+    }
+
+    if method == "initialize" {
+        let client_proto = val_opt_str(params, "protocolVersion")
+        let proto = if client_proto.is_empty() { MCP_PROTOCOL_VERSION } else { move client_proto }
+        let ver = version()
+        let result = "{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bdiff-live\",\"version\":${std.json.encode(ver)}}}"
+        return .Some(mcp_response_ok(id_json, result))
+    }
+
+    if method == "ping" {
+        return .Some(mcp_response_ok(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(mcp_response_ok(id_json, mcp_tools_list_json()))
+    }
+
+    if method == "tools/call" {
+        return .Some(handle_mcp_tool_call(id_json, params, default_alerts_dir))
+    }
+
+    if method == "resources/list" {
+        return .Some(mcp_response_ok(id_json, "{\"resources\":[]}"))
+    }
+
+    if method == "prompts/list" {
+        return .Some(mcp_response_ok(id_json, "{\"prompts\":[]}"))
+    }
+
+    .Some(mcp_response_err(id_json, -32601, "method not found: $method"))
+}
+
+// ============================================================================
+// Framing & Stdio Loop (Newline-Delimited JSON-RPC + Content-Length Framing)
+// ============================================================================
+
+priv fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 || needle.len > hay.len {
+        return .None
+    }
+    let limit = hay.len - needle.len + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let matched = for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn starts_with_ci(data: [u8], ascii_lower: str) -> bool {
+    if data.len < ascii_lower.len() {
+        return false
+    }
+    for i in 0..ascii_lower.len() {
+        let b = data[i]
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != ascii_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_content_length(header_text: str) -> Option<u64> {
+    let lines = header_text.lines()
+    for ln in lines {
+        let trimmed = ln.trim()
+        let raw = std.bytes.of_str(trimmed)
+        if starts_with_ci(raw.view_of(), "content-length:") {
+            let val = trimmed[15..trimmed.len()].trim()
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn format_framed_response(resp: str, use_content_length: bool) -> str {
+    if use_content_length {
+        let raw_len = std.bytes.of_str(resp).len()
+        "Content-Length: $raw_len\r\n\r\n$resp"
+    } else {
+        "$resp\n"
+    }
+}
+
+priv fn drain_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    if count >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = buf.len() - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    next.push_bytes(buf.view_of()[count..buf.len()])
+    buf = move next
+}
+
+// Processes all complete messages from `buf`, appending framed responses to `out_frames`.
+// Shared between `run_mcp_stdio` and in-memory framing tests.
+priv fn drain_mcp_buffer(
+    mut buf: std.bytes.Bytes,
+    default_alerts_dir: str,
+    mut out_frames: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let progressed = true
+    while progressed && buf.len() > 0u64 {
+        progressed = false
+
+        let ws_skip: u64 = 0u64
+        while ws_skip < buf.len() {
+            let ch = buf.view_of()[ws_skip]
+            if ch == 10u8 || ch == 13u8 || ch == 32u8 || ch == 9u8 {
+                ws_skip = ws_skip + 1u64
+            } else {
+                break
+            }
+        }
+        if ws_skip > 0u64 {
+            drain_prefix(mut buf, ws_skip)
+            if buf.len() == 0u64 {
+                break
+            }
+        }
+
+        if starts_with_ci(buf.view_of(), "content-length:") {
+            match find_subslice(buf.view_of(), crlfcrlf.view_of()) {
+                .Some(hdr_end) => {
+                    let hdr_str = std.text.from_utf8_lossy(buf.view_of()[0..hdr_end])
+                    let body_start = hdr_end + 4u64
+                    match parse_content_length(hdr_str) {
+                        .Some(body_len) => {
+                            if buf.len() >= body_start + body_len {
+                                let body_str = std.text.from_utf8_lossy(buf.view_of()[body_start..(body_start + body_len)])
+                                drain_prefix(mut buf, body_start + body_len)
+                                if handle_mcp_message(body_str, default_alerts_dir) is .Some(resp) {
+                                    out_frames.push(format_framed_response(resp, true))
+                                }
+                                progressed = true
+                            }
+                        },
+                        .None => {
+                            drain_prefix(mut buf, body_start)
+                            progressed = true
+                        },
+                    }
+                },
+                .None => (),
+            }
+        } else {
+            let nl_pos: Option<u64> = .None
+            for i in 0..buf.len() {
+                if buf.view_of()[i] == 10u8 {
+                    nl_pos = .Some(i)
+                    break
+                }
+            }
+            if nl_pos is .Some(pos) {
+                let line_str = std.text.from_utf8_lossy(buf.view_of()[0..pos])
+                drain_prefix(mut buf, pos + 1u64)
+                if handle_mcp_message(line_str, default_alerts_dir) is .Some(resp) {
+                    out_frames.push(format_framed_response(resp, false))
+                }
+                progressed = true
+            }
+        }
+    }
+}
+
+pub fn run_mcp_stdio(
+    opts: McpOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+
+    while true {
+        let frames: Vec<str> = []
+        drain_mcp_buffer(mut buf, opts.alerts_dir, mut frames)
+        for frame in frames {
+            let w_res = try std.sys.Stdio.write_out(std.bytes.of_str(frame).view_of())
+            if w_res is .Err(_) {
+                return 1u8
+            }
+        }
+
+        let got = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        if got == 0u64 {
+            if buf.len() > 0u64 && !starts_with_ci(buf.view_of(), "content-length:") {
+                let tail = std.text.from_utf8_lossy(buf.view_of())
+                if handle_mcp_message(tail, opts.alerts_dir) is .Some(resp) {
+                    let frame = format_framed_response(resp, false)
+                    let _w = try std.sys.Stdio.write_out(std.bytes.of_str(frame).view_of())
+                }
+            }
+            break
+        }
+    }
+    0u8
+}

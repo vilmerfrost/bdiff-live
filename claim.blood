@@ -1,0 +1,654 @@
+namespace bdiff_live
+
+pub struct ClaimCheckOptions {
+    pub alerts_dir: str,
+    pub files: Vec<str>,
+    pub branch: str,
+    pub repo_path: str,
+    pub base_ref: str,
+    pub base_explicit: bool,
+    pub json_mode: bool,
+}
+
+@derive(std.Json)
+pub struct ClaimHeadsUp {
+    pub kind: str,
+    pub detector: str,
+    pub severity: str,
+    pub other_lane: str,
+    pub other_file: str,
+    pub other_line: u64,
+    pub claimed_file: str,
+    pub claimed_line: u64,
+    pub change: str,
+    pub reference: str,
+    pub summary: str,
+    pub line: str,
+}
+
+@derive(std.Json)
+pub struct ClaimCheckResult {
+    pub version: str,
+    pub disabled: bool,
+    pub source: str,
+    pub branch: str,
+    pub files: Vec<str>,
+    pub secret_files_skipped: u64,
+    pub elapsed_us: u64,
+    pub matches: Vec<ClaimHeadsUp>,
+}
+
+pub fn is_bdiff_off() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BDIFF_OFF") {
+        .Some(v) => {
+            let norm = to_ascii_lower(v.trim())
+            norm == "1" || norm == "true" || norm == "yes" || norm == "on"
+        },
+        .None => false,
+    }
+}
+
+pub fn strip_branch_prefix(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.starts_with("refs/heads/") {
+        trimmed[11..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn trim_slash_end(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == p.len() {
+        p.clone()
+    } else {
+        p[0..end].clone()
+    }
+}
+
+priv fn normalize_claimed_rel(raw: str, repo_root: str, canonical_repo: str) -> str {
+    let s = raw.trim()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    if !repo_root.is_empty() {
+        let rr = trim_slash_end(repo_root)
+        if s.starts_with(rr) && s.len() > rr.len() && s.byte(rr.len()) == 47u8 {
+            s = s[(rr.len() + 1u64)..s.len()].clone()
+        }
+    }
+    if !canonical_repo.is_empty() && canonical_repo != repo_root {
+        let cr = trim_slash_end(canonical_repo)
+        if s.starts_with(cr) && s.len() > cr.len() && s.byte(cr.len()) == 47u8 {
+            s = s[(cr.len() + 1u64)..s.len()].clone()
+        }
+    }
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+priv fn is_same_lane(lane: str, branch: str, claim_branch: str) -> bool {
+    if claim_branch.is_empty() {
+        return false
+    }
+    let norm_lane = strip_branch_prefix(lane)
+    let norm_branch = strip_branch_prefix(branch)
+    norm_lane == claim_branch || (!norm_branch.is_empty() && norm_branch == claim_branch)
+}
+
+pub fn format_claim_heads_up_line(h: ClaimHeadsUp) -> str {
+    if h.kind == "TEXT_CONFLICT" {
+        "bdiff-live heads-up: [TEXT_CONFLICT] ${h.other_lane} ${h.other_file}:${h.other_line} conflicts with claimed ${h.claimed_file}:${h.claimed_line} (${h.change})"
+    } else if h.kind == "FILE_OVERLAP" {
+        "bdiff-live heads-up: [FILE_OVERLAP] ${h.other_lane} already modifies claimed ${h.claimed_file}"
+    } else if h.kind == "MANIFEST_CONTENTION" {
+        "bdiff-live heads-up: [MANIFEST_CONTENTION] ${h.other_lane} ${h.other_file}:${h.other_line} (${h.change}) contends with claimed ${h.claimed_file}:${h.claimed_line}"
+    } else {
+        "bdiff-live heads-up: [${h.kind}] ${h.other_lane} ${h.other_file}:${h.other_line} (${h.change}) affects claimed ${h.claimed_file}:${h.claimed_line}"
+    }
+}
+
+priv fn push_heads_up(
+    mut matches: Vec<ClaimHeadsUp>,
+    mut seen: Set<str>,
+    move item: ClaimHeadsUp,
+) {
+    if is_secret_fenced_path(item.other_file) || is_secret_fenced_path(item.claimed_file) {
+        return
+    }
+    let key = "${item.kind}|${item.other_lane}|${item.other_file}|${item.claimed_file}|${item.change}"
+    if seen.contains(key) {
+        return
+    }
+    seen.insert(move key)
+    item.line = format_claim_heads_up_line(item)
+    matches.push(move item)
+}
+
+priv fn sanitize_claimed_files(
+    raw_files: Vec<str>,
+    repo_root: str,
+    canonical_repo: str,
+) -> (Vec<str>, Set<str>, u64) {
+    let clean: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let secret_skipped: u64 = 0u64
+
+    for entry in raw_files {
+        let parts = entry.split(",")
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            if is_secret_fenced_path(trimmed) {
+                secret_skipped = secret_skipped + 1u64
+                continue
+            }
+            let norm = normalize_claimed_rel(trimmed, repo_root, canonical_repo)
+            if norm.is_empty() {
+                continue
+            }
+            if is_secret_fenced_path(norm) {
+                secret_skipped = secret_skipped + 1u64
+                continue
+            }
+            if !seen.contains(norm) {
+                seen.insert(norm.clone())
+                clean.push(move norm)
+            }
+        }
+    }
+
+    (move clean, move seen, secret_skipped)
+}
+
+priv fn collect_alert_matches(
+    alerts: Vec<CollisionAlert>,
+    claimed_set: Set<str>,
+    norm_branch: str,
+    mut matches: Vec<ClaimHeadsUp>,
+    mut seen: Set<str>,
+    mut text_conflict_pairs: Set<str>,
+) {
+    for a in alerts {
+        if is_secret_fenced_path(a.file_a) || is_secret_fenced_path(a.file_b) {
+            continue
+        }
+        let a_self = is_same_lane(a.lane_a, "", norm_branch)
+        let b_self = is_same_lane(a.lane_b, "", norm_branch)
+
+        if claimed_set.contains(a.file_b) && !a_self {
+            if a.kind == "TEXT_CONFLICT" {
+                text_conflict_pairs.insert("${a.lane_a}|${a.file_b}")
+            }
+            push_heads_up(
+                mut matches,
+                mut seen,
+                ClaimHeadsUp {
+                    kind: a.kind.clone(),
+                    detector: a.detector.clone(),
+                    severity: a.severity.clone(),
+                    other_lane: a.lane_a.clone(),
+                    other_file: a.file_a.clone(),
+                    other_line: a.line_a,
+                    claimed_file: a.file_b.clone(),
+                    claimed_line: a.line_b,
+                    change: a.change_a.clone(),
+                    reference: a.reference_b.clone(),
+                    summary: a.summary.clone(),
+                    line: "",
+                },
+            )
+        } else if claimed_set.contains(a.file_a) && !b_self {
+            if a.kind == "TEXT_CONFLICT" {
+                text_conflict_pairs.insert("${a.lane_b}|${a.file_a}")
+            }
+            push_heads_up(
+                mut matches,
+                mut seen,
+                ClaimHeadsUp {
+                    kind: a.kind.clone(),
+                    detector: a.detector.clone(),
+                    severity: a.severity.clone(),
+                    other_lane: a.lane_b.clone(),
+                    other_file: a.file_b.clone(),
+                    other_line: a.line_b,
+                    claimed_file: a.file_a.clone(),
+                    claimed_line: a.line_a,
+                    change: a.reference_b.clone(),
+                    reference: a.change_a.clone(),
+                    summary: a.summary.clone(),
+                    line: "",
+                },
+            )
+        }
+    }
+}
+
+priv fn load_claimed_contents(
+    clean_files: Vec<str>,
+    primary_root: str,
+    fallback_root: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if primary_root.is_empty() && fallback_root.is_empty() {
+        return out
+    }
+    for rel in clean_files {
+        if is_secret_fenced_path(rel) || is_likely_binary_path(rel) || is_lockfile_path(rel) {
+            continue
+        }
+        let loaded: Option<str> = .None
+        if !primary_root.is_empty() {
+            let p1 = std.path.join(primary_root, rel)
+            if (std.sys.Fs.exists(p1) ?? false) {
+                loaded = read_disk_text_safe(p1)
+            }
+        }
+        if loaded.is_none() && !fallback_root.is_empty() && fallback_root != primary_root {
+            let p2 = std.path.join(fallback_root, rel)
+            if (std.sys.Fs.exists(p2) ?? false) {
+                loaded = read_disk_text_safe(p2)
+            }
+        }
+        if loaded is .Some(txt) {
+            out.push((rel.clone(), move txt))
+        }
+    }
+    out
+}
+
+priv fn resolve_branch_worktree_from_index(
+    alerts_dir: str,
+    norm_branch: str,
+) -> str needs { std.sys.Fs } {
+    if alerts_dir.is_empty() || norm_branch.is_empty() {
+        return ""
+    }
+    let idx_path = std.path.join(alerts_dir, "index.json")
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(idx_path)
+    let txt = match move txt_opt {
+        .Some(s) => move s,
+        .None => return "",
+    }
+    let idx_opt: Option<AlertsIndexFile> = try std.json.decode<AlertsIndexFile>(txt)
+    let idx = match move idx_opt {
+        .Some(v) => move v,
+        .None => return "",
+    }
+    for entry in idx.lanes {
+        if is_same_lane(entry.lane, entry.branch, norm_branch) {
+            return entry.worktree.clone()
+        }
+    }
+    ""
+}
+
+// Sub-2ms non-blocking file-claim heads-up:
+//   - Honors BDIFF_OFF=1 (instant 0-work disabled result)
+//   - Strict secret fencing before any stat/read/git call
+//   - Reads watch's live alert + contract cache when --alerts-dir is present
+//   - Falls back to a quick read-only scan only when --alerts-dir is absent or uninitialized
+pub fn run_claim_check(
+    opts: ClaimCheckOptions,
+) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_bdiff_off() {
+        return ClaimCheckResult {
+            version: version(),
+            disabled: true,
+            source: "disabled",
+            branch: strip_branch_prefix(opts.branch),
+            files: [],
+            secret_files_skipped: 0u64,
+            elapsed_us: 0u64,
+            matches: [],
+        }
+    }
+
+    let timer = std.time.Timer.start()
+    let norm_branch = strip_branch_prefix(opts.branch)
+
+    // Path A: Ultra-fast (<2 ms) read from `bdiff-live watch` alerts cache
+    if !opts.alerts_dir.is_empty() {
+        let sum_path = std.path.join(opts.alerts_dir, "summary.json")
+        let cache_path = std.path.join(opts.alerts_dir, "claim_cache.json")
+
+        let sum_txt_opt: Option<str> = try std.sys.Fs.read_text(sum_path)
+        let sum_opt: Option<WatchSummaryFile> = match move sum_txt_opt {
+            .Some(txt) => try std.json.decode<WatchSummaryFile>(txt),
+            .None => .None,
+        }
+        let cache_txt_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+        let cache_opt: Option<ClaimCacheFile> = match move cache_txt_opt {
+            .Some(txt) => try std.json.decode<ClaimCacheFile>(txt),
+            .None => .None,
+        }
+
+        if sum_opt.is_some() || cache_opt.is_some() {
+            let cache_repo = if !opts.repo_path.is_empty() {
+                opts.repo_path.clone()
+            } else if cache_opt is .Some(cc) {
+                cc.repo.clone()
+            } else if sum_opt is .Some(sm) {
+                sm.repo.clone()
+            } else {
+                ""
+            }
+            let canon_repo = if !cache_repo.is_empty() {
+                std.sys.Fs.resolve(cache_repo) ?? cache_repo.clone()
+            } else {
+                ""
+            }
+
+            let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(
+                opts.files,
+                cache_repo,
+                canon_repo,
+            )
+
+            let matches: Vec<ClaimHeadsUp> = []
+            let seen: Set<str> = Set.new()
+            let text_conflict_pairs: Set<str> = Set.new()
+
+            if !clean_files.is_empty() {
+                if sum_opt is .Some(summary) {
+                    collect_alert_matches(
+                        summary.alerts,
+                        claimed_set,
+                        norm_branch,
+                        mut matches,
+                        mut seen,
+                        mut text_conflict_pairs,
+                    )
+                }
+
+                if cache_opt is .Some(claim_cache) {
+                    // Check if any OTHER active lane has breaking contract changes before reading any disk files
+                    let any_other_contract_changes = for ls in claim_cache.lanes {
+                        if !is_same_lane(ls.lane, ls.branch, norm_branch) && !ls.contract_changes.is_empty() {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+
+                    let claimed_contents: Vec<(str, str)> = if any_other_contract_changes {
+                        let branch_wt = resolve_branch_worktree_from_index(opts.alerts_dir, norm_branch)
+                        let primary = if !branch_wt.is_empty() { branch_wt } else { cache_repo.clone() }
+                        load_claimed_contents(clean_files, primary, cache_repo)
+                    } else {
+                        []
+                    }
+
+                    for ls in claim_cache.lanes {
+                        if is_same_lane(ls.lane, ls.branch, norm_branch) {
+                            continue
+                        }
+                        // Direct file overlap in another active lane
+                        for cf in ls.changed_files {
+                            if is_secret_fenced_path(cf) {
+                                continue
+                            }
+                            if claimed_set.contains(cf) {
+                                let pair_key = "${ls.lane}|$cf"
+                                if !text_conflict_pairs.contains(pair_key) {
+                                    push_heads_up(
+                                        mut matches,
+                                        mut seen,
+                                        ClaimHeadsUp {
+                                            kind: "FILE_OVERLAP",
+                                            detector: "claim_overlap",
+                                            severity: "warning",
+                                            other_lane: ls.lane.clone(),
+                                            other_file: cf.clone(),
+                                            other_line: 1u64,
+                                            claimed_file: cf.clone(),
+                                            claimed_line: 1u64,
+                                            change: "active edit in other lane",
+                                            reference: "claimed file",
+                                            summary: "Other active lane ${ls.lane} already modifies $cf",
+                                            line: "",
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        // Proactive cross-file contract break check against claimed files & their imports
+                        if !ls.contract_changes.is_empty() && !claimed_contents.is_empty() {
+                            let pro_alerts = match_claimed_files_against_lane(
+                                ls.lane,
+                                ls.contract_changes,
+                                norm_branch,
+                                claimed_contents,
+                            )
+                            for al in pro_alerts {
+                                push_heads_up(
+                                    mut matches,
+                                    mut seen,
+                                    ClaimHeadsUp {
+                                        kind: al.kind.clone(),
+                                        detector: al.detector.clone(),
+                                        severity: al.severity.clone(),
+                                        other_lane: al.lane_a.clone(),
+                                        other_file: al.file_a.clone(),
+                                        other_line: al.line_a,
+                                        claimed_file: al.file_b.clone(),
+                                        claimed_line: al.line_b,
+                                        change: al.change_a.clone(),
+                                        reference: al.reference_b.clone(),
+                                        summary: al.summary.clone(),
+                                        line: "",
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            return ClaimCheckResult {
+                version: version(),
+                disabled: false,
+                source: "alerts_cache",
+                branch: move norm_branch,
+                files: move clean_files,
+                secret_files_skipped: secret_skipped,
+                elapsed_us: timer.elapsed_ns() / 1000u64,
+                matches: move matches,
+            }
+        }
+    }
+
+    // Path B: Fallback quick read-only scan when --alerts-dir is omitted or uninitialized
+    let repo = opts.repo_path.clone()
+    let canon_repo = if !repo.is_empty() {
+        std.sys.Fs.resolve(repo) ?? repo.clone()
+    } else {
+        ""
+    }
+    let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(
+        opts.files,
+        repo,
+        canon_repo,
+    )
+
+    if clean_files.is_empty() || repo.is_empty() {
+        return ClaimCheckResult {
+            version: version(),
+            disabled: false,
+            source: "empty",
+            branch: move norm_branch,
+            files: move clean_files,
+            secret_files_skipped: secret_skipped,
+            elapsed_us: timer.elapsed_ns() / 1000u64,
+            matches: [],
+        }
+    }
+
+    let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
+    let disc = match (try discover_worktrees(repo, base_ref, opts.base_explicit)) {
+        .Ok(d) => move d,
+        .Err(_) => {
+            return ClaimCheckResult {
+                version: version(),
+                disabled: false,
+                source: "empty",
+                branch: move norm_branch,
+                files: move clean_files,
+                secret_files_skipped: secret_skipped,
+                elapsed_us: timer.elapsed_ns() / 1000u64,
+                matches: [],
+            }
+        },
+    }
+
+    // Extract active lanes' contract changes + find claiming branch's worktree path
+    let claim_wt_path = ""
+    for kw in disc.all_worktrees {
+        if is_same_lane(kw.lane_name, kw.branch, norm_branch) {
+            claim_wt_path = kw.path.clone()
+            break
+        }
+    }
+
+    let other_lane_snaps: Vec<LaneClaimSnapshot> = []
+    for wt in disc.active {
+        if is_same_lane(wt.lane_name, wt.branch, norm_branch) {
+            continue
+        }
+        let c_files: Vec<str> = []
+        let c_changes: Vec<ContractChange> = []
+        for f in wt.files {
+            if is_secret_fenced_path(f.path) {
+                continue
+            }
+            c_files.push(f.path.clone())
+            let incomplete = match f.current_content {
+                .Some(cur_txt) => check_parse_incomplete(f.path, cur_txt).is_some(),
+                .None => false,
+            }
+            if !incomplete {
+                let (c_diffs, _m_diffs) = diff_file_contracts(f.path, f.base_content, f.current_content)
+                for ch in move c_diffs {
+                    c_changes.push(move ch)
+                }
+            }
+        }
+        other_lane_snaps.push(LaneClaimSnapshot {
+            lane: wt.lane_name.clone(),
+            branch: wt.branch.clone(),
+            worktree: wt.path.clone(),
+            changed_files: move c_files,
+            contract_changes: move c_changes,
+        })
+    }
+
+    let report = analyze_collisions(disc, 0u64)
+
+    let matches: Vec<ClaimHeadsUp> = []
+    let seen: Set<str> = Set.new()
+    let text_conflict_pairs: Set<str> = Set.new()
+
+    collect_alert_matches(
+        report.alerts,
+        claimed_set,
+        norm_branch,
+        mut matches,
+        mut seen,
+        mut text_conflict_pairs,
+    )
+
+    let primary = if !claim_wt_path.is_empty() { claim_wt_path } else { repo.clone() }
+    let claimed_contents = load_claimed_contents(clean_files, primary, repo)
+
+    for ls in other_lane_snaps {
+        for cf in ls.changed_files {
+            if claimed_set.contains(cf) {
+                let pair_key = "${ls.lane}|$cf"
+                if !text_conflict_pairs.contains(pair_key) {
+                    push_heads_up(
+                        mut matches,
+                        mut seen,
+                        ClaimHeadsUp {
+                            kind: "FILE_OVERLAP",
+                            detector: "claim_overlap",
+                            severity: "warning",
+                            other_lane: ls.lane.clone(),
+                            other_file: cf.clone(),
+                            other_line: 1u64,
+                            claimed_file: cf.clone(),
+                            claimed_line: 1u64,
+                            change: "active edit in other lane",
+                            reference: "claimed file",
+                            summary: "Other active lane ${ls.lane} already modifies $cf",
+                            line: "",
+                        },
+                    )
+                }
+            }
+        }
+        if !ls.contract_changes.is_empty() && !claimed_contents.is_empty() {
+            let pro_alerts = match_claimed_files_against_lane(
+                ls.lane,
+                ls.contract_changes,
+                norm_branch,
+                claimed_contents,
+            )
+            for al in pro_alerts {
+                push_heads_up(
+                    mut matches,
+                    mut seen,
+                    ClaimHeadsUp {
+                        kind: al.kind.clone(),
+                        detector: al.detector.clone(),
+                        severity: al.severity.clone(),
+                        other_lane: al.lane_a.clone(),
+                        other_file: al.file_a.clone(),
+                        other_line: al.line_a,
+                        claimed_file: al.file_b.clone(),
+                        claimed_line: al.line_b,
+                        change: al.change_a.clone(),
+                        reference: al.reference_b.clone(),
+                        summary: al.summary.clone(),
+                        line: "",
+                    },
+                )
+            }
+        }
+    }
+
+    ClaimCheckResult {
+        version: version(),
+        disabled: false,
+        source: "live_scan",
+        branch: move norm_branch,
+        files: move clean_files,
+        secret_files_skipped: secret_skipped,
+        elapsed_us: timer.elapsed_ns() / 1000u64,
+        matches: move matches,
+    }
+}
+
+pub fn format_claim_check_text(res: ClaimCheckResult) -> str {
+    if res.disabled || res.matches.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for m in res.matches {
+        out.push_str(m.line)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_claim_check_json(res: ClaimCheckResult) -> str {
+    let body = std.json.encode_pretty(res)
+    "$body\n"
+}

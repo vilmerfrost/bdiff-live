@@ -57,6 +57,26 @@ pub struct LaneAlertFile {
 }
 
 @derive(std.Json)
+pub struct LaneClaimSnapshot {
+    pub lane: str,
+    pub branch: str,
+    pub worktree: str,
+    pub changed_files: Vec<str>,
+    pub contract_changes: Vec<ContractChange>,
+}
+
+@derive(std.Json)
+pub struct ClaimCacheFile {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub base_sha: str,
+    pub updated_at_ms: u64,
+    pub cycle: u64,
+    pub lanes: Vec<LaneClaimSnapshot>,
+}
+
+@derive(std.Json)
 pub struct WatchSummaryFile {
     pub version: str,
     pub repo: str,
@@ -171,6 +191,7 @@ pub struct WatchState {
     pub cycle: u64,
     pub total_secret_events_blocked: u64,
     pub total_files_read: u64,
+    pub last_claim_cache_sig: str,
     pub last_alerts: Vec<CollisionAlert>,
     pub last_parse_incomplete: Vec<ParseIncompleteFile>,
 }
@@ -549,6 +570,64 @@ priv fn persist_watch_alerts(
     }
     write_atomic_str(std.path.join(state.alerts_dir, "index.json"), std.json.encode(idx))?
 
+    // Build & persist compact secret-fenced claim_cache.json for <2 ms `bdiff-live claim-check`
+    let claim_lanes: Vec<LaneClaimSnapshot> = []
+    let claim_sig_buf = std.bytes.Bytes.with_capacity(256u64)
+    for wi in 0..state.worktrees.len() {
+        if state.worktrees[wi].files.len() == 0u64 {
+            continue
+        }
+        let c_files: Vec<str> = []
+        let c_changes: Vec<ContractChange> = []
+        let fkeys = state.worktrees[wi].files.keys_view()
+        for fk in fkeys {
+            if is_secret_fenced_path(fk) {
+                continue
+            }
+            if state.worktrees[wi].files.get_view(fk) is .Some(cf) {
+                c_files.push(cf.path.clone())
+                claim_sig_buf.push_str(state.worktrees[wi].lane_name)
+                claim_sig_buf.push_byte(58u8)
+                claim_sig_buf.push_str(cf.path)
+                claim_sig_buf.push_byte(10u8)
+                if cf.parse_incomplete.is_none() {
+                    for ch in cf.contract_changes.view_of() {
+                        if !is_secret_fenced_path(ch.file) {
+                            c_changes.push(ch.clone())
+                            claim_sig_buf.push_str(ch.name)
+                            claim_sig_buf.push_byte(124u8)
+                            claim_sig_buf.push_str(ch.after)
+                            claim_sig_buf.push_byte(10u8)
+                        }
+                    }
+                }
+            }
+        }
+        if !c_files.is_empty() || !c_changes.is_empty() {
+            claim_lanes.push(LaneClaimSnapshot {
+                lane: state.worktrees[wi].lane_name.clone(),
+                branch: state.worktrees[wi].branch.clone(),
+                worktree: state.worktrees[wi].path.clone(),
+                changed_files: move c_files,
+                contract_changes: move c_changes,
+            })
+        }
+    }
+    let claim_sig = hex_u64(std.hash.fnv1a(claim_sig_buf.view_of()))
+    if force_write_lanes || claim_sig != state.last_claim_cache_sig {
+        state.last_claim_cache_sig = claim_sig
+        let claim_cache = ClaimCacheFile {
+            version: version(),
+            repo: state.repo_path.clone(),
+            base: state.base_ref.clone(),
+            base_sha: state.base_sha.clone(),
+            updated_at_ms: ts_ms,
+            cycle: state.cycle,
+            lanes: move claim_lanes,
+        }
+        write_atomic_str(std.path.join(state.alerts_dir, "claim_cache.json"), std.json.encode(claim_cache))?
+    }
+
     let rec = WatchEventRecord {
         event: event_name.clone(),
         cycle: state.cycle,
@@ -767,6 +846,7 @@ pub fn watch_state_init(
         cycle: 0u64,
         total_secret_events_blocked: disc.secret_files_skipped,
         total_files_read: files_parsed,
+        last_claim_cache_sig: "",
         last_alerts: [],
         last_parse_incomplete: [],
     }
