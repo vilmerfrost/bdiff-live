@@ -1,0 +1,952 @@
+namespace bdiff_live
+
+pub const MAX_TEXT_FILE_BYTES: u64 = 524288
+pub const GIT_BATCH_WIDTH: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+pub struct ChangedFile {
+    pub path: str,
+    pub kind: FileChangeKind,
+    pub is_dirty: bool,
+    pub base_content: Option<str>,
+    pub current_content: Option<str>,
+}
+
+pub struct WorktreeInfo {
+    pub path: str,
+    pub branch: str,
+    pub lane_name: str,
+    pub head_sha: str,
+    pub merge_base: str,
+    pub commits_ahead: bool,
+    pub dirty_count: u64,
+    pub files: Vec<ChangedFile>,
+}
+
+pub struct DiscoveryResult {
+    pub repo_path: str,
+    pub base_ref: str,
+    pub base_sha: str,
+    pub total_worktrees: u64,
+    pub clean_skipped: u64,
+    pub prunable_skipped: u64,
+    pub secret_files_skipped: u64,
+    pub active: Vec<WorktreeInfo>,
+}
+
+pub enum ScanError {
+    GitFailed { message: str },
+    InvalidRepo { path: str, reason: str },
+    InvalidBase { base_ref: str, reason: str },
+}
+
+priv struct RawWorktree {
+    path: str,
+    head_sha: str,
+    branch: str,
+    is_bare: bool,
+    is_prunable: bool,
+    is_detached: bool,
+}
+
+priv struct DirtyEntry {
+    path: str,
+    kind: FileChangeKind,
+    is_untracked: bool,
+}
+
+pub fn git_cmd(cwd: str, extra_args: Vec<str>) -> std.sys.Command {
+    let args: Vec<str> = [
+        "--no-optional-locks",
+        "-c",
+        "core.quotepath=false",
+    ]
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    std.sys.Command {
+        program: "git",
+        args: move args,
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+}
+
+priv fn exit_is_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed = if p.len() > 1 && p.ends_with("/") {
+        p[0..(p.len() - 1)].clone()
+    } else {
+        p.clone()
+    }
+    let parts = trimmed.split("/")
+    if parts.is_empty() {
+        return trimmed
+    }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn is_secret_fenced_path(path: str) -> bool {
+    let base = to_ascii_lower(path_basename(path))
+    if base == ".env"
+        || base.starts_with(".env.")
+        || base.ends_with(".env")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".kdbx")
+        || base.ends_with(".secret")
+        || base.ends_with(".secrets")
+        || base == "id_rsa"
+        || base == "id_rsa.pub"
+        || base == "id_ed25519"
+        || base == "id_ed25519.pub"
+        || base == "id_dsa"
+        || base == "id_ecdsa"
+        || base == ".npmrc"
+        || base == ".netrc"
+        || base == ".pypirc"
+        || base == "credentials.json"
+        || base == "secrets.json"
+        || base == "secrets.toml"
+        || base == "secrets.yaml"
+        || base == "secrets.yml"
+    {
+        return true
+    }
+    false
+}
+
+pub fn is_likely_binary_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".o")
+        || lower.ends_with(".a")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".class")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".db")
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".woff2")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".lockb")
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn bytes_has_nul(data: [u8]) -> bool {
+    let check_len = std.num.min(data.len(), 8192u64)
+    for i in 0..check_len {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_worktree_porcelain(stdout: str) -> Vec<RawWorktree> {
+    let result: Vec<RawWorktree> = []
+    let lines = stdout.lines()
+    let has_cur = false
+    let cur_path = ""
+    let cur_head = ""
+    let cur_branch = ""
+    let cur_bare = false
+    let cur_prunable = false
+    let cur_detached = false
+
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            if has_cur {
+                result.push(RawWorktree {
+                    path: cur_path.clone(),
+                    head_sha: cur_head.clone(),
+                    branch: cur_branch.clone(),
+                    is_bare: cur_bare,
+                    is_prunable: cur_prunable,
+                    is_detached: cur_detached,
+                })
+                has_cur = false
+                cur_path = ""
+                cur_head = ""
+                cur_branch = ""
+                cur_bare = false
+                cur_prunable = false
+                cur_detached = false
+            }
+        } else if line.starts_with("worktree ") {
+            if has_cur {
+                result.push(RawWorktree {
+                    path: cur_path.clone(),
+                    head_sha: cur_head.clone(),
+                    branch: cur_branch.clone(),
+                    is_bare: cur_bare,
+                    is_prunable: cur_prunable,
+                    is_detached: cur_detached,
+                })
+            }
+            has_cur = true
+            cur_path = line[9..line.len()].clone()
+            cur_head = ""
+            cur_branch = ""
+            cur_bare = false
+            cur_prunable = false
+            cur_detached = false
+        } else if line.starts_with("HEAD ") {
+            cur_head = line[5..line.len()].clone()
+        } else if line.starts_with("branch ") {
+            let full_ref = line[7..line.len()].clone()
+            if full_ref.starts_with("refs/heads/") {
+                cur_branch = full_ref[11..full_ref.len()].clone()
+            } else {
+                cur_branch = move full_ref
+            }
+        } else if line == "bare" {
+            cur_bare = true
+        } else if line.starts_with("prunable") {
+            cur_prunable = true
+        } else if line == "detached" {
+            cur_detached = true
+        }
+    }
+
+    if has_cur {
+        result.push(RawWorktree {
+            path: move cur_path,
+            head_sha: move cur_head,
+            branch: move cur_branch,
+            is_bare: cur_bare,
+            is_prunable: cur_prunable,
+            is_detached: cur_detached,
+        })
+    }
+
+    result
+}
+
+priv fn parse_status_porcelain(stdout: str) -> Vec<DirtyEntry> {
+    let entries: Vec<DirtyEntry> = []
+    for raw_line in stdout.lines() {
+        if raw_line.len() < 4 {
+            continue
+        }
+        let x = raw_line.byte(0)
+        let y = raw_line.byte(1)
+        let rest = raw_line[3..raw_line.len()].clone()
+        if rest.is_empty() {
+            continue
+        }
+        // Ignore untracked directory markers ending in '/' if huge, or handle cleanly
+        if x == 63u8 && y == 63u8 {
+            // '??' untracked
+            if !rest.ends_with("/") {
+                entries.push(DirtyEntry {
+                    path: move rest,
+                    kind: FileChangeKind.Added,
+                    is_untracked: true,
+                })
+            }
+        } else if x == 82u8 || x == 67u8 {
+            // Rename 'R' or Copy 'C': "old -> new"
+            match try rest.find(" -> ") {
+                .Ok(arrow) => {
+                    let old_p = rest[0..arrow].clone()
+                    let new_p = rest[(arrow + 4)..rest.len()].clone()
+                    if x == 82u8 {
+                        entries.push(DirtyEntry {
+                            path: move old_p,
+                            kind: FileChangeKind.Deleted,
+                            is_untracked: false,
+                        })
+                    }
+                    entries.push(DirtyEntry {
+                        path: move new_p,
+                        kind: FileChangeKind.Added,
+                        is_untracked: false,
+                    })
+                },
+                .Err(_) => {
+                    entries.push(DirtyEntry {
+                        path: move rest,
+                        kind: FileChangeKind.Modified,
+                        is_untracked: false,
+                    })
+                },
+            }
+        } else if x == 68u8 || y == 68u8 {
+            // 'D' deleted
+            entries.push(DirtyEntry {
+                path: move rest,
+                kind: FileChangeKind.Deleted,
+                is_untracked: false,
+            })
+        } else if x == 65u8 {
+            // 'A' added in index
+            entries.push(DirtyEntry {
+                path: move rest,
+                kind: FileChangeKind.Added,
+                is_untracked: false,
+            })
+        } else {
+            entries.push(DirtyEntry {
+                path: move rest,
+                kind: FileChangeKind.Modified,
+                is_untracked: false,
+            })
+        }
+    }
+    entries
+}
+
+priv fn parse_diff_name_status(stdout: str) -> Vec<(str, FileChangeKind)> {
+    let out: Vec<(str, FileChangeKind)> = []
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 2 {
+            continue
+        }
+        let code = cols[0].clone()
+        if code.starts_with("R") && cols.len() >= 3 {
+            out.push((cols[1].clone(), FileChangeKind.Deleted))
+            out.push((cols[2].clone(), FileChangeKind.Added))
+        } else if code.starts_with("C") && cols.len() >= 3 {
+            out.push((cols[2].clone(), FileChangeKind.Added))
+        } else if code.starts_with("A") {
+            out.push((cols[1].clone(), FileChangeKind.Added))
+        } else if code.starts_with("D") {
+            out.push((cols[1].clone(), FileChangeKind.Deleted))
+        } else {
+            out.push((cols[1].clone(), FileChangeKind.Modified))
+        }
+    }
+    out
+}
+
+priv fn expand_untracked_dirs(wt_path: str, stdout: str, mut entries: Vec<DirtyEntry>) needs { std.sys.Fs } {
+    for raw_line in stdout.lines() {
+        if raw_line.len() < 4 {
+            continue
+        }
+        let x = raw_line.byte(0)
+        let y = raw_line.byte(1)
+        if x == 63u8 && y == 63u8 {
+            let rest = raw_line[3..raw_line.len()].clone()
+            if rest.ends_with("/") {
+                let rel_dir = rest[0..(rest.len() - 1)].clone()
+                let abs_dir = std.path.join(wt_path, rel_dir)
+                if (try std.sys.Fs.list(abs_dir)) is .Ok(dir_entries) {
+                    let limit = std.num.min(dir_entries.len(), 32u64)
+                    for i in 0..limit {
+                        let name = dir_entries[i].name.clone()
+                        if !name.starts_with(".") && (dir_entries[i].kind is .File) {
+                            let child_rel = "$rel_dir/$name"
+                            entries.push(DirtyEntry {
+                                path: move child_rel,
+                                kind: FileChangeKind.Added,
+                                is_untracked: true,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_base_ref(
+    repo_path: str,
+    requested_base: str,
+    base_explicit: bool,
+) -> (str, str) needs { std.sys.Process } fails { ScanError } {
+    let candidates: Vec<str> = if base_explicit {
+        [requested_base.clone()]
+    } else {
+        [requested_base.clone(), "master", "HEAD"]
+    }
+    let last_err = ""
+    for cand in candidates {
+        let cmd = git_cmd(repo_path, ["rev-parse", "--verify", "$cand^{commit}"])
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if exit_is_ok(out.status) {
+                let sha = out.stdout.trim()
+                if !sha.is_empty() {
+                    return (cand.clone(), move sha)
+                }
+            }
+            last_err = out.stderr.trim()
+        } catch {
+            e => {
+                last_err = "$e"
+            }
+        }
+    }
+    fail ScanError.InvalidBase {
+        base_ref: requested_base.clone(),
+        reason: if last_err.is_empty() { "could not resolve base ref" } else { last_err },
+    }
+}
+
+priv fn parse_u64_ascii(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if val > 1844674407370955160u64 {
+            return .None
+        }
+        val = val * 10u64 + digit
+    }
+    .Some(val)
+}
+
+pub fn fetch_git_blobs_batch(
+    repo_path: str,
+    keys: Vec<(str, str)>,
+) -> Map<str, str> needs { std.sys.Process } {
+    let blobs: Map<str, str> = Map.new()
+    if keys.is_empty() {
+        return blobs
+    }
+
+    // Deduplicate specs
+    let unique_specs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pair in keys {
+        let spec = "${pair.0}:${pair.1}"
+        if !seen.contains(spec) {
+            seen.insert(spec.clone())
+            unique_specs.push(move spec)
+        }
+    }
+
+    if unique_specs.is_empty() {
+        return blobs
+    }
+
+    // Feed all specs into a single `git --no-optional-locks cat-file --batch`
+    let stdin_buf = std.bytes.Bytes.with_capacity(unique_specs.len() * 64)
+    for spec in unique_specs {
+        stdin_buf.push_str(spec)
+        stdin_buf.push_byte(10u8)
+    }
+
+    let cmd = git_cmd(repo_path, ["cat-file", "--batch"])
+    let child_res = try std.sys.spawn_stdin(cmd)
+    let child = match move child_res {
+        .Ok(c) => move c,
+        .Err(_) => return blobs,
+    }
+    let write_res = try child.write_all(stdin_buf.view_of())
+    child.close_stdin()
+    if write_res.is_err() {
+        child.abort()
+        return blobs
+    }
+
+    let raw_out = std.bytes.Bytes.with_capacity(unique_specs.len() * 2048)
+    while true {
+        match try child.read_some(mut raw_out) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    let _exit = try child.close_exit()
+
+    let data = raw_out.view_of()
+    let pos: u64 = 0
+    let n_bytes = data.len()
+    for spec in unique_specs {
+        if pos >= n_bytes {
+            break
+        }
+        // Find end of header line
+        let line_end = pos
+        while line_end < n_bytes && data[line_end] != 10u8 {
+            line_end = line_end + 1u64
+        }
+        // Find last space in [pos..line_end]
+        let last_sp = line_end
+        let scan = line_end
+        while scan > pos {
+            scan = scan - 1u64
+            if data[scan] == 32u8 {
+                last_sp = scan
+                break
+            }
+        }
+        let next_pos = if line_end < n_bytes { line_end + 1u64 } else { n_bytes }
+        if last_sp == line_end {
+            pos = next_pos
+            continue
+        }
+        let size_opt = parse_u64_ascii(data, last_sp + 1u64, line_end)
+        match size_opt {
+            .None => {
+                pos = next_pos
+            },
+            .Some(size) => {
+                let body_start = next_pos
+                if body_start + size > n_bytes {
+                    break
+                }
+                let body_end = body_start + size
+                pos = if body_end < n_bytes && data[body_end] == 10u8 {
+                    body_end + 1u64
+                } else {
+                    body_end
+                }
+                if size <= MAX_TEXT_FILE_BYTES {
+                    let slice = data[body_start..body_end]
+                    if !bytes_has_nul(slice) {
+                        if (try std.text.from_utf8_slice(slice)) is .Ok(text) {
+                            blobs.insert(spec.clone(), move text)
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    blobs
+}
+
+priv fn read_disk_text_safe(abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(abs_path, MAX_TEXT_FILE_BYTES + 1u64) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if bytes.len() > MAX_TEXT_FILE_BYTES {
+        return .None
+    }
+    if bytes_has_nul(bytes.view_of()) {
+        return .None
+    }
+    match try bytes.to_str() {
+        .Ok(text) => .Some(move text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn make_lane_name(wt: RawWorktree, used: Set<str>) -> str {
+    let base_name = if !wt.branch.is_empty() {
+        wt.branch.clone()
+    } else {
+        let dir = path_basename(wt.path)
+        let short_sha = if wt.head_sha.len() >= 7 {
+            wt.head_sha[0..7].clone()
+        } else {
+            wt.head_sha.clone()
+        }
+        if short_sha.is_empty() { dir } else { "$dir@$short_sha" }
+    }
+    if !used.contains(base_name) {
+        return base_name
+    }
+    let dir = path_basename(wt.path)
+    "$base_name ($dir)"
+}
+
+pub fn discover_worktrees(
+    repo_path: str,
+    requested_base: str,
+    base_explicit: bool,
+) -> DiscoveryResult needs { std.sys.Process, std.sys.Fs } fails { ScanError } {
+    if !(std.sys.Fs.exists(repo_path) ?? false) {
+        fail ScanError.InvalidRepo {
+            path: repo_path.clone(),
+            reason: "repository path does not exist",
+        }
+    }
+
+    // Wave 1 (single parallel batch!):
+    //   Slot 0: resolve base commit SHA
+    //   Slot 1: list all worktrees (`git worktree list --porcelain`)
+    //   Slot 2: collect all local branches already merged into base (`for-each-ref --merged`)
+    let wave1_cmds: Vec<std.sys.Command> = [
+        git_cmd(repo_path, ["rev-parse", "--verify", "$requested_base^{commit}"]),
+        git_cmd(repo_path, ["worktree", "list", "--porcelain"]),
+        git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
+    ]
+    let wave1_outs = try {
+        std.sys.run_batch(wave1_cmds, 4u64)?
+    } catch {
+        e => fail ScanError.GitFailed { message: "initial git batch failed: $e" }
+    }
+
+    let base_ref = requested_base.clone()
+    let base_sha = ""
+    let merged_shas: Set<str> = Set.new()
+
+    if exit_is_ok(wave1_outs[0].status) && !wave1_outs[0].stdout.trim().is_empty() {
+        base_sha = wave1_outs[0].stdout.trim()
+        merged_shas.insert(base_sha.clone())
+        if exit_is_ok(wave1_outs[2].status) {
+            for ln in wave1_outs[2].stdout.lines() {
+                let s = ln.trim()
+                if !s.is_empty() {
+                    merged_shas.insert(move s)
+                }
+            }
+        }
+    } else {
+        let (fb_ref, fb_sha) = resolve_base_ref(repo_path, requested_base, base_explicit)?
+        base_ref = move fb_ref
+        base_sha = move fb_sha
+        merged_shas.insert(base_sha.clone())
+        let merged_cmd = git_cmd(
+            repo_path,
+            ["for-each-ref", "--merged=$base_sha", "--format=%(objectname)", "refs/heads"],
+        )
+        if (try std.sys.Process.run_status(merged_cmd)) is .Ok(m_out) {
+            if exit_is_ok(m_out.status) {
+                for ln in m_out.stdout.lines() {
+                    let s = ln.trim()
+                    if !s.is_empty() {
+                        merged_shas.insert(move s)
+                    }
+                }
+            }
+        }
+    }
+
+    if !exit_is_ok(wave1_outs[1].status) {
+        fail ScanError.InvalidRepo {
+            path: repo_path.clone(),
+            reason: wave1_outs[1].stderr.trim(),
+        }
+    }
+
+    let raw_wts = parse_worktree_porcelain(wave1_outs[1].stdout)
+    let total_worktrees = raw_wts.len()
+    let prunable_skipped: u64 = 0
+    let candidates: Vec<RawWorktree> = []
+
+    for wt in move raw_wts {
+        if wt.is_bare || wt.is_prunable || !(std.sys.Fs.exists(wt.path) ?? false) {
+            prunable_skipped = prunable_skipped + 1u64
+        } else {
+            candidates.push(move wt)
+        }
+    }
+
+    if candidates.is_empty() {
+        return DiscoveryResult {
+            repo_path: repo_path.clone(),
+            base_ref: move base_ref,
+            base_sha: move base_sha,
+            total_worktrees,
+            clean_skipped: 0,
+            prunable_skipped,
+            secret_files_skipped: 0,
+            active: [],
+        }
+    }
+
+    // Wave 2 (single parallel batch!):
+    //   First: `git merge-base <base_sha> <unique_head_sha>` ONLY for unmerged heads
+    //   Second: `git status --porcelain=v1 --untracked-files=normal` for every candidate worktree
+    let unique_heads: Vec<str> = []
+    let seen_heads: Set<str> = Set.new()
+    for wt in candidates {
+        if !wt.head_sha.is_empty()
+            && !merged_shas.contains(wt.head_sha)
+            && !seen_heads.contains(wt.head_sha)
+        {
+            seen_heads.insert(wt.head_sha.clone())
+            unique_heads.push(wt.head_sha.clone())
+        }
+    }
+
+    let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(unique_heads.len() + candidates.len())
+    for h in unique_heads {
+        wave2_cmds.push(git_cmd(repo_path, ["merge-base", base_sha.clone(), h.clone()]))
+    }
+    for wt in candidates {
+        wave2_cmds.push(git_cmd(wt.path, ["status", "--porcelain=v1", "--untracked-files=normal"]))
+    }
+
+    let wave2_outs = try {
+        std.sys.run_batch(wave2_cmds, GIT_BATCH_WIDTH)?
+    } catch {
+        e => fail ScanError.GitFailed { message: "batch worktree probe failed: $e" }
+    }
+
+    let merge_bases: Map<str, str> = Map.new()
+    merge_bases.insert(base_sha.clone(), base_sha.clone())
+    let n_heads = unique_heads.len()
+    for i in 0..n_heads {
+        if exit_is_ok(wave2_outs[i].status) {
+            let mb = wave2_outs[i].stdout.trim()
+            if !mb.is_empty() {
+                merge_bases.insert(unique_heads[i].clone(), move mb)
+            }
+        }
+    }
+
+    // Filter out completely clean worktrees (0 commits ahead AND 0 dirty files)
+    let clean_skipped: u64 = 0
+    let active_indices: Vec<u64> = []
+    let active_ahead: Vec<bool> = []
+    let active_mb: Vec<str> = []
+    let active_dirty: Vec<Vec<DirtyEntry>> = []
+
+    for i in 0..candidates.len() {
+        let wt_head = candidates[i].head_sha.clone()
+        let mb = if merged_shas.contains(wt_head) {
+            wt_head.clone()
+        } else {
+            match merge_bases.get_view(wt_head) {
+                .Some(v) => v.to_owned(),
+                .None => base_sha.clone(),
+            }
+        }
+        let is_ahead = !wt_head.is_empty() && mb != wt_head
+        let status_out = wave2_outs[n_heads + i].stdout.clone()
+        let dirty = parse_status_porcelain(status_out)
+        expand_untracked_dirs(candidates[i].path, status_out, mut dirty)
+
+        if !is_ahead && dirty.is_empty() {
+            clean_skipped = clean_skipped + 1u64
+        } else {
+            active_indices.push(i)
+            active_ahead.push(is_ahead)
+            active_mb.push(move mb)
+            active_dirty.push(move dirty)
+        }
+    }
+
+    if active_indices.is_empty() {
+        return DiscoveryResult {
+            repo_path: repo_path.clone(),
+            base_ref: move base_ref,
+            base_sha: move base_sha,
+            total_worktrees,
+            clean_skipped,
+            prunable_skipped,
+            secret_files_skipped: 0,
+            active: [],
+        }
+    }
+
+    // Wave 3 (parallel batch, ONLY for ahead worktrees):
+    // `git diff --name-status <merge_base>` captures committed + staged + unstaged tracked changes
+    let diff_cmds: Vec<std.sys.Command> = []
+    let diff_slot_to_active: Vec<u64> = []
+    for ai in 0..active_indices.len() {
+        if active_ahead[ai] {
+            let cidx = active_indices[ai]
+            diff_cmds.push(git_cmd(candidates[cidx].path, ["diff", "--name-status", active_mb[ai].clone()]))
+            diff_slot_to_active.push(ai)
+        }
+    }
+
+    let diff_results: Map<u64, Vec<(str, FileChangeKind)>> = Map.new()
+    if !diff_cmds.is_empty() {
+        let diff_outs = try {
+            std.sys.run_batch(diff_cmds, GIT_BATCH_WIDTH)?
+        } catch {
+            e => fail ScanError.GitFailed { message: "batch git diff failed: $e" }
+        }
+        for di in 0..diff_outs.len() {
+            if exit_is_ok(diff_outs[di].status) {
+                let parsed = parse_diff_name_status(diff_outs[di].stdout)
+                diff_results.insert(diff_slot_to_active[di], move parsed)
+            }
+        }
+    }
+
+    // Assemble changed file lists per active worktree and collect needed base blobs
+    let blob_requests: Vec<(str, str)> = []
+    let active_wts: Vec<WorktreeInfo> = []
+    let used_lane_names: Set<str> = Set.new()
+    let secret_files_skipped: u64 = 0
+
+    for ai in 0..active_indices.len() {
+        let cidx = active_indices[ai]
+        let wt = candidates[cidx].clone()
+        let mb = active_mb[ai].clone()
+        let is_ahead = active_ahead[ai]
+
+        let dirty_map: Map<str, DirtyEntry> = Map.new()
+        let dirty_count = active_dirty[ai].len()
+        for d in active_dirty[ai] {
+            dirty_map.insert(d.path.clone(), d.clone())
+        }
+
+        let file_map: Map<str, ChangedFile> = Map.new()
+        if diff_results.get_view(ai) is .Some(diff_list) {
+            for item in diff_list.view_of() {
+                let fpath = item.0.clone()
+                if is_secret_fenced_path(fpath) {
+                    secret_files_skipped = secret_files_skipped + 1u64
+                    continue
+                }
+                let fkind = item.1
+                let is_dirty = dirty_map.contains(fpath)
+                file_map.insert(fpath.clone(), ChangedFile {
+                    path: move fpath,
+                    kind: fkind,
+                    is_dirty,
+                    base_content: .None,
+                    current_content: .None,
+                })
+            }
+        }
+
+        // Merge dirty entries (covers !is_ahead worktrees AND untracked files on ahead worktrees)
+        for d in active_dirty[ai] {
+            if is_secret_fenced_path(d.path) {
+                secret_files_skipped = secret_files_skipped + 1u64
+                continue
+            }
+            if !file_map.contains(d.path) {
+                file_map.insert(d.path.clone(), ChangedFile {
+                    path: d.path.clone(),
+                    kind: d.kind,
+                    is_dirty: true,
+                    base_content: .None,
+                    current_content: .None,
+                })
+            }
+        }
+
+        let files: Vec<ChangedFile> = []
+        let keys_v = file_map.keys_view()
+        for k in keys_v {
+            if file_map.get_view(k) is .Some(cf) {
+                let fpath = cf.path.clone()
+                let fkind = cf.kind
+                let fdirty = cf.is_dirty
+                let cur_text: Option<str> = if fkind is .Deleted || is_likely_binary_path(fpath) {
+                    .None
+                } else {
+                    let abs_p = std.path.join(wt.path, fpath)
+                    read_disk_text_safe(abs_p)
+                }
+                if !(fkind is .Added) && !is_likely_binary_path(fpath) {
+                    blob_requests.push((mb.clone(), fpath.clone()))
+                }
+                files.push(ChangedFile {
+                    path: move fpath,
+                    kind: fkind,
+                    is_dirty: fdirty,
+                    base_content: .None,
+                    current_content: move cur_text,
+                })
+            }
+        }
+
+        // Only keep worktrees that actually have at least 1 changed file
+        if !files.is_empty() {
+            let lane_name = make_lane_name(wt, used_lane_names)
+            used_lane_names.insert(lane_name.clone())
+            active_wts.push(WorktreeInfo {
+                path: wt.path.clone(),
+                branch: wt.branch.clone(),
+                lane_name: move lane_name,
+                head_sha: wt.head_sha.clone(),
+                merge_base: move mb,
+                commits_ahead: is_ahead,
+                dirty_count,
+                files: move files,
+            })
+        } else {
+            clean_skipped = clean_skipped + 1u64
+        }
+    }
+
+    // Wave 4: ONE single `git cat-file --batch` call for ALL unique base file blobs!
+    let base_blobs = fetch_git_blobs_batch(repo_path, blob_requests)
+
+    for wt in mut active_wts {
+        let mb = wt.merge_base.clone()
+        for cf in mut wt.files {
+            if !(cf.kind is .Added) {
+                let spec = "$mb:${cf.path}"
+                if base_blobs.get_view(spec) is .Some(text) {
+                    cf.base_content = .Some(text.to_owned())
+                }
+            }
+        }
+    }
+
+    DiscoveryResult {
+        repo_path: repo_path.clone(),
+        base_ref: move base_ref,
+        base_sha: move base_sha,
+        total_worktrees,
+        clean_skipped,
+        prunable_skipped,
+        secret_files_skipped,
+        active: move active_wts,
+    }
+}

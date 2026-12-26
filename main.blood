@@ -4,13 +4,152 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("bdiff-live 0.1.0 — Blood real-time multi-worktree collision radar\n")?
-    } catch {
-        _ => return 1
+pub fn run_scan(
+    repo_path: str,
+    base_ref: str,
+    base_explicit: bool,
+) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+    let timer = std.time.Timer.start()
+    let disc = discover_worktrees(repo_path, base_ref, base_explicit)?
+    let report = analyze_collisions(disc, 0u64)
+    report.elapsed_ms = timer.elapsed_ms()
+    report
+}
+
+pub fn format_text_report(report: ScanReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let short_sha = if report.base_sha.len() >= 7u64 {
+        report.base_sha[0..7].clone()
+    } else {
+        report.base_sha.clone()
     }
-    0
+    out.push_str("bdiff-live scan  repo=${report.repo}  base=${report.base} ($short_sha)\n")
+    out.push_str(
+        "worktrees: ${report.stats.active_worktrees} active / ${report.stats.total_worktrees} total (${report.stats.clean_skipped} clean skipped) | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
+    )
+
+    if report.alerts.is_empty() {
+        out.push_str("OK - 0 collisions detected across ${report.stats.active_worktrees} active worktree(s).\n")
+    } else {
+        out.push_str("\n")
+        for a in report.alerts {
+            out.push_str("[${a.kind}] (${a.detector}) ${a.lane_a} ${a.file_a}:${a.line_a} <-> ${a.lane_b} ${a.file_b}:${a.line_b}\n")
+            out.push_str("  A (${a.lane_a}): ${a.change_a}\n")
+            out.push_str("  B (${a.lane_b}): ${a.reference_b}\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn format_json_report(report: ScanReport) -> str {
+    let body = std.json.encode_pretty(report)
+    "$body\n"
+}
+
+priv fn usage_text() -> str {
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+}
+
+priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
+    let _res = try std.sys.Stdio.write_out(s)
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if args.is_empty() {
+        write_stdout_str(usage_text())
+        return 0u8
+    }
+
+    let first = args[0].clone()
+    if first == "--version" || first == "-V" || first == "version" {
+        write_stdout_str("bdiff-live ${version()}\n")
+        return 0u8
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        write_stdout_str(usage_text())
+        return 0u8
+    }
+    if first != "scan" {
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan')")
+        std.sys.Stdio.eprintln(usage_text())
+        return 2u8
+    }
+
+    let repo_path = "."
+    let base_ref = "main"
+    let base_explicit = false
+    let json_mode = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            write_stdout_str(usage_text())
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--repo" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live scan: missing value for --repo")
+                return 2u8
+            }
+            repo_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg.starts_with("--repo=") {
+            repo_path = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--base" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live scan: missing value for --base")
+                return 2u8
+            }
+            base_ref = args[i + 1u64].clone()
+            base_explicit = true
+            i = i + 2u64
+        } else if arg.starts_with("--base=") {
+            base_ref = arg[7..arg.len()].clone()
+            base_explicit = true
+            i = i + 1u64
+        } else if !arg.starts_with("-") {
+            repo_path = move arg
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("bdiff-live scan: unknown option '$arg'")
+            return 2u8
+        }
+    }
+
+    try {
+        let report = run_scan(repo_path, base_ref, base_explicit)?
+        if json_mode {
+            write_stdout_str(format_json_report(report))
+        } else {
+            write_stdout_str(format_text_report(report))
+        }
+        0u8
+    } catch {
+        ScanError.InvalidRepo { path, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live: invalid repo '$path': $reason")
+            1u8
+        },
+        ScanError.InvalidBase { base_ref, reason } => {
+            std.sys.Stdio.eprintln("bdiff-live: invalid base '$base_ref': $reason")
+            1u8
+        },
+        ScanError.GitFailed { message } => {
+            std.sys.Stdio.eprintln("bdiff-live: $message")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
 }
 
 test "version_nonempty" {

@@ -1,0 +1,1849 @@
+namespace bdiff_live
+
+pub const VARIADIC_ARGS: u64 = 999999
+
+@derive(Copy, Eq, Show)
+pub enum Lang {
+    Python,
+    Blood,
+    TypeScript,
+    Sql,
+    Toml,
+    Json,
+    Tsv,
+    Other,
+}
+
+pub struct FuncSig {
+    pub name: str,
+    pub min_args: u64,
+    pub max_args: u64,
+    pub is_method: bool,
+    pub file: str,
+    pub line: u64,
+    pub raw_sig: str,
+}
+
+pub struct ExportItem {
+    pub kind: str,
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+}
+
+pub struct FieldItem {
+    pub owner: str,
+    pub name: str,
+    pub kind: str,
+    pub file: str,
+    pub line: u64,
+}
+
+pub struct FlagItem {
+    pub flag: str,
+    pub file: str,
+    pub line: u64,
+}
+
+pub struct ManifestEntry {
+    pub key: str,
+    pub value: str,
+    pub line: u64,
+}
+
+pub struct FileContract {
+    pub funcs: Vec<FuncSig>,
+    pub exports: Vec<ExportItem>,
+    pub fields: Vec<FieldItem>,
+    pub dropped_fields: Vec<FieldItem>,
+    pub flags: Vec<FlagItem>,
+    pub manifest_entries: Vec<ManifestEntry>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContractChangeKind {
+    FuncRemoved,
+    FuncRenamed,
+    FuncArityChanged,
+    ExportRemoved,
+    FlagRemoved,
+    FieldRemoved,
+}
+
+pub struct ContractChange {
+    pub kind: ContractChangeKind,
+    pub name: str,
+    pub owner: str,
+    pub detail_kind: str,
+    pub file: str,
+    pub line: u64,
+    pub before: str,
+    pub after: str,
+    pub new_min_args: u64,
+    pub new_max_args: u64,
+    pub is_method: bool,
+}
+
+pub struct ManifestKeyChange {
+    pub file: str,
+    pub key: str,
+    pub line: u64,
+    pub before: str,
+    pub after: str,
+}
+
+pub fn detect_lang(path: str) -> Lang {
+    let lower = to_ascii_lower(path)
+    if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        Lang.Python
+    } else if lower.ends_with(".blood") {
+        Lang.Blood
+    } else if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        Lang.TypeScript
+    } else if lower.ends_with(".sql") {
+        Lang.Sql
+    } else if lower.ends_with(".toml") {
+        Lang.Toml
+    } else if lower.ends_with(".json") {
+        Lang.Json
+    } else if lower.ends_with(".tsv") {
+        Lang.Tsv
+    } else {
+        Lang.Other
+    }
+}
+
+pub fn is_manifest_file(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".toml")
+        || lower.ends_with(".tsv")
+        || lower.ends_with("package.json")
+        || lower.ends_with("tsconfig.json")
+        || lower.ends_with("package.blood")
+        || lower.ends_with("workspace.blood")
+        || lower.ends_with("gate.toml")
+        || lower.ends_with("links.tsv")
+        || lower.ends_with("manifest.json")
+        || lower.ends_with("config.json")
+        || lower.ends_with("schema.json")
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_flag_char(b: u8) -> bool {
+    is_ident_char(b) || b == 45u8
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn count_leading_spaces(line: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32u8 {
+            n = n + 1u64
+        } else if b == 9u8 {
+            n = n + 4u64
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn read_ident(s: str, start: u64) -> (str, u64) {
+    let i = start
+    let n = s.len()
+    if i >= n || !is_ident_start(s.byte(i)) {
+        return ("", start)
+    }
+    i = i + 1u64
+    while i < n && is_ident_char(s.byte(i)) {
+        i = i + 1u64
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n && is_space(s.byte(i)) {
+        i = i + 1u64
+    }
+    i
+}
+
+// Split a parameter list at top-level commas (respecting (), [], {}, <>, quotes)
+priv fn split_top_level_commas(params: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = params.len()
+    let depth_paren: i64 = 0
+    let depth_brack: i64 = 0
+    let depth_brace: i64 = 0
+    let depth_angle: i64 = 0
+    let quote: u8 = 0u8
+    let escaped = false
+    let start: u64 = 0
+
+    for i in 0..n {
+        let b = params.byte(i)
+        if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote = b
+        } else if b == 40u8 {
+            depth_paren = depth_paren + 1
+        } else if b == 41u8 && depth_paren > 0 {
+            depth_paren = depth_paren - 1
+        } else if b == 91u8 {
+            depth_brack = depth_brack + 1
+        } else if b == 93u8 && depth_brack > 0 {
+            depth_brack = depth_brack - 1
+        } else if b == 123u8 {
+            depth_brace = depth_brace + 1
+        } else if b == 125u8 && depth_brace > 0 {
+            depth_brace = depth_brace - 1
+        } else if b == 60u8 {
+            depth_angle = depth_angle + 1
+        } else if b == 62u8 && depth_angle > 0 {
+            depth_angle = depth_angle - 1
+        } else if b == 44u8
+            && depth_paren == 0
+            && depth_brack == 0
+            && depth_brace == 0
+            && depth_angle == 0
+        {
+            let part = params[start..i].trim()
+            if !part.is_empty() {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+    }
+
+    if start < n {
+        let tail = params[start..n].trim()
+        if !tail.is_empty() {
+            out.push(move tail)
+        }
+    }
+    out
+}
+
+// Check if a parameter segment contains a top-level '=' (default value), ignoring '=>' or '=='
+priv fn has_top_level_equals(seg: str) -> bool {
+    let n = seg.len()
+    let depth_paren: i64 = 0
+    let depth_brack: i64 = 0
+    let depth_brace: i64 = 0
+    let depth_angle: i64 = 0
+    let quote: u8 = 0u8
+    let escaped = false
+
+    for i in 0..n {
+        let b = seg.byte(i)
+        if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 40u8 {
+            depth_paren = depth_paren + 1
+        } else if b == 41u8 && depth_paren > 0 {
+            depth_paren = depth_paren - 1
+        } else if b == 91u8 {
+            depth_brack = depth_brack + 1
+        } else if b == 93u8 && depth_brack > 0 {
+            depth_brack = depth_brack - 1
+        } else if b == 123u8 {
+            depth_brace = depth_brace + 1
+        } else if b == 125u8 && depth_brace > 0 {
+            depth_brace = depth_brace - 1
+        } else if b == 60u8 {
+            depth_angle = depth_angle + 1
+        } else if b == 62u8 && depth_angle > 0 {
+            depth_angle = depth_angle - 1
+        } else if b == 61u8
+            && depth_paren == 0
+            && depth_brack == 0
+            && depth_brace == 0
+            && depth_angle == 0
+        {
+            let next_b = if i + 1u64 < n { seg.byte(i + 1u64) } else { 0u8 }
+            let prev_b = if i > 0u64 { seg.byte(i - 1u64) } else { 0u8 }
+            if next_b != 62u8 && next_b != 61u8 && prev_b != 33u8 && prev_b != 61u8 && prev_b != 60u8 && prev_b != 62u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Collect balanced (...) text starting at `open_paren_idx` in `lines[start_line]`, spanning lines if needed
+priv fn collect_paren_body(lines: Vec<str>, start_line: u64, open_paren_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let quote: u8 = 0u8
+    let escaped = false
+    let max_line = std.num.min(lines.len(), start_line + 16u64)
+
+    for li in start_line..max_line {
+        let line = lines[li].clone()
+        let begin = if li == start_line { open_paren_idx } else { 0u64 }
+        for i in begin..line.len() {
+            let b = line.byte(i)
+            if quote != 0u8 {
+                if depth >= 1 {
+                    out.push_byte(b)
+                }
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == quote {
+                    quote = 0u8
+                }
+                continue
+            }
+            if b == 34u8 || b == 39u8 {
+                quote = b
+                if depth >= 1 {
+                    out.push_byte(b)
+                }
+            } else if b == 40u8 {
+                if depth >= 1 {
+                    out.push_byte(b)
+                }
+                depth = depth + 1
+            } else if b == 41u8 {
+                depth = depth - 1
+                if depth <= 0 {
+                    return out.to_str() ?? ""
+                }
+                out.push_byte(b)
+            } else if depth >= 1 {
+                out.push_byte(b)
+            }
+        }
+        if depth >= 1 {
+            out.push_byte(32u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Extract CLI `--flag` strings from quoted literals in any source file
+priv fn extract_cli_flags(file: str, lines: Vec<str>, mut flags: Vec<FlagItem>) {
+    let seen: Set<str> = Set.new()
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        let n = line.len()
+        let i: u64 = 0
+        while i + 3u64 < n {
+            let b = line.byte(i)
+            if b == 34u8 || b == 39u8 {
+                let q = b
+                let j = i + 1u64
+                if j + 2u64 < n && line.byte(j) == 45u8 && line.byte(j + 1u64) == 45u8 {
+                    let k = j + 2u64
+                    if k < n && is_ident_start(line.byte(k)) {
+                        while k < n && is_flag_char(line.byte(k)) {
+                            k = k + 1u64
+                        }
+                        // Ensure flag ends at closing quote, '=', space, or comma
+                        if k < n {
+                            let end_b = line.byte(k)
+                            if end_b == q || end_b == 61u8 || end_b == 32u8 || end_b == 44u8 {
+                                let flag = line[j..k].clone()
+                                if flag.len() >= 4u64 && !seen.contains(flag) {
+                                    seen.insert(flag.clone())
+                                    flags.push(FlagItem {
+                                        flag: move flag,
+                                        file: file.clone(),
+                                        line: li + 1u64,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                // Advance past string literal
+                let p = i + 1u64
+                let esc = false
+                while p < n {
+                    let pb = line.byte(p)
+                    if esc {
+                        esc = false
+                    } else if pb == 92u8 {
+                        esc = true
+                    } else if pb == q {
+                        break
+                    }
+                    p = p + 1u64
+                }
+                i = p + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+priv fn format_arity(min_a: u64, max_a: u64) -> str {
+    if max_a >= VARIADIC_ARGS {
+        "$min_a+ args"
+    } else if min_a == max_a {
+        if min_a == 1u64 { "1 arg" } else { "$min_a args" }
+    } else {
+        "$min_a..$max_a args"
+    }
+}
+
+// ---- Python Extractor ----
+
+priv fn parse_python_params(param_body: str, is_method: bool) -> (u64, u64) {
+    let parts = split_top_level_commas(param_body)
+    let min_args: u64 = 0
+    let max_args: u64 = 0
+    let variadic = false
+    let first = true
+
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() || t == "/" || t == "*" {
+            continue
+        }
+        if t.starts_with("**") || t.starts_with("*") {
+            variadic = true
+            first = false
+            continue
+        }
+        // Strip leading self / cls on methods
+        if first && is_method {
+            let (pname, _) = read_ident(t, 0u64)
+            if pname == "self" || pname == "cls" {
+                first = false
+                continue
+            }
+        }
+        first = false
+        max_args = max_args + 1u64
+        if !has_top_level_equals(t) {
+            min_args = min_args + 1u64
+        }
+    }
+
+    if variadic {
+        (min_args, VARIADIC_ARGS)
+    } else {
+        (min_args, max_args)
+    }
+}
+
+priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let in_class = ""
+    let class_indent: u64 = 0
+    let in_triple: u8 = 0u8
+
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+
+        // Basic triple-quote docstring skipping
+        if in_triple != 0u8 {
+            let needle = if in_triple == 34u8 { "\"\"\"" } else { "'''" }
+            if trimmed.contains(needle) {
+                in_triple = 0u8
+            }
+            continue
+        }
+        if trimmed.starts_with("\"\"\"") {
+            if trimmed.len() == 3u64 || !trimmed[3..trimmed.len()].contains("\"\"\"") {
+                in_triple = 34u8
+            }
+            continue
+        }
+        if trimmed.starts_with("'''") {
+            if trimmed.len() == 3u64 || !trimmed[3..trimmed.len()].contains("'''") {
+                in_triple = 39u8
+            }
+            continue
+        }
+
+        let indent = count_leading_spaces(raw)
+        if !in_class.is_empty() && indent <= class_indent {
+            in_class = ""
+        }
+
+        // `class Name...:`
+        if trimmed.starts_with("class ") {
+            let (cname, _) = read_ident(trimmed, 6u64)
+            if !cname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "class",
+                    name: cname.clone(),
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+                in_class = move cname
+                class_indent = indent
+            }
+            continue
+        }
+
+        // `[async ]def name(params):`
+        let def_pos: Option<u64> = if trimmed.starts_with("def ") {
+            .Some(4u64)
+        } else if trimmed.starts_with("async def ") {
+            .Some(10u64)
+        } else {
+            .None
+        }
+
+        if def_pos is .Some(offset) {
+            let (fname, after_name) = read_ident(trimmed, offset)
+            if !fname.is_empty() && !(fname.starts_with("__") && fname.ends_with("__")) {
+                let p_idx = skip_ws(trimmed, after_name)
+                if p_idx < trimmed.len() && trimmed.byte(p_idx) == 40u8 {
+                    // Find open paren in raw line
+                    let raw_open = raw.find("(") ?? 0u64
+                    let body = collect_paren_body(lines, li, raw_open)
+                    let is_method = !in_class.is_empty() && indent > class_indent
+                    let (min_a, max_a) = parse_python_params(body, is_method)
+                    let sig_text = "$fname(${body.trim()})"
+                    contract.funcs.push(FuncSig {
+                        name: move fname,
+                        min_args: min_a,
+                        max_args: max_a,
+                        is_method,
+                        file: file.clone(),
+                        line: li + 1u64,
+                        raw_sig: move sig_text,
+                    })
+                }
+            }
+            continue
+        }
+
+        // Typed class attribute / dataclass / TypedDict / Pydantic field inside class
+        if !in_class.is_empty() && indent > class_indent && indent <= class_indent + 4u64 {
+            let (attr, after_attr) = read_ident(trimmed, 0u64)
+            if !attr.is_empty()
+                && !attr.starts_with("_")
+                && attr != "return"
+                && attr != "pass"
+                && attr != "if"
+                && attr != "for"
+                && attr != "while"
+                && attr != "try"
+                && attr != "except"
+                && attr != "raise"
+                && attr != "import"
+                && attr != "from"
+            {
+                let colon_pos = skip_ws(trimmed, after_attr)
+                if colon_pos < trimmed.len() && trimmed.byte(colon_pos) == 58u8 {
+                    contract.fields.push(FieldItem {
+                        owner: in_class.clone(),
+                        name: move attr,
+                        kind: "field",
+                        file: file.clone(),
+                        line: li + 1u64,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---- Blood Extractor ----
+
+priv fn parse_blood_params(param_body: str, is_method: bool) -> (u64, u64) {
+    let parts = split_top_level_commas(param_body)
+    let min_args: u64 = 0
+    let max_args: u64 = 0
+    let first = true
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() {
+            continue
+        }
+        if first && is_method {
+            // Strip receiver parameter for dot-call arity
+            first = false
+            continue
+        }
+        first = false
+        max_args = max_args + 1u64
+        if !has_top_level_equals(t) {
+            min_args = min_args + 1u64
+        }
+    }
+    (min_args, max_args)
+}
+
+priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let in_struct = ""
+    let brace_depth: i64 = 0
+
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        // Strip // line comments
+        let code_line = match try raw.find("//") {
+            .Ok(cpos) => raw[0..cpos].clone(),
+            .Err(_) => raw.clone(),
+        }
+        let trimmed = code_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        // If inside a struct body, extract fields before updating brace depth
+        if !in_struct.is_empty() && brace_depth == 1 {
+            if !trimmed.starts_with("}") {
+                let s = trimmed.clone()
+                if s.starts_with("pub ") {
+                    s = s[4..s.len()].trim()
+                } else if s.starts_with("priv ") {
+                    s = s[5..s.len()].trim()
+                }
+                let (fname, after_f) = read_ident(s, 0u64)
+                if !fname.is_empty() {
+                    let cpos = skip_ws(s, after_f)
+                    if cpos < s.len() && s.byte(cpos) == 58u8 {
+                        contract.fields.push(FieldItem {
+                            owner: in_struct.clone(),
+                            name: move fname,
+                            kind: "field",
+                            file: file.clone(),
+                            line: li + 1u64,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Strip visibility prefixes
+        let head = trimmed.clone()
+        if head.starts_with("pub ") {
+            head = head[4..head.len()].trim()
+        } else if head.starts_with("priv ") {
+            head = head[5..head.len()].trim()
+        }
+        if head.starts_with("linear ") {
+            head = head[7..head.len()].trim()
+        } else if head.starts_with("shareable ") {
+            head = head[10..head.len()].trim()
+        }
+
+        if head.starts_with("fn ") {
+            let pos = 3u64
+            let (first_id, p1) = read_ident(head, pos)
+            if !first_id.is_empty() {
+                let full_name = first_id.clone()
+                let is_method = false
+                let method_short = ""
+                let cur = p1
+                while cur < head.len() && head.byte(cur) == 46u8 {
+                    let (seg, p2) = read_ident(head, cur + 1u64)
+                    if seg.is_empty() {
+                        break
+                    }
+                    full_name = "$full_name.$seg"
+                    method_short = move seg
+                    is_method = true
+                    cur = p2
+                }
+                // Skip optional generic `<...>`
+                cur = skip_ws(head, cur)
+                if cur < head.len() && head.byte(cur) == 60u8 {
+                    let gd: i64 = 0
+                    while cur < head.len() {
+                        let cb = head.byte(cur)
+                        if cb == 60u8 { gd = gd + 1 }
+                        else if cb == 62u8 {
+                            gd = gd - 1
+                            cur = cur + 1u64
+                            if gd <= 0 { break }
+                            continue
+                        }
+                        cur = cur + 1u64
+                    }
+                }
+                cur = skip_ws(head, cur)
+                if cur < head.len() && head.byte(cur) == 40u8 {
+                    let raw_open = code_line.find("(") ?? 0u64
+                    let body = collect_paren_body(lines, li, raw_open)
+                    let (min_a, max_a) = parse_blood_params(body, false)
+                    let sig_text = "$full_name(${body.trim()})"
+                    contract.funcs.push(FuncSig {
+                        name: full_name.clone(),
+                        min_args: min_a,
+                        max_args: max_a,
+                        is_method: false,
+                        file: file.clone(),
+                        line: li + 1u64,
+                        raw_sig: sig_text.clone(),
+                    })
+                    if is_method && !method_short.is_empty() {
+                        let (m_min, m_max) = parse_blood_params(body, true)
+                        contract.funcs.push(FuncSig {
+                            name: move method_short,
+                            min_args: m_min,
+                            max_args: m_max,
+                            is_method: true,
+                            file: file.clone(),
+                            line: li + 1u64,
+                            raw_sig: move sig_text,
+                        })
+                    }
+                }
+            }
+        } else if head.starts_with("struct ") {
+            let (sname, _) = read_ident(head, 7u64)
+            if !sname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "struct",
+                    name: sname.clone(),
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+                if code_line.contains("{") && !code_line.contains("}") {
+                    in_struct = move sname
+                    brace_depth = 0
+                }
+            }
+        } else if head.starts_with("enum ") {
+            let (ename, _) = read_ident(head, 5u64)
+            if !ename.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "enum",
+                    name: move ename,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if head.starts_with("trait ") {
+            let (tname, _) = read_ident(head, 6u64)
+            if !tname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "trait",
+                    name: move tname,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if head.starts_with("service ") {
+            let (sname, _) = read_ident(head, 8u64)
+            if !sname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "service",
+                    name: move sname,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if head.starts_with("type ") {
+            let (tname, _) = read_ident(head, 5u64)
+            if !tname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "type",
+                    name: move tname,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if head.starts_with("const ") {
+            let (cname, _) = read_ident(head, 6u64)
+            if !cname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "const",
+                    name: move cname,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        }
+
+        // Update brace depth for struct tracking
+        if !in_struct.is_empty() {
+            for ci in 0..code_line.len() {
+                let cb = code_line.byte(ci)
+                if cb == 123u8 { brace_depth = brace_depth + 1 }
+                else if cb == 125u8 { brace_depth = brace_depth - 1 }
+            }
+            if brace_depth <= 0 {
+                in_struct = ""
+                brace_depth = 0
+            }
+        }
+    }
+}
+
+// ---- TypeScript / JavaScript Extractor ----
+
+priv fn parse_ts_params(param_body: str) -> (u64, u64) {
+    let parts = split_top_level_commas(param_body)
+    let min_args: u64 = 0
+    let max_args: u64 = 0
+    let variadic = false
+
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("...") {
+            variadic = true
+            continue
+        }
+        max_args = max_args + 1u64
+        let is_opt = has_top_level_equals(t)
+        if !is_opt {
+            // Check `name?: Type`
+            let (_, after_id) = read_ident(t, 0u64)
+            let p2 = skip_ws(t, after_id)
+            if p2 < t.len() && t.byte(p2) == 63u8 {
+                is_opt = true
+            }
+        }
+        if !is_opt {
+            min_args = min_args + 1u64
+        }
+    }
+
+    if variadic {
+        (min_args, VARIADIC_ARGS)
+    } else {
+        (min_args, max_args)
+    }
+}
+
+priv fn extract_typescript(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let in_block = ""
+    let brace_depth: i64 = 0
+    let in_block_comment = false
+
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        if in_block_comment {
+            match try line.find("*/") {
+                .Ok(end_c) => {
+                    line = line[(end_c + 2u64)..line.len()].clone()
+                    in_block_comment = false
+                },
+                .Err(_) => continue,
+            }
+        }
+        if (try line.find("/*")) is .Ok(sc) {
+            let after = line[(sc + 2u64)..line.len()].clone()
+            match try after.find("*/") {
+                .Ok(ec) => {
+                    let prefix = line[0..sc].clone()
+                    let suffix = after[(ec + 2u64)..after.len()].clone()
+                    line = "$prefix $suffix"
+                },
+                .Err(_) => {
+                    line = line[0..sc].clone()
+                    in_block_comment = true
+                },
+            }
+        }
+        // Strip // comments (avoiding https://)
+        if (try line.find("//")) is .Ok(sl) {
+            if sl == 0u64 || line.byte(sl - 1u64) != 58u8 {
+                line = line[0..sl].clone()
+            }
+        }
+
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        // Interface / type-object fields
+        if !in_block.is_empty() && brace_depth == 1 && !trimmed.starts_with("}") {
+            let fhead = trimmed.clone()
+            if fhead.starts_with("readonly ") {
+                fhead = fhead[9..fhead.len()].trim()
+            }
+            let (fname, after_f) = read_ident(fhead, 0u64)
+            if !fname.is_empty() {
+                let p = skip_ws(fhead, after_f)
+                if p < fhead.len() && fhead.byte(p) == 63u8 {
+                    p = skip_ws(fhead, p + 1u64)
+                }
+                if p < fhead.len() && fhead.byte(p) == 58u8 {
+                    contract.fields.push(FieldItem {
+                        owner: in_block.clone(),
+                        name: move fname,
+                        kind: "field",
+                        file: file.clone(),
+                        line: li + 1u64,
+                    })
+                }
+            }
+        }
+
+        let head = trimmed.clone()
+        let exported = false
+        if head.starts_with("export ") {
+            exported = true
+            head = head[7..head.len()].trim()
+        }
+        if head.starts_with("default ") {
+            head = head[8..head.len()].trim()
+        }
+        if head.starts_with("declare ") {
+            head = head[8..head.len()].trim()
+        }
+        if head.starts_with("async ") {
+            head = head[6..head.len()].trim()
+        }
+
+        if head.starts_with("function ") {
+            let (fname, after_n) = read_ident(head, 9u64)
+            if !fname.is_empty() {
+                let cur = skip_ws(head, after_n)
+                if cur < head.len() && head.byte(cur) == 60u8 {
+                    let gd: i64 = 0
+                    while cur < head.len() {
+                        let cb = head.byte(cur)
+                        if cb == 60u8 { gd = gd + 1 }
+                        else if cb == 62u8 {
+                            gd = gd - 1
+                            cur = cur + 1u64
+                            if gd <= 0 { break }
+                            continue
+                        }
+                        cur = cur + 1u64
+                    }
+                }
+                cur = skip_ws(head, cur)
+                if cur < head.len() && head.byte(cur) == 40u8 {
+                    let raw_open = line.find("(") ?? 0u64
+                    let body = collect_paren_body(lines, li, raw_open)
+                    let (min_a, max_a) = parse_ts_params(body)
+                    let sig_text = "$fname(${body.trim()})"
+                    contract.funcs.push(FuncSig {
+                        name: fname.clone(),
+                        min_args: min_a,
+                        max_args: max_a,
+                        is_method: false,
+                        file: file.clone(),
+                        line: li + 1u64,
+                        raw_sig: move sig_text,
+                    })
+                }
+            }
+        } else if head.starts_with("interface ") {
+            let (iname, _) = read_ident(head, 10u64)
+            if !iname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "interface",
+                    name: iname.clone(),
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    in_block = move iname
+                    brace_depth = 0
+                }
+            }
+        } else if head.starts_with("type ") {
+            let (tname, _) = read_ident(head, 5u64)
+            if !tname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "type",
+                    name: tname.clone(),
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    in_block = move tname
+                    brace_depth = 0
+                }
+            }
+        } else if head.starts_with("class ") {
+            let (cname, _) = read_ident(head, 6u64)
+            if !cname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "class",
+                    name: move cname,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if head.starts_with("enum ") {
+            let (ename, _) = read_ident(head, 5u64)
+            if !ename.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "enum",
+                    name: move ename,
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        } else if exported && (head.starts_with("const ") || head.starts_with("let ") || head.starts_with("var ")) {
+            let off = if head.starts_with("const ") { 6u64 } else { 4u64 }
+            let (cname, after_c) = read_ident(head, off)
+            if !cname.is_empty() {
+                // Check arrow function `export const foo = (a, b) =>`
+                let rest = head[after_c..head.len()].trim()
+                if rest.contains("=>") && rest.contains("(") {
+                    let open_p = line.find("(") ?? 0u64
+                    let body = collect_paren_body(lines, li, open_p)
+                    let (min_a, max_a) = parse_ts_params(body)
+                    let sig_text = "$cname(${body.trim()})"
+                    contract.funcs.push(FuncSig {
+                        name: cname.clone(),
+                        min_args: min_a,
+                        max_args: max_a,
+                        is_method: false,
+                        file: file.clone(),
+                        line: li + 1u64,
+                        raw_sig: move sig_text,
+                    })
+                } else {
+                    contract.exports.push(ExportItem {
+                        kind: "const",
+                        name: move cname,
+                        file: file.clone(),
+                        line: li + 1u64,
+                    })
+                }
+            }
+        }
+
+        if !in_block.is_empty() {
+            for ci in 0..line.len() {
+                let cb = line.byte(ci)
+                if cb == 123u8 { brace_depth = brace_depth + 1 }
+                else if cb == 125u8 { brace_depth = brace_depth - 1 }
+            }
+            if brace_depth <= 0 {
+                in_block = ""
+                brace_depth = 0
+            }
+        }
+    }
+}
+
+// ---- SQL Extractor ----
+
+priv fn strip_sql_ident_quotes(tok: str) -> str {
+    let t = tok.trim()
+    if t.len() >= 2u64 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 96u8 && l == 96u8) || (f == 91u8 && l == 93u8) {
+            return t[1..(t.len() - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn is_sql_constraint_keyword(upper_word: str) -> bool {
+    upper_word == "PRIMARY"
+        || upper_word == "FOREIGN"
+        || upper_word == "UNIQUE"
+        || upper_word == "CHECK"
+        || upper_word == "CONSTRAINT"
+        || upper_word == "INDEX"
+        || upper_word == "KEY"
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn extract_sql(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let in_table = ""
+    let paren_depth: i64 = 0
+
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        let line = match try raw.find("--") {
+            .Ok(cpos) => raw[0..cpos].clone(),
+            .Err(_) => raw.clone(),
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let upper = to_ascii_upper(trimmed)
+
+        if in_table.is_empty() && upper.starts_with("ALTER TABLE ") {
+            let rest = trimmed[12..trimmed.len()].trim()
+            let end_t: u64 = 0
+            while end_t < rest.len() && !is_space(rest.byte(end_t)) {
+                end_t = end_t + 1u64
+            }
+            let tname = strip_sql_ident_quotes(rest[0..end_t].clone())
+            let after_t = rest[end_t..rest.len()].trim()
+            let upper_after = to_ascii_upper(after_t)
+            let col_part: Option<str> = if upper_after.starts_with("DROP COLUMN ") {
+                .Some(after_t[12..after_t.len()].trim())
+            } else if upper_after.starts_with("DROP ") {
+                let maybe = after_t[5..after_t.len()].trim()
+                let up_m = to_ascii_upper(maybe)
+                if up_m.starts_with("CONSTRAINT ") || up_m.starts_with("INDEX ") {
+                    .None
+                } else {
+                    .Some(move maybe)
+                }
+            } else {
+                .None
+            }
+            if col_part is .Some(cp) {
+                let cp_clean = cp.clone()
+                let up_cp = to_ascii_upper(cp_clean)
+                if up_cp.starts_with("IF EXISTS ") {
+                    cp_clean = cp_clean[10..cp_clean.len()].trim()
+                }
+                let end_c: u64 = 0
+                while end_c < cp_clean.len() {
+                    let b = cp_clean.byte(end_c)
+                    if is_space(b) || b == 59u8 || b == 44u8 {
+                        break
+                    }
+                    end_c = end_c + 1u64
+                }
+                let col_name = strip_sql_ident_quotes(cp_clean[0..end_c].clone())
+                if !tname.is_empty() && !col_name.is_empty() {
+                    contract.dropped_fields.push(FieldItem {
+                        owner: move tname,
+                        name: move col_name,
+                        kind: "column",
+                        file: file.clone(),
+                        line: li + 1u64,
+                    })
+                }
+            }
+            continue
+        }
+
+        if in_table.is_empty() && upper.starts_with("CREATE TABLE") {
+            let rest = trimmed[12..trimmed.len()].trim()
+            let upper_rest = to_ascii_upper(rest)
+            if upper_rest.starts_with("IF NOT EXISTS ") {
+                rest = rest[14..rest.len()].trim()
+            }
+            // Read table name up to '(' or space
+            let end_t: u64 = 0
+            while end_t < rest.len() {
+                let b = rest.byte(end_t)
+                if b == 40u8 || is_space(b) {
+                    break
+                }
+                end_t = end_t + 1u64
+            }
+            let tname = strip_sql_ident_quotes(rest[0..end_t])
+            if !tname.is_empty() {
+                contract.exports.push(ExportItem {
+                    kind: "table",
+                    name: tname.clone(),
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+                in_table = move tname
+                paren_depth = 0
+                for ci in 0..line.len() {
+                    let cb = line.byte(ci)
+                    if cb == 40u8 { paren_depth = paren_depth + 1 }
+                    else if cb == 41u8 { paren_depth = paren_depth - 1 }
+                }
+                if paren_depth <= 0 {
+                    in_table = ""
+                }
+            }
+            continue
+        }
+
+        if !in_table.is_empty() {
+            if paren_depth == 1 && !trimmed.starts_with(")") {
+                // First token is column name (unless constraint keyword)
+                let end_c: u64 = 0
+                while end_c < trimmed.len() {
+                    let b = trimmed.byte(end_c)
+                    if is_space(b) || b == 44u8 || b == 40u8 || b == 41u8 {
+                        break
+                    }
+                    end_c = end_c + 1u64
+                }
+                if end_c > 0u64 {
+                    let col_raw = strip_sql_ident_quotes(trimmed[0..end_c])
+                    let col_up = to_ascii_upper(col_raw)
+                    if !col_raw.is_empty() && !is_sql_constraint_keyword(col_up) {
+                        contract.fields.push(FieldItem {
+                            owner: in_table.clone(),
+                            name: move col_raw,
+                            kind: "column",
+                            file: file.clone(),
+                            line: li + 1u64,
+                        })
+                    }
+                }
+            }
+            for ci in 0..line.len() {
+                let cb = line.byte(ci)
+                if cb == 40u8 { paren_depth = paren_depth + 1 }
+                else if cb == 41u8 { paren_depth = paren_depth - 1 }
+            }
+            if paren_depth <= 0 {
+                in_table = ""
+                paren_depth = 0
+            }
+        }
+    }
+}
+
+// ---- TOML Extractor ----
+
+priv fn extract_toml(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let section = ""
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        // Strip '#' comments outside quotes
+        let cut = raw.len()
+        let quote: u8 = 0u8
+        let esc = false
+        for i in 0..raw.len() {
+            let b = raw.byte(i)
+            if quote != 0u8 {
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == quote { quote = 0u8 }
+            } else if b == 34u8 || b == 39u8 {
+                quote = b
+            } else if b == 35u8 {
+                cut = i
+                break
+            }
+        }
+        let line = raw[0..cut].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[[") && line.ends_with("]]") && line.len() > 4u64 {
+            section = line[2..(line.len() - 2u64)].trim()
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() > 2u64 {
+            section = line[1..(line.len() - 1u64)].trim()
+            continue
+        }
+        if (try line.find("=")) is .Ok(eq) {
+            let key = line[0..eq].trim()
+            let val = line[(eq + 1u64)..line.len()].trim()
+            if !key.is_empty() {
+                let full_key = if section.is_empty() {
+                    key.clone()
+                } else {
+                    "$section.$key"
+                }
+                contract.manifest_entries.push(ManifestEntry {
+                    key: full_key.clone(),
+                    value: move val,
+                    line: li + 1u64,
+                })
+                contract.fields.push(FieldItem {
+                    owner: section.clone(),
+                    name: move key,
+                    kind: "toml_key",
+                    file: file.clone(),
+                    line: li + 1u64,
+                })
+            }
+        }
+    }
+}
+
+// ---- JSON Extractor ----
+
+priv fn extract_json(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let path_stack: Vec<str> = []
+    for li in 0..lines.len() {
+        let trimmed = lines[li].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        // Handle leading closing braces before key extraction
+        let leading_close: u64 = 0
+        while leading_close < trimmed.len() && trimmed.byte(leading_close) == 125u8 {
+            if !path_stack.is_empty() {
+                let _popped = try path_stack.pop()
+            }
+            leading_close = leading_close + 1u64
+        }
+
+        // Look for `"key": value`
+        if trimmed.starts_with("\"") {
+            let end_q: u64 = 1
+            let esc = false
+            while end_q < trimmed.len() {
+                let b = trimmed.byte(end_q)
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == 34u8 { break }
+                end_q = end_q + 1u64
+            }
+            if end_q < trimmed.len() && end_q > 1u64 {
+                let key = trimmed[1..end_q].clone()
+                let after = skip_ws(trimmed, end_q + 1u64)
+                if after < trimmed.len() && trimmed.byte(after) == 58u8 {
+                    let val = trimmed[(after + 1u64)..trimmed.len()].trim()
+                    // Strip trailing comma from val
+                    let clean_val = if val.ends_with(",") {
+                        val[0..(val.len() - 1u64)].trim()
+                    } else {
+                        val.clone()
+                    }
+                    let parent = std.text.join(path_stack, ".")
+                    let full_key = if parent.is_empty() {
+                        key.clone()
+                    } else {
+                        "$parent.$key"
+                    }
+                    contract.manifest_entries.push(ManifestEntry {
+                        key: full_key.clone(),
+                        value: move clean_val,
+                        line: li + 1u64,
+                    })
+                    contract.fields.push(FieldItem {
+                        owner: move parent,
+                        name: key.clone(),
+                        kind: "json_key",
+                        file: file.clone(),
+                        line: li + 1u64,
+                    })
+                    // If this opens an object `{` without closing it on the same line, push key
+                    if val.starts_with("{") && !val.contains("}") {
+                        path_stack.push(move key)
+                    }
+                }
+            }
+        } else if leading_close == 0u64 && trimmed.starts_with("}") && !path_stack.is_empty() {
+            let _popped = try path_stack.pop()
+        }
+    }
+}
+
+// ---- TSV Extractor ----
+
+priv fn extract_tsv(file: str, lines: Vec<str>, mut contract: FileContract) {
+    let _ = file
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let cols = raw.split("\t")
+        if !cols.is_empty() {
+            let k = cols[0].trim()
+            if !k.is_empty() {
+                contract.manifest_entries.push(ManifestEntry {
+                    key: "row:$k",
+                    value: move trimmed,
+                    line: li + 1u64,
+                })
+            }
+        }
+    }
+}
+
+pub fn is_test_or_fixture_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/evals/")
+        || lower.contains("test_")
+        || lower.ends_with("_test.py")
+        || lower.ends_with("_test.ts")
+        || lower.ends_with("_test.js")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with("_tests.blood")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+}
+
+pub fn is_generic_symbol(name: str) -> bool {
+    name.len() <= 2u64
+        || name == "main"
+        || name == "run"
+        || name == "init"
+        || name == "new"
+        || name == "get"
+        || name == "set"
+        || name == "put"
+        || name == "pop"
+        || name == "push"
+        || name == "add"
+        || name == "len"
+        || name == "str"
+        || name == "name"
+        || name == "path"
+        || name == "kind"
+        || name == "type"
+        || name == "text"
+        || name == "data"
+        || name == "value"
+        || name == "key"
+        || name == "keys"
+        || name == "line"
+        || name == "args"
+        || name == "status"
+        || name == "error"
+        || name == "result"
+        || name == "output"
+        || name == "input"
+        || name == "config"
+        || name == "model"
+        || name == "state"
+        || name == "index"
+        || name == "count"
+        || name == "items"
+        || name == "files"
+        || name == "check"
+        || name == "parse"
+        || name == "read"
+        || name == "write"
+        || name == "open"
+        || name == "close"
+        || name == "start"
+        || name == "stop"
+        || name == "load"
+        || name == "save"
+        || name == "list"
+        || name == "find"
+        || name == "match"
+        || name == "format"
+        || name == "render"
+        || name == "build"
+        || name == "clean"
+        || name == "reset"
+        || name == "clear"
+        || name == "clone"
+        || name == "default"
+        || name == "setup"
+        || name == "reason"
+        || name == "message"
+        || name == "version"
+        || name == "timeout"
+        || name == "enabled"
+        || name == "label"
+        || name == "title"
+        || name == "notes"
+        || name == "description"
+        || name == "source"
+        || name == "target"
+        || name == "action"
+        || name == "method"
+        || name == "format"
+        || name == "level"
+        || name == "mode"
+        || name == "scope"
+        || name == "owner"
+        || name == "branch"
+        || name == "commit"
+        || name == "repo"
+        || name == "fixture"
+}
+
+pub fn is_generic_flag(flag: str) -> bool {
+    flag == "--help"
+        || flag == "--version"
+        || flag == "--json"
+        || flag == "--quiet"
+        || flag == "--verbose"
+        || flag == "--debug"
+        || flag == "--force"
+        || flag == "--all"
+        || flag == "--check"
+        || flag == "--dry-run"
+        || flag == "--output"
+        || flag == "--format"
+        || flag == "--porcelain"
+}
+
+pub fn is_lockfile_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with("package-lock.json")
+        || lower.ends_with("yarn.lock")
+        || lower.ends_with("pnpm-lock.yaml")
+        || lower.ends_with("cargo.lock")
+        || lower.ends_with("poetry.lock")
+        || lower.ends_with("uv.lock")
+        || lower.ends_with("gemfile.lock")
+        || lower.ends_with("composer.lock")
+}
+
+pub fn extract_file_contract(file: str, content: str) -> FileContract {
+    let contract = FileContract {
+        funcs: [],
+        exports: [],
+        fields: [],
+        dropped_fields: [],
+        flags: [],
+        manifest_entries: [],
+    }
+    if is_lockfile_path(file) || content.len() > 262144u64 {
+        return contract
+    }
+    let lines = content.lines()
+    let lang = detect_lang(file)
+
+    match lang {
+        .Python => extract_python(file, lines, mut contract),
+        .Blood => extract_blood(file, lines, mut contract),
+        .TypeScript => extract_typescript(file, lines, mut contract),
+        .Sql => extract_sql(file, lines, mut contract),
+        .Toml => extract_toml(file, lines, mut contract),
+        .Json => extract_json(file, lines, mut contract),
+        .Tsv => extract_tsv(file, lines, mut contract),
+        .Other => (),
+    }
+
+    // Extract CLI --flags for code/script files
+    match lang {
+        .Python | .Blood | .TypeScript | .Other => {
+            extract_cli_flags(file, lines, mut contract.flags)
+        },
+        _ => (),
+    }
+
+    contract
+}
+
+priv fn func_key(f: FuncSig) -> str {
+    let m = if f.is_method { "M:" } else { "F:" }
+    "$m${f.name}"
+}
+
+priv fn field_key(f: FieldItem) -> str {
+    "${f.kind}:${f.owner}:${f.name}"
+}
+
+pub fn diff_file_contracts(
+    file: str,
+    base_opt: Option<str>,
+    cur_opt: Option<str>,
+) -> (Vec<ContractChange>, Vec<ManifestKeyChange>) {
+    let changes: Vec<ContractChange> = []
+    let manifest_changes: Vec<ManifestKeyChange> = []
+
+    let base_c = match base_opt {
+        .Some(txt) => extract_file_contract(file, txt),
+        .None => FileContract {
+            funcs: [],
+            exports: [],
+            fields: [],
+            dropped_fields: [],
+            flags: [],
+            manifest_entries: [],
+        },
+    }
+    let cur_c = match cur_opt {
+        .Some(txt) => extract_file_contract(file, txt),
+        .None => FileContract {
+            funcs: [],
+            exports: [],
+            fields: [],
+            dropped_fields: [],
+            flags: [],
+            manifest_entries: [],
+        },
+    }
+
+    // Skip test/fixture/doc files as contract-break producers (manifest checks still apply)
+    if is_test_or_fixture_path(file) {
+        return (move changes, move manifest_changes)
+    }
+
+    // 1. Diff functions: REMOVED, RENAMED, ARITY_CHANGED
+    let cur_funcs: Map<str, FuncSig> = Map.new()
+    for f in cur_c.funcs {
+        cur_funcs.insert(func_key(f), f.clone())
+    }
+    let base_func_keys: Set<str> = Set.new()
+    for f in base_c.funcs {
+        base_func_keys.insert(func_key(f))
+    }
+
+    // Collect newly added functions (for rename heuristic)
+    let added_funcs: Vec<FuncSig> = []
+    for f in cur_c.funcs {
+        if !base_func_keys.contains(func_key(f)) {
+            added_funcs.push(f.clone())
+        }
+    }
+
+    for old_f in base_c.funcs {
+        let fk = func_key(old_f)
+        match cur_funcs.get_view(fk) {
+            .None => {
+                // Check if renamed (an added function within 5 lines with same is_method)
+                let renamed_to = ""
+                for af in added_funcs {
+                    if af.is_method == old_f.is_method {
+                        let diff = if af.line >= old_f.line {
+                            af.line - old_f.line
+                        } else {
+                            old_f.line - af.line
+                        }
+                        if diff <= 5u64 {
+                            renamed_to = af.name.clone()
+                            break
+                        }
+                    }
+                }
+                if !renamed_to.is_empty() {
+                    changes.push(ContractChange {
+                        kind: ContractChangeKind.FuncRenamed,
+                        name: old_f.name.clone(),
+                        owner: "",
+                        detail_kind: "function",
+                        file: file.clone(),
+                        line: old_f.line,
+                        before: old_f.raw_sig.clone(),
+                        after: "renamed -> $renamed_to",
+                        new_min_args: 0,
+                        new_max_args: 0,
+                        is_method: old_f.is_method,
+                    })
+                } else {
+                    changes.push(ContractChange {
+                        kind: ContractChangeKind.FuncRemoved,
+                        name: old_f.name.clone(),
+                        owner: "",
+                        detail_kind: "function",
+                        file: file.clone(),
+                        line: old_f.line,
+                        before: old_f.raw_sig.clone(),
+                        after: "REMOVED",
+                        new_min_args: 0,
+                        new_max_args: 0,
+                        is_method: old_f.is_method,
+                    })
+                }
+            },
+            .Some(new_f) => {
+                // Breaking arity change: required min increased OR max decreased
+                if new_f.min_args > old_f.min_args || new_f.max_args < old_f.max_args {
+                    let old_a = format_arity(old_f.min_args, old_f.max_args)
+                    let new_a = format_arity(new_f.min_args, new_f.max_args)
+                    changes.push(ContractChange {
+                        kind: ContractChangeKind.FuncArityChanged,
+                        name: old_f.name.clone(),
+                        owner: "",
+                        detail_kind: "function",
+                        file: file.clone(),
+                        line: new_f.line,
+                        before: "${old_f.raw_sig} ($old_a)",
+                        after: "${new_f.raw_sig} ($new_a)",
+                        new_min_args: new_f.min_args,
+                        new_max_args: new_f.max_args,
+                        is_method: new_f.is_method,
+                    })
+                }
+            },
+        }
+    }
+
+    // 2. Diff exports (structs/classes/enums/interfaces/types/consts/tables)
+    let cur_exports: Set<str> = Set.new()
+    for e in cur_c.exports {
+        cur_exports.insert(e.name.clone())
+    }
+    for old_e in base_c.exports {
+        if !cur_exports.contains(old_e.name) {
+            changes.push(ContractChange {
+                kind: ContractChangeKind.ExportRemoved,
+                name: old_e.name.clone(),
+                owner: "",
+                detail_kind: old_e.kind.clone(),
+                file: file.clone(),
+                line: old_e.line,
+                before: "${old_e.kind} ${old_e.name}",
+                after: "REMOVED",
+                new_min_args: 0,
+                new_max_args: 0,
+                is_method: false,
+            })
+        }
+    }
+
+    // 3. Diff CLI --flags (flag was defined in base and completely absent from current file)
+    let cur_flags: Set<str> = Set.new()
+    for fl in cur_c.flags {
+        cur_flags.insert(fl.flag.clone())
+    }
+    for old_fl in base_c.flags {
+        if !cur_flags.contains(old_fl.flag) {
+            changes.push(ContractChange {
+                kind: ContractChangeKind.FlagRemoved,
+                name: old_fl.flag.clone(),
+                owner: "",
+                detail_kind: "cli_flag",
+                file: file.clone(),
+                line: old_fl.line,
+                before: old_fl.flag.clone(),
+                after: "REMOVED",
+                new_min_args: 0,
+                new_max_args: 0,
+                is_method: false,
+            })
+        }
+    }
+
+    // 4. Diff schema fields / SQL columns / JSON keys / TOML keys
+    let cur_fields: Set<str> = Set.new()
+    for fld in cur_c.fields {
+        cur_fields.insert(field_key(fld))
+    }
+    for old_fld in base_c.fields {
+        if !cur_fields.contains(field_key(old_fld)) {
+            let label = if old_fld.owner.is_empty() {
+                old_fld.name.clone()
+            } else {
+                "${old_fld.owner}.${old_fld.name}"
+            }
+            changes.push(ContractChange {
+                kind: ContractChangeKind.FieldRemoved,
+                name: old_fld.name.clone(),
+                owner: old_fld.owner.clone(),
+                detail_kind: old_fld.kind.clone(),
+                file: file.clone(),
+                line: old_fld.line,
+                before: "${old_fld.kind} $label",
+                after: "REMOVED",
+                new_min_args: 0,
+                new_max_args: 0,
+                is_method: false,
+            })
+        }
+    }
+
+    // 4b. Explicit SQL ALTER TABLE ... DROP COLUMN added in current file
+    let base_dropped: Set<str> = Set.new()
+    for df in base_c.dropped_fields {
+        base_dropped.insert(field_key(df))
+    }
+    for df in cur_c.dropped_fields {
+        if !base_dropped.contains(field_key(df)) {
+            let label = "${df.owner}.${df.name}"
+            changes.push(ContractChange {
+                kind: ContractChangeKind.FieldRemoved,
+                name: df.name.clone(),
+                owner: df.owner.clone(),
+                detail_kind: "column",
+                file: file.clone(),
+                line: df.line,
+                before: "column $label",
+                after: "DROPPED",
+                new_min_args: 0,
+                new_max_args: 0,
+                is_method: false,
+            })
+        }
+    }
+
+    // 5. Diff manifest entries (TOML / JSON / TSV)
+    if is_manifest_file(file) {
+        let base_map: Map<str, ManifestEntry> = Map.new()
+        for e in base_c.manifest_entries {
+            base_map.insert(e.key.clone(), e.clone())
+        }
+        let cur_map: Map<str, ManifestEntry> = Map.new()
+        for e in cur_c.manifest_entries {
+            cur_map.insert(e.key.clone(), e.clone())
+        }
+        // Added or modified keys
+        for e in cur_c.manifest_entries {
+            match base_map.get_view(e.key) {
+                .None => {
+                    manifest_changes.push(ManifestKeyChange {
+                        file: file.clone(),
+                        key: e.key.clone(),
+                        line: e.line,
+                        before: "<absent>",
+                        after: e.value.clone(),
+                    })
+                },
+                .Some(be) => {
+                    if be.value != e.value {
+                        manifest_changes.push(ManifestKeyChange {
+                            file: file.clone(),
+                            key: e.key.clone(),
+                            line: e.line,
+                            before: be.value.clone(),
+                            after: e.value.clone(),
+                        })
+                    }
+                },
+            }
+        }
+        // Deleted keys
+        for e in base_c.manifest_entries {
+            if !cur_map.contains(e.key) {
+                manifest_changes.push(ManifestKeyChange {
+                    file: file.clone(),
+                    key: e.key.clone(),
+                    line: e.line,
+                    before: e.value.clone(),
+                    after: "<removed>",
+                })
+            }
+        }
+    }
+
+    (move changes, move manifest_changes)
+}

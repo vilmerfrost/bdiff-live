@@ -1,0 +1,1163 @@
+namespace bdiff_live
+
+@derive(std.Json)
+pub struct CollisionAlert {
+    pub kind: str,
+    pub detector: str,
+    pub severity: str,
+    pub lane_a: str,
+    pub file_a: str,
+    pub line_a: u64,
+    pub change_a: str,
+    pub lane_b: str,
+    pub file_b: str,
+    pub line_b: u64,
+    pub reference_b: str,
+    pub summary: str,
+}
+
+@derive(std.Json)
+pub struct ScanStats {
+    pub total_worktrees: u64,
+    pub active_worktrees: u64,
+    pub clean_skipped: u64,
+    pub prunable_skipped: u64,
+    pub secret_files_skipped: u64,
+    pub files_analyzed: u64,
+    pub shared_file_pairs: u64,
+    pub clean_auto_merges: u64,
+    pub text_conflicts: u64,
+    pub signature_breaks: u64,
+    pub flag_export_breaks: u64,
+    pub schema_breaks: u64,
+    pub manifest_contentions: u64,
+}
+
+@derive(std.Json)
+pub struct WorktreeSummary {
+    pub lane: str,
+    pub path: str,
+    pub branch: str,
+    pub head_sha: str,
+    pub merge_base: str,
+    pub commits_ahead: bool,
+    pub dirty_files: u64,
+    pub changed_files: u64,
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    pub version: str,
+    pub repo: str,
+    pub base: str,
+    pub base_sha: str,
+    pub elapsed_ms: u64,
+    pub stats: ScanStats,
+    pub worktrees: Vec<WorktreeSummary>,
+    pub alerts: Vec<CollisionAlert>,
+}
+
+priv struct LaneContracts {
+    changes: Vec<ContractChange>,
+    manifest_by_file: Map<str, Vec<ManifestKeyChange>>,
+}
+
+priv struct IndexedCall {
+    wt_idx: u64,
+    file_idx: u64,
+    line: u64,
+    snippet: str,
+    arg_count: u64,
+    has_spread: bool,
+    preceded_by_dot: bool,
+}
+
+priv struct IndexedRef {
+    wt_idx: u64,
+    file_idx: u64,
+    line: u64,
+    snippet: str,
+    is_quoted: bool,
+    is_dot: bool,
+    is_colon: bool,
+    looks_sql: bool,
+}
+
+priv struct TargetSets {
+    funcs: Set<str>,
+    flags: Set<str>,
+    exports: Set<str>,
+    fields: Set<str>,
+}
+
+priv struct RefIndexes {
+    call_keys: Map<str, u64>,
+    call_buckets: Vec<Vec<IndexedCall>>,
+    flag_keys: Map<str, u64>,
+    flag_buckets: Vec<Vec<IndexedRef>>,
+    export_keys: Map<str, u64>,
+    export_buckets: Vec<Vec<IndexedRef>>,
+    field_keys: Map<str, u64>,
+    field_buckets: Vec<Vec<IndexedRef>>,
+}
+
+priv fn truncate_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_len)
+    let head = s[0..cut].clone()
+    "$head..."
+}
+
+priv fn dir_of_path(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn stem_of_path(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+    }
+    let end = path.len()
+    let j = path.len()
+    while j > start {
+        j = j - 1u64
+        if path.byte(j) == 46u8 {
+            end = j
+            break
+        }
+    }
+    path[start..end].clone()
+}
+
+priv fn top_dir_of_path(path: str) -> str {
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn files_are_coupled(ch: ContractChange, fb: ChangedFile, is_flag: bool) -> bool {
+    let dir_a = dir_of_path(ch.file)
+    let dir_b = dir_of_path(fb.path)
+    // Same directory (including repo root) -> always coupled
+    if dir_a == dir_b {
+        if is_flag {
+            return !is_generic_flag(ch.name)
+        }
+        if !is_generic_symbol(ch.name) {
+            return true
+        }
+        if !ch.owner.is_empty() {
+            if fb.current_content is .Some(cb) {
+                return cb.contains(ch.owner)
+            }
+        }
+        return false
+    }
+    // File B explicitly mentions File A's module stem (import / module ref)
+    let stem_a = stem_of_path(ch.file)
+    if fb.current_content is .Some(cb) {
+        if stem_a.len() >= 3u64 && cb.contains(stem_a) {
+            return true
+        }
+        // File B explicitly mentions the owning struct/class/table name
+        if ch.owner.len() >= 3u64 && !is_generic_symbol(ch.owner) && cb.contains(ch.owner) {
+            return true
+        }
+    }
+    // Same top-level package dir AND non-generic specific symbol/flag
+    let top_a = top_dir_of_path(ch.file)
+    let top_b = top_dir_of_path(fb.path)
+    if !top_a.is_empty() && top_a == top_b {
+        if is_flag {
+            return !is_generic_flag(ch.name)
+        }
+        return ch.name.len() >= 6u64 && !is_generic_symbol(ch.name)
+    }
+    false
+}
+
+// Strip inline line comment (respecting string literals) based on file language
+priv fn strip_line_comment(line: str, lang: Lang) -> str {
+    let n = line.len()
+    let quote: u8 = 0u8
+    let esc = false
+    for i in 0..n {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if esc { esc = false }
+            else if b == 92u8 { esc = true }
+            else if b == quote { quote = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            continue
+        }
+        match lang {
+            .Python | .Toml => {
+                if b == 35u8 { return line[0..i].clone() }
+            },
+            .Blood | .TypeScript => {
+                if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                    if i == 0u64 || line.byte(i - 1u64) != 58u8 {
+                        return line[0..i].clone()
+                    }
+                }
+            },
+            .Sql => {
+                if b == 45u8 && i + 1u64 < n && line.byte(i + 1u64) == 45u8 {
+                    return line[0..i].clone()
+                }
+            },
+            _ => (),
+        }
+    }
+    line.clone()
+}
+
+priv fn is_def_header_line(trimmed: str, lang: Lang) -> bool {
+    match lang {
+        .Python => trimmed.starts_with("def ") || trimmed.starts_with("async def "),
+        .Blood => {
+            trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("priv fn ")
+        },
+        .TypeScript => {
+            trimmed.starts_with("function ")
+                || trimmed.starts_with("async function ")
+                || trimmed.starts_with("export function ")
+                || trimmed.starts_with("export async function ")
+                || trimmed.starts_with("export default function ")
+        },
+        _ => false,
+    }
+}
+
+priv fn is_export_def_line(trimmed: str, lang: Lang) -> bool {
+    match lang {
+        .Python => trimmed.starts_with("class "),
+        .Blood => {
+            trimmed.starts_with("struct ")
+                || trimmed.starts_with("pub struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("pub enum ")
+                || trimmed.starts_with("trait ")
+                || trimmed.starts_with("pub trait ")
+                || trimmed.starts_with("service ")
+                || trimmed.starts_with("pub service ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("pub type ")
+                || trimmed.starts_with("const ")
+                || trimmed.starts_with("pub const ")
+        },
+        .TypeScript => {
+            trimmed.starts_with("export class ")
+                || trimmed.starts_with("export interface ")
+                || trimmed.starts_with("export type ")
+                || trimmed.starts_with("export enum ")
+                || trimmed.starts_with("class ")
+                || trimmed.starts_with("interface ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("enum ")
+        },
+        _ => false,
+    }
+}
+
+// Count call arguments from balanced `(...)` starting at `open_idx` in `lines[start_line]`
+priv fn count_call_args(lines: Vec<str>, start_line: u64, open_idx: u64) -> (u64, bool) {
+    let out = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let quote: u8 = 0u8
+    let esc = false
+    let max_line = std.num.min(lines.len(), start_line + 12u64)
+    let closed = false
+
+    for li in start_line..max_line {
+        let line = lines[li].clone()
+        let begin = if li == start_line { open_idx } else { 0u64 }
+        for i in begin..line.len() {
+            let b = line.byte(i)
+            if quote != 0u8 {
+                if depth >= 1 { out.push_byte(b) }
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == quote { quote = 0u8 }
+                continue
+            }
+            if b == 34u8 || b == 39u8 || b == 96u8 {
+                quote = b
+                if depth >= 1 { out.push_byte(b) }
+            } else if b == 40u8 {
+                if depth >= 1 { out.push_byte(b) }
+                depth = depth + 1
+            } else if b == 41u8 {
+                depth = depth - 1
+                if depth <= 0 {
+                    closed = true
+                    break
+                }
+                out.push_byte(b)
+            } else if depth >= 1 {
+                out.push_byte(b)
+            }
+        }
+        if closed { break }
+        if depth >= 1 { out.push_byte(32u8) }
+    }
+
+    let body = out.to_str() ?? ""
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return (0u64, false)
+    }
+
+    let n = trimmed.len()
+    let count: u64 = 0
+    let has_spread = false
+    let dp: i64 = 0
+    let db: i64 = 0
+    let dc: i64 = 0
+    let q: u8 = 0u8
+    let e = false
+    let seg_start: u64 = 0
+
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if q != 0u8 {
+            if e { e = false }
+            else if b == 92u8 { e = true }
+            else if b == q { q = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            q = b
+        } else if b == 40u8 { dp = dp + 1 }
+        else if b == 41u8 && dp > 0 { dp = dp - 1 }
+        else if b == 91u8 { db = db + 1 }
+        else if b == 93u8 && db > 0 { db = db - 1 }
+        else if b == 123u8 { dc = dc + 1 }
+        else if b == 125u8 && dc > 0 { dc = dc - 1 }
+        else if b == 44u8 && dp == 0 && db == 0 && dc == 0 {
+            let seg = trimmed[seg_start..i].trim()
+            if !seg.is_empty() {
+                count = count + 1u64
+                if seg.starts_with("*") || seg.starts_with("...") {
+                    has_spread = true
+                }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start < n {
+        let tail = trimmed[seg_start..n].trim()
+        if !tail.is_empty() {
+            count = count + 1u64
+            if tail.starts_with("*") || tail.starts_with("...") {
+                has_spread = true
+            }
+        }
+    }
+
+    (count, has_spread)
+}
+
+priv fn push_indexed_call(
+    mut keys: Map<str, u64>,
+    mut buckets: Vec<Vec<IndexedCall>>,
+    key: str,
+    move item: IndexedCall,
+) {
+    match keys.get_view(key) {
+        .Some(bi) => {
+            buckets[bi].push(move item)
+        },
+        .None => {
+            let bi = buckets.len()
+            keys.insert(key.clone(), bi)
+            buckets.push([move item])
+        },
+    }
+}
+
+priv fn push_indexed_ref(
+    mut keys: Map<str, u64>,
+    mut buckets: Vec<Vec<IndexedRef>>,
+    key: str,
+    move item: IndexedRef,
+) {
+    match keys.get_view(key) {
+        .Some(bi) => {
+            buckets[bi].push(move item)
+        },
+        .None => {
+            let bi = buckets.len()
+            keys.insert(key.clone(), bi)
+            buckets.push([move item])
+        },
+    }
+}
+
+// Single-pass O(file_len) indexer for ONE changed file against the small target sets!
+// Zero UTF-8 boundary slicing traps: every token slice is strictly ASCII ident/flag bytes!
+priv fn index_file_references(
+    wt_idx: u64,
+    file_idx: u64,
+    file_path: str,
+    content: str,
+    targets: TargetSets,
+    mut idx: RefIndexes,
+) {
+    let lang = detect_lang(file_path)
+    let lines = content.lines()
+    let want_funcs = !targets.funcs.is_empty()
+    let want_flags = !targets.flags.is_empty()
+    let want_exports = !targets.exports.is_empty()
+    let want_fields = !targets.fields.is_empty()
+
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        let code = strip_line_comment(raw, lang)
+        let trimmed = code.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let is_fn_def = is_def_header_line(trimmed, lang)
+        let is_exp_def = is_export_def_line(trimmed, lang)
+        let line_no = li + 1u64
+
+        // Check SQL-like line once if needed for field matching
+        let looks_sql = false
+        if want_fields {
+            if lang is .Sql {
+                looks_sql = true
+            } else if raw.contains("SELECT ")
+                || raw.contains("select ")
+                || raw.contains("INSERT ")
+                || raw.contains("UPDATE ")
+                || raw.contains("DELETE ")
+                || raw.contains("WHERE ")
+                || raw.contains("FROM ")
+            {
+                looks_sql = true
+            }
+        }
+
+        // Single byte pass over `code` (all sliced tokens are strictly ASCII ident/flag chars!)
+        let n = code.len()
+        let quote: u8 = 0u8
+        let esc = false
+        let i: u64 = 0
+        while i < n {
+            let b = code.byte(i)
+            if quote != 0u8 {
+                if esc {
+                    esc = false
+                    i = i + 1u64
+                    continue
+                }
+                if b == 92u8 {
+                    esc = true
+                    i = i + 1u64
+                    continue
+                }
+                if b == quote {
+                    quote = 0u8
+                    i = i + 1u64
+                    continue
+                }
+                // Inside string literal: check CLI `--flag` or quoted field/SQL tokens
+                if want_flags && b == 45u8 && i + 2u64 < n && code.byte(i + 1u64) == 45u8 && is_ident_start(code.byte(i + 2u64)) {
+                    let j = i + 2u64
+                    while j < n && (is_ident_char(code.byte(j)) || code.byte(j) == 45u8) {
+                        j = j + 1u64
+                    }
+                    let flag_tok = code[i..j].clone()
+                    if targets.flags.contains(flag_tok) {
+                        push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, flag_tok, IndexedRef {
+                            wt_idx,
+                            file_idx,
+                            line: line_no,
+                            snippet: trimmed.clone(),
+                            is_quoted: true,
+                            is_dot: false,
+                            is_colon: false,
+                            looks_sql,
+                        })
+                    }
+                    i = j
+                    continue
+                }
+                if want_fields && is_ident_start(b) {
+                    let j = i + 1u64
+                    while j < n && is_ident_char(code.byte(j)) {
+                        j = j + 1u64
+                    }
+                    let tok = code[i..j].clone()
+                    if targets.fields.contains(tok) {
+                        let exact_quoted = (i > 0u64 && code.byte(i - 1u64) == quote)
+                            && (j < n && code.byte(j) == quote)
+                        if exact_quoted || looks_sql {
+                            push_indexed_ref(mut idx.field_keys, mut idx.field_buckets, tok, IndexedRef {
+                                wt_idx,
+                                file_idx,
+                                line: line_no,
+                                snippet: trimmed.clone(),
+                                is_quoted: exact_quoted,
+                                is_dot: false,
+                                is_colon: false,
+                                looks_sql,
+                            })
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                i = i + 1u64
+                continue
+            }
+
+            if b == 34u8 || b == 39u8 || b == 96u8 {
+                quote = b
+                i = i + 1u64
+                continue
+            }
+
+            // Unquoted `--flag` (e.g. shell scripts / markdown / CLI lines)
+            if want_flags && b == 45u8 && i + 2u64 < n && code.byte(i + 1u64) == 45u8 && is_ident_start(code.byte(i + 2u64)) {
+                let j = i + 2u64
+                while j < n && (is_ident_char(code.byte(j)) || code.byte(j) == 45u8) {
+                    j = j + 1u64
+                }
+                let flag_tok = code[i..j].clone()
+                if targets.flags.contains(flag_tok) {
+                    push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, flag_tok, IndexedRef {
+                        wt_idx,
+                        file_idx,
+                        line: line_no,
+                        snippet: trimmed.clone(),
+                        is_quoted: false,
+                        is_dot: false,
+                        is_colon: false,
+                        looks_sql,
+                    })
+                }
+                i = j
+                continue
+            }
+
+            // Identifier token outside string literal
+            if is_ident_start(b) {
+                let start = i
+                let j = i + 1u64
+                while j < n && is_ident_char(code.byte(j)) {
+                    j = j + 1u64
+                }
+                let tok = code[start..j].clone()
+                let preceded_by_dot = start > 0u64 && code.byte(start - 1u64) == 46u8
+
+                // Check for qualified `Type.method` calls too (e.g. Blood)
+                let p_after = j
+                while p_after < n && (code.byte(p_after) == 32u8 || code.byte(p_after) == 9u8) {
+                    p_after = p_after + 1u64
+                }
+                let is_colon = p_after < n && code.byte(p_after) == 58u8
+
+                // Skip optional `<...>` generics before `(`
+                let p_call = p_after
+                if p_call < n && code.byte(p_call) == 60u8 {
+                    let gd: i64 = 0
+                    while p_call < n {
+                        let cb = code.byte(p_call)
+                        if cb == 60u8 { gd = gd + 1 }
+                        else if cb == 62u8 {
+                            gd = gd - 1
+                            p_call = p_call + 1u64
+                            if gd <= 0 { break }
+                            continue
+                        }
+                        p_call = p_call + 1u64
+                    }
+                    while p_call < n && (code.byte(p_call) == 32u8 || code.byte(p_call) == 9u8) {
+                        p_call = p_call + 1u64
+                    }
+                }
+                let is_call = p_call < n && code.byte(p_call) == 40u8
+
+                if want_funcs && is_call && !is_fn_def && targets.funcs.contains(tok) {
+                    let (argc, has_spread) = count_call_args(lines, li, p_call)
+                    push_indexed_call(mut idx.call_keys, mut idx.call_buckets, tok, IndexedCall {
+                        wt_idx,
+                        file_idx,
+                        line: line_no,
+                        snippet: trimmed.clone(),
+                        arg_count: argc,
+                        has_spread,
+                        preceded_by_dot,
+                    })
+                }
+
+                if want_exports && !is_exp_def && targets.exports.contains(tok) {
+                    push_indexed_ref(mut idx.export_keys, mut idx.export_buckets, tok, IndexedRef {
+                        wt_idx,
+                        file_idx,
+                        line: line_no,
+                        snippet: trimmed.clone(),
+                        is_quoted: false,
+                        is_dot: preceded_by_dot,
+                        is_colon,
+                        looks_sql,
+                    })
+                }
+
+                if want_fields && (preceded_by_dot || is_colon || looks_sql) && targets.fields.contains(tok) {
+                    push_indexed_ref(mut idx.field_keys, mut idx.field_buckets, tok, IndexedRef {
+                        wt_idx,
+                        file_idx,
+                        line: line_no,
+                        snippet: trimmed.clone(),
+                        is_quoted: false,
+                        is_dot: preceded_by_dot,
+                        is_colon,
+                        looks_sql,
+                    })
+                }
+
+                i = j
+                continue
+            }
+
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn analyze_collisions(
+    disc: DiscoveryResult,
+    elapsed_ms: u64,
+) -> ScanReport needs { std.sys.Process } {
+    let n_active = disc.active.len()
+    let files_analyzed: u64 = 0
+    let lane_contracts: Vec<LaneContracts> = Vec.with_capacity(n_active)
+
+    // Inverted index: file_path -> list of (wt_idx, file_idx)
+    let file_owners: Map<str, Vec<(u64, u64)>> = Map.new()
+
+    // Small target sets for O(W * F * L) single-pass reference indexing
+    let targets = TargetSets {
+        funcs: Set.new(),
+        flags: Set.new(),
+        exports: Set.new(),
+        fields: Set.new(),
+    }
+
+    // Step 1: Extract contract diffs ONLY for changed files in each active worktree
+    for wi in 0..n_active {
+        let wt_changes: Vec<ContractChange> = []
+        let wt_manifests: Map<str, Vec<ManifestKeyChange>> = Map.new()
+        let n_files = disc.active[wi].files.len()
+        files_analyzed = files_analyzed + n_files
+
+        for fi in 0..n_files {
+            let fpath = disc.active[wi].files[fi].path.clone()
+            let owners_vec: Vec<(u64, u64)> = match file_owners.get_view(fpath) {
+                .Some(v) => {
+                    let copy_v: Vec<(u64, u64)> = Vec.with_capacity(v.len() + 1u64)
+                    for p in v.view_of() { copy_v.push(p) }
+                    copy_v
+                },
+                .None => [],
+            }
+            owners_vec.push((wi, fi))
+            file_owners.insert(fpath.clone(), move owners_vec)
+
+            let (c_diffs, m_diffs) = diff_file_contracts(
+                fpath,
+                disc.active[wi].files[fi].base_content,
+                disc.active[wi].files[fi].current_content,
+            )
+            for c in move c_diffs {
+                match c.kind {
+                    .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
+                        targets.funcs.insert(c.name.clone())
+                    },
+                    .FlagRemoved => {
+                        targets.flags.insert(c.name.clone())
+                    },
+                    .ExportRemoved => {
+                        targets.exports.insert(c.name.clone())
+                    },
+                    .FieldRemoved => {
+                        targets.fields.insert(c.name.clone())
+                    },
+                }
+                wt_changes.push(move c)
+            }
+            if !m_diffs.is_empty() {
+                wt_manifests.insert(fpath, move m_diffs)
+            }
+        }
+
+        lane_contracts.push(LaneContracts {
+            changes: move wt_changes,
+            manifest_by_file: move wt_manifests,
+        })
+    }
+
+    let alerts: Vec<CollisionAlert> = []
+    let seen_alert_keys: Set<str> = Set.new()
+    let shared_file_pairs: u64 = 0
+    let clean_auto_merges: u64 = 0
+    let text_conflicts: u64 = 0
+    let signature_breaks: u64 = 0
+    let flag_export_breaks: u64 = 0
+    let schema_breaks: u64 = 0
+    let manifest_contentions: u64 = 0
+
+    // Pre-batch pair merge-bases ONLY for shared-file worktree pairs whose merge_bases differ
+    let pair_mb_keys: Vec<(str, str)> = []
+    let pair_mb_seen: Set<str> = Set.new()
+    let shared_paths = file_owners.keys_view()
+
+    for sp in shared_paths {
+        if file_owners.get_view(sp) is .Some(v) {
+            if v.len() < 2u64 {
+                continue
+            }
+            let owners = v.view_of()
+            for oi in 0..owners.len() {
+                for oj in (oi + 1u64)..owners.len() {
+                    let wi = owners[oi].0
+                    let wj = owners[oj].0
+                    if disc.active[wi].merge_base != disc.active[wj].merge_base {
+                        let ha = disc.active[wi].head_sha.clone()
+                        let hb = disc.active[wj].head_sha.clone()
+                        if !ha.is_empty() && !hb.is_empty() {
+                            let pk = "$ha:$hb"
+                            if !pair_mb_seen.contains(pk) {
+                                pair_mb_seen.insert(move pk)
+                                pair_mb_keys.push((move ha, move hb))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pair_mb_map: Map<str, str> = Map.new()
+    if !pair_mb_keys.is_empty() {
+        let mb_cmds: Vec<std.sys.Command> = Vec.with_capacity(pair_mb_keys.len())
+        for pk in pair_mb_keys {
+            mb_cmds.push(git_cmd(disc.repo_path, ["merge-base", pk.0.clone(), pk.1.clone()]))
+        }
+        if (try std.sys.run_batch(mb_cmds, GIT_BATCH_WIDTH)) is .Ok(mb_outs) {
+            for k in 0..mb_outs.len() {
+                let s = mb_outs[k].stdout.trim()
+                if !s.is_empty() {
+                    let key = "${pair_mb_keys[k].0}:${pair_mb_keys[k].1}"
+                    pair_mb_map.insert(move key, move s)
+                }
+            }
+        }
+    }
+
+    // Batch fetch any needed pair-base blobs in ONE single `git cat-file --batch` call!
+    let pair_blob_reqs: Vec<(str, str)> = []
+    if !pair_mb_map.is_empty() {
+        for sp in shared_paths {
+            if file_owners.get_view(sp) is .Some(v) {
+                if v.len() < 2u64 { continue }
+                let owners = v.view_of()
+                for oi in 0..owners.len() {
+                    for oj in (oi + 1u64)..owners.len() {
+                        let wi = owners[oi].0
+                        let wj = owners[oj].0
+                        if disc.active[wi].merge_base != disc.active[wj].merge_base {
+                            let pk = "${disc.active[wi].head_sha}:${disc.active[wj].head_sha}"
+                            if pair_mb_map.get_view(pk) is .Some(pmb) {
+                                pair_blob_reqs.push((pmb.to_owned(), sp.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pair_blobs = fetch_git_blobs_batch(disc.repo_path, pair_blob_reqs)
+
+    // Detector 1 (3-way merge conflict) & Detector 5 (shared manifest contention):
+    for sp in shared_paths {
+        let owners_list: Vec<(u64, u64)> = match file_owners.get_view(sp) {
+            .Some(v) => {
+                if v.len() < 2u64 { continue }
+                let tmp: Vec<(u64, u64)> = Vec.with_capacity(v.len())
+                for p in v.view_of() { tmp.push(p) }
+                tmp
+            },
+            .None => continue,
+        }
+        for oi in 0..owners_list.len() {
+            for oj in (oi + 1u64)..owners_list.len() {
+                let wi = owners_list[oi].0
+                let fi = owners_list[oi].1
+                let wj = owners_list[oj].0
+                let fj = owners_list[oj].1
+                shared_file_pairs = shared_file_pairs + 1u64
+
+                let lane_a = disc.active[wi].lane_name.clone()
+                let lane_b = disc.active[wj].lane_name.clone()
+                let path_a = disc.active[wi].files[fi].path.clone()
+                let path_b = disc.active[wj].files[fj].path.clone()
+
+                let common_base: Option<str> = if disc.active[wi].merge_base == disc.active[wj].merge_base {
+                    disc.active[wi].files[fi].base_content.clone()
+                } else {
+                    let pk = "${disc.active[wi].head_sha}:${disc.active[wj].head_sha}"
+                    match pair_mb_map.get_view(pk) {
+                        .Some(pmb) => {
+                            let bspec = "${pmb.to_owned()}:$path_a"
+                            match pair_blobs.get_view(bspec) {
+                                .Some(txt) => .Some(txt.to_owned()),
+                                .None => disc.active[wi].files[fi].base_content.clone(),
+                            }
+                        },
+                        .None => disc.active[wi].files[fi].base_content.clone(),
+                    }
+                }
+
+                // Detector 1: 3-way merge conflict check
+                let mres = merge3_check(
+                    common_base,
+                    disc.active[wi].files[fi].current_content,
+                    disc.active[wj].files[fj].current_content,
+                )
+                match mres.kind {
+                    .CleanAutoMerge => {
+                        clean_auto_merges = clean_auto_merges + 1u64
+                    },
+                    .TextConflict => {
+                        for span in mres.conflicts {
+                            let dedup = "merge3:$lane_a:$path_a:${span.line_a}:$lane_b:$path_b:${span.line_b}"
+                            if !seen_alert_keys.contains(dedup) {
+                                seen_alert_keys.insert(move dedup)
+                                text_conflicts = text_conflicts + 1u64
+                                alerts.push(CollisionAlert {
+                                    kind: "TEXT_CONFLICT",
+                                    detector: "merge3",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: path_a.clone(),
+                                    line_a: span.line_a,
+                                    change_a: span.reason.clone(),
+                                    lane_b: lane_b.clone(),
+                                    file_b: path_b.clone(),
+                                    line_b: span.line_b,
+                                    reference_b: "conflicting edit in $path_b:${span.line_b}",
+                                    summary: "3-way merge conflict on $path_a: $lane_a:${span.line_a} vs $lane_b:${span.line_b} (${span.reason})",
+                                })
+                            }
+                        }
+                    },
+                }
+
+                // Detector 5: Shared manifest/config key contention
+                if is_manifest_file(path_a) {
+                    if lane_contracts[wi].manifest_by_file.get_view(path_a) is .Some(ma_v) {
+                        if lane_contracts[wj].manifest_by_file.get_view(path_b) is .Some(mb_v) {
+                            let mb_map: Map<str, ManifestKeyChange> = Map.new()
+                            for item in mb_v.view_of() {
+                                mb_map.insert(item.key.clone(), item.clone())
+                            }
+                            for ca in ma_v.view_of() {
+                                if mb_map.get_view(ca.key) is .Some(cb) {
+                                    if ca.after != cb.after {
+                                        let dedup = "manifest:$lane_a:$path_a:${ca.key}:$lane_b"
+                                        if !seen_alert_keys.contains(dedup) {
+                                            seen_alert_keys.insert(move dedup)
+                                            manifest_contentions = manifest_contentions + 1u64
+                                            let a_before = truncate_str(ca.before, 60u64)
+                                            let a_after = truncate_str(ca.after, 80u64)
+                                            let b_before = truncate_str(cb.before, 60u64)
+                                            let b_after = truncate_str(cb.after, 80u64)
+                                            alerts.push(CollisionAlert {
+                                                kind: "MANIFEST_CONTENTION",
+                                                detector: "manifest",
+                                                severity: "warning",
+                                                lane_a: lane_a.clone(),
+                                                file_a: path_a.clone(),
+                                                line_a: ca.line,
+                                                change_a: "key '${ca.key}': $a_before -> $a_after",
+                                                lane_b: lane_b.clone(),
+                                                file_b: path_b.clone(),
+                                                line_b: cb.line,
+                                                reference_b: "key '${cb.key}': $b_before -> $b_after",
+                                                summary: "Manifest contention in $path_a on key '${ca.key}': $lane_a ($a_after) vs $lane_b ($b_after)",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Detectors 2, 3, 4: Single-pass O(W * F * L) indexed cross-lane semantic break detection!
+    let has_any_targets = !targets.funcs.is_empty()
+        || !targets.flags.is_empty()
+        || !targets.exports.is_empty()
+        || !targets.fields.is_empty()
+
+    if has_any_targets && n_active >= 2u64 {
+        let ref_idx = RefIndexes {
+            call_keys: Map.new(),
+            call_buckets: [],
+            flag_keys: Map.new(),
+            flag_buckets: [],
+            export_keys: Map.new(),
+            export_buckets: [],
+            field_keys: Map.new(),
+            field_buckets: [],
+        }
+
+        // Index each active worktree's changed files ONCE!
+        for wj in 0..n_active {
+            for fj in 0..disc.active[wj].files.len() {
+                if disc.active[wj].files[fj].kind is .Deleted {
+                    continue
+                }
+                if disc.active[wj].files[fj].current_content is .Some(txt) {
+                    if !is_lockfile_path(disc.active[wj].files[fj].path) && txt.len() <= 262144u64 {
+                        index_file_references(
+                            wj,
+                            fj,
+                            disc.active[wj].files[fj].path,
+                            txt,
+                            targets,
+                            mut ref_idx,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Match each Lane A contract change in O(1) against pre-indexed sites in other lanes!
+        for wi in 0..n_active {
+            if lane_contracts[wi].changes.is_empty() {
+                continue
+            }
+            let lane_a = disc.active[wi].lane_name.clone()
+            for ch in lane_contracts[wi].changes {
+                match ch.kind {
+                    .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
+                        if ref_idx.call_keys.get_view(ch.name) is .Some(bi) {
+                            for cs in ref_idx.call_buckets[bi] {
+                                if cs.wt_idx == wi { continue }
+                                if ch.is_method && !cs.preceded_by_dot { continue }
+                                let fb_path = disc.active[cs.wt_idx].files[cs.file_idx].path.clone()
+                                if fb_path == ch.file && cs.line == ch.line { continue }
+                                let lane_b = disc.active[cs.wt_idx].lane_name.clone()
+                                let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                if seen_alert_keys.contains(dedup) { continue }
+                                let breaks = match ch.kind {
+                                    .FuncRemoved | .FuncRenamed => true,
+                                    .FuncArityChanged => {
+                                        !cs.has_spread
+                                            && (cs.arg_count < ch.new_min_args || cs.arg_count > ch.new_max_args)
+                                    },
+                                    _ => false,
+                                }
+                                if !breaks { continue }
+                                if !files_are_coupled(ch, disc.active[cs.wt_idx].files[cs.file_idx], false) {
+                                    continue
+                                }
+                                seen_alert_keys.insert(move dedup)
+                                signature_breaks = signature_breaks + 1u64
+                                let change_desc = truncate_str("${ch.before} -> ${ch.after}", 140u64)
+                                let snip = truncate_str(cs.snippet, 140u64)
+                                alerts.push(CollisionAlert {
+                                    kind: "SEMANTIC_BREAK",
+                                    detector: "signature",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: ch.file.clone(),
+                                    line_a: ch.line,
+                                    change_a: change_desc.clone(),
+                                    lane_b: lane_b.clone(),
+                                    file_b: fb_path.clone(),
+                                    line_b: cs.line,
+                                    reference_b: move snip,
+                                    summary: "Signature break on '${ch.name}': $lane_a (${ch.file}:${ch.line}) $change_desc breaks $lane_b ($fb_path:${cs.line}) calling with ${cs.arg_count} arg(s)",
+                                })
+                            }
+                        }
+                    },
+                    .FlagRemoved => {
+                        if ref_idx.flag_keys.get_view(ch.name) is .Some(bi) {
+                            for r in ref_idx.flag_buckets[bi] {
+                                if r.wt_idx == wi { continue }
+                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                if fb_path == ch.file { continue }
+                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let dedup = "flag:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                if seen_alert_keys.contains(dedup) { continue }
+                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], true) {
+                                    continue
+                                }
+                                seen_alert_keys.insert(move dedup)
+                                flag_export_breaks = flag_export_breaks + 1u64
+                                let snip = truncate_str(r.snippet, 140u64)
+                                alerts.push(CollisionAlert {
+                                    kind: "FLAG_BREAK",
+                                    detector: "flag_export",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: ch.file.clone(),
+                                    line_a: ch.line,
+                                    change_a: "CLI flag '${ch.name}' removed",
+                                    lane_b: lane_b.clone(),
+                                    file_b: fb_path.clone(),
+                                    line_b: r.line,
+                                    reference_b: move snip,
+                                    summary: "CLI flag break: $lane_a (${ch.file}:${ch.line}) removed '${ch.name}' still used by $lane_b ($fb_path:${r.line})",
+                                })
+                            }
+                        }
+                    },
+                    .ExportRemoved => {
+                        if ref_idx.export_keys.get_view(ch.name) is .Some(bi) {
+                            for r in ref_idx.export_buckets[bi] {
+                                if r.wt_idx == wi { continue }
+                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                if fb_path == ch.file { continue }
+                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let dedup = "export:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                if seen_alert_keys.contains(dedup) { continue }
+                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], false) {
+                                    continue
+                                }
+                                seen_alert_keys.insert(move dedup)
+                                flag_export_breaks = flag_export_breaks + 1u64
+                                let snip = truncate_str(r.snippet, 140u64)
+                                alerts.push(CollisionAlert {
+                                    kind: "EXPORT_BREAK",
+                                    detector: "flag_export",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: ch.file.clone(),
+                                    line_a: ch.line,
+                                    change_a: "${ch.before} -> REMOVED",
+                                    lane_b: lane_b.clone(),
+                                    file_b: fb_path.clone(),
+                                    line_b: r.line,
+                                    reference_b: move snip,
+                                    summary: "Export break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
+                                })
+                            }
+                        }
+                    },
+                    .FieldRemoved => {
+                        if ch.name.len() <= 2u64 && ch.owner.is_empty() {
+                            continue
+                        }
+                        if ref_idx.field_keys.get_view(ch.name) is .Some(bi) {
+                            for r in ref_idx.field_buckets[bi] {
+                                if r.wt_idx == wi { continue }
+                                let fb_path = disc.active[r.wt_idx].files[r.file_idx].path.clone()
+                                if fb_path == ch.file { continue }
+                                let valid_ref = if ch.detail_kind == "column" {
+                                    r.is_quoted || r.is_dot || r.looks_sql
+                                } else if ch.detail_kind == "json_key" || ch.detail_kind == "toml_key" {
+                                    r.is_quoted || r.is_dot
+                                } else {
+                                    r.is_dot || r.is_quoted || r.is_colon
+                                }
+                                if !valid_ref { continue }
+                                let lane_b = disc.active[r.wt_idx].lane_name.clone()
+                                let dedup = "schema:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                if seen_alert_keys.contains(dedup) { continue }
+                                if !files_are_coupled(ch, disc.active[r.wt_idx].files[r.file_idx], false) {
+                                    continue
+                                }
+                                seen_alert_keys.insert(move dedup)
+                                schema_breaks = schema_breaks + 1u64
+                                let snip = truncate_str(r.snippet, 140u64)
+                                alerts.push(CollisionAlert {
+                                    kind: "SCHEMA_BREAK",
+                                    detector: "schema",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: ch.file.clone(),
+                                    line_a: ch.line,
+                                    change_a: "${ch.before} -> REMOVED",
+                                    lane_b: lane_b.clone(),
+                                    file_b: fb_path.clone(),
+                                    line_b: r.line,
+                                    reference_b: move snip,
+                                    summary: "Schema break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
+                                })
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    let wt_summaries: Vec<WorktreeSummary> = Vec.with_capacity(n_active)
+    for wt in disc.active {
+        wt_summaries.push(WorktreeSummary {
+            lane: wt.lane_name.clone(),
+            path: wt.path.clone(),
+            branch: wt.branch.clone(),
+            head_sha: wt.head_sha.clone(),
+            merge_base: wt.merge_base.clone(),
+            commits_ahead: wt.commits_ahead,
+            dirty_files: wt.dirty_count,
+            changed_files: wt.files.len(),
+        })
+    }
+
+    ScanReport {
+        version: version(),
+        repo: disc.repo_path.clone(),
+        base: disc.base_ref.clone(),
+        base_sha: disc.base_sha.clone(),
+        elapsed_ms,
+        stats: ScanStats {
+            total_worktrees: disc.total_worktrees,
+            active_worktrees: n_active,
+            clean_skipped: disc.clean_skipped,
+            prunable_skipped: disc.prunable_skipped,
+            secret_files_skipped: disc.secret_files_skipped,
+            files_analyzed,
+            shared_file_pairs,
+            clean_auto_merges,
+            text_conflicts,
+            signature_breaks,
+            flag_export_breaks,
+            schema_breaks,
+            manifest_contentions,
+        },
+        worktrees: move wt_summaries,
+        alerts: move alerts,
+    }
+}

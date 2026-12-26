@@ -1,0 +1,437 @@
+namespace bdiff_live
+
+priv fn run_git_ok(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn write_file_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn init_test_repo(root: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = run_git_ok(root, ["init", "-b", "main"])?
+    let _2 = run_git_ok(root, ["config", "user.name", "Test Bot"])?
+    let _3 = run_git_ok(root, ["config", "user.email", "test@example.com"])?
+    let _4 = run_git_ok(root, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn commit_all(cwd: str, msg: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _1 = run_git_ok(cwd, ["add", "-A"])?
+    let _2 = run_git_ok(cwd, ["commit", "-m", msg.clone()])?
+}
+
+priv fn add_worktree(repo: str, wt_path: str, branch: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = run_git_ok(repo, ["worktree", "add", "-b", branch.clone(), wt_path.clone(), "main"])?
+}
+
+// ---- Unit Tests: 3-Way Merge Engine ----
+
+test "merge3_clean_non_overlapping_and_convergent" {
+    let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"
+    let lane_a = "line1_changed\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"
+    let lane_b = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8_changed\n"
+
+    let res = merge3_check(.Some(base.clone()), .Some(lane_a.clone()), .Some(lane_b))
+    assert(res.kind is .CleanAutoMerge)
+    assert(res.conflicts.is_empty())
+
+    // Identical convergent edit also cleanly auto-merges
+    let res_same = merge3_check(.Some(base), .Some(lane_a.clone()), .Some(lane_a))
+    assert(res_same.kind is .CleanAutoMerge)
+}
+
+test "merge3_overlapping_and_special_conflicts" {
+    let base = "a\nb\nc\nd\n"
+    let lane_a = "a\nb_lane_a\nc\nd\n"
+    let lane_b = "a\nb_lane_b\nc\nd\n"
+
+    let res = merge3_check(.Some(base.clone()), .Some(lane_a.clone()), .Some(lane_b))
+    assert(res.kind is .TextConflict)
+    assert(res.conflicts.len() == 1u64)
+    assert(res.conflicts[0].line_a == 2u64)
+    assert(res.conflicts[0].line_b == 2u64)
+
+    // Add/add conflict with differing content
+    let add_res = merge3_check(.None, .Some("alpha\n"), .Some("beta\n"))
+    assert(add_res.kind is .TextConflict)
+
+    // Modify/delete conflict
+    let md_res = merge3_check(.Some(base), .None, .Some(lane_a))
+    assert(md_res.kind is .TextConflict)
+}
+
+// ---- Unit Tests: Contract Extraction ----
+
+test "contracts_multi_language_extraction" {
+    let py_src = "class Account:\n    balance: int\n    currency: str\n\ndef charge(user_id, amount, dry_run=False):\n    parser.add_argument(\"--strict-check\")\n    return amount\n"
+    let py_c = extract_file_contract("billing.py", py_src)
+    assert(py_c.exports.len() == 1u64)
+    assert(py_c.exports[0].name == "Account")
+    assert(py_c.fields.len() == 2u64)
+    assert(py_c.funcs.len() == 1u64)
+    assert(py_c.funcs[0].name == "charge")
+    assert(py_c.funcs[0].min_args == 2u64)
+    assert(py_c.funcs[0].max_args == 3u64)
+    assert(py_c.flags.len() == 1u64)
+    assert(py_c.flags[0].flag == "--strict-check")
+
+    let sql_src = "CREATE TABLE orders (\n    id INT PRIMARY KEY,\n    total_cents BIGINT,\n    legacy_code TEXT\n);\n"
+    let sql_c = extract_file_contract("schema.sql", sql_src)
+    assert(sql_c.exports.len() == 1u64)
+    assert(sql_c.fields.len() == 3u64)
+}
+
+// ---- Integration Tests: Real Multi-Worktree Git Repositories ----
+
+test "git_real_text_merge_conflict_and_clean_skip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_conflict_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        let wt_clean = tmp.join("wt-clean")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "app.py"), "VERSION = 1\nTIMEOUT = 10\nRETRIES = 3\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/a")?
+        add_worktree(repo, wt_b, "lane/b")?
+        add_worktree(repo, wt_clean, "lane/clean")?
+
+        // Lane A commits edit to line 2
+        write_file_str(std.path.join(wt_a, "app.py"), "VERSION = 1\nTIMEOUT = 30\nRETRIES = 3\n")?
+        commit_all(wt_a, "lane a timeout")?
+
+        // Lane B leaves a dirty uncommitted conflicting edit to line 2
+        write_file_str(std.path.join(wt_b, "app.py"), "VERSION = 1\nTIMEOUT = 90\nRETRIES = 3\n")?
+
+        let report = run_scan(repo, "main", true)?
+        assert(report.stats.total_worktrees == 4u64)
+        assert(report.stats.active_worktrees == 2u64)
+        assert(report.stats.clean_skipped == 2u64)
+        assert(report.stats.text_conflicts == 1u64)
+        assert(report.alerts.len() == 1u64)
+        assert(report.alerts[0].kind == "TEXT_CONFLICT")
+        assert(report.alerts[0].file_a == "app.py")
+        assert(report.alerts[0].line_a == 2u64)
+        assert(report.alerts[0].line_b == 2u64)
+
+    }
+}
+
+test "git_clean_non_overlapping_zero_false_positives" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_clean_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        let base_py = "def helper(x):\n    return x + 1\n\n# filler 1\n# filler 2\n# filler 3\n# filler 4\n# filler 5\n\ndef footer():\n    return 'v1'\n"
+        write_file_str(std.path.join(repo, "shared.py"), base_py)?
+        write_file_str(std.path.join(repo, "caller.py"), "from shared import helper\n\ndef run():\n    return helper(10)\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/a")?
+        add_worktree(repo, wt_b, "lane/b")?
+
+        // Lane A edits top of shared.py AND adds a backwards-compatible optional parameter
+        let mod_a = "def helper(x, scale=1):\n    return x * scale + 1\n\n# filler 1\n# filler 2\n# filler 3\n# filler 4\n# filler 5\n\ndef footer():\n    return 'v1'\n"
+        write_file_str(std.path.join(wt_a, "shared.py"), mod_a)?
+        commit_all(wt_a, "lane a compatible edit")?
+
+        // Lane B edits bottom of shared.py AND calls helper(20) in caller.py
+        let mod_b = "def helper(x):\n    return x + 1\n\n# filler 1\n# filler 2\n# filler 3\n# filler 4\n# filler 5\n\ndef footer():\n    return 'v2'\n"
+        write_file_str(std.path.join(wt_b, "shared.py"), mod_b)?
+        write_file_str(std.path.join(wt_b, "caller.py"), "from shared import helper\n\ndef run():\n    return helper(20)\n")?
+
+        let report = run_scan(repo, "main", true)?
+        assert(report.stats.active_worktrees == 2u64)
+        assert(report.stats.clean_auto_merges == 1u64)
+        assert(report.stats.text_conflicts == 0u64)
+        assert(report.stats.signature_breaks == 0u64)
+        assert(report.alerts.is_empty())
+
+    }
+}
+
+test "git_python_arity_break_across_files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_py_arity_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "billing.py"), "def calculate_total(amount, tax_rate):\n    return amount * (1 + tax_rate)\n")?
+        write_file_str(std.path.join(repo, "checkout.py"), "from billing import calculate_total\n\ndef bill():\n    return 0\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/billing")?
+        add_worktree(repo, wt_b, "lane/checkout")?
+
+        // Lane A adds a new REQUIRED parameter `currency`
+        write_file_str(std.path.join(wt_a, "billing.py"), "def calculate_total(amount, tax_rate, currency):\n    return (amount * (1 + tax_rate), currency)\n")?
+        commit_all(wt_a, "require currency arg")?
+
+        // Lane B edits a different file calling calculate_total with 2 args (dirty uncommitted)
+        write_file_str(std.path.join(wt_b, "checkout.py"), "from billing import calculate_total\n\ndef bill():\n    return calculate_total(100, 0.25)\n")?
+
+        let report = run_scan(repo, "main", true)?
+        assert(report.stats.signature_breaks == 1u64)
+        assert(report.alerts.len() == 1u64)
+        let a = report.alerts[0].clone()
+        assert(a.kind == "SEMANTIC_BREAK")
+        assert(a.detector == "signature")
+        assert(a.lane_a == "lane/billing")
+        assert(a.file_a == "billing.py")
+        assert(a.line_a == 1u64)
+        assert(a.lane_b == "lane/checkout")
+        assert(a.file_b == "checkout.py")
+        assert(a.line_b == 4u64)
+
+    }
+}
+
+test "git_blood_ts_export_and_cli_flag_removal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_flag_export_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "cli.blood"), "namespace app\npub struct LegacyConfig { pub strict: bool }\npub fn parse_flag(arg: str) -> bool {\n    arg == \"--strict-mode\"\n}\n")?
+        write_file_str(std.path.join(repo, "types.ts"), "export interface AuthToken {\n  token: string;\n}\n")?
+        write_file_str(std.path.join(repo, "runner.blood"), "namespace app\npub fn run() -> bool { true }\n")?
+        write_file_str(std.path.join(repo, "client.ts"), "export function init() { return true; }\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/cleanup")?
+        add_worktree(repo, wt_b, "lane/consumer")?
+
+        // Lane A removes --strict-mode, LegacyConfig, and AuthToken
+        write_file_str(std.path.join(wt_a, "cli.blood"), "namespace app\npub fn parse_flag(arg: str) -> bool {\n    arg == \"--fast-mode\"\n}\n")?
+        write_file_str(std.path.join(wt_a, "types.ts"), "export interface SessionInfo {\n  id: string;\n}\n")?
+        commit_all(wt_a, "drop legacy symbols and flag")?
+
+        // Lane B uses --strict-mode, LegacyConfig, and AuthToken in sibling files
+        write_file_str(std.path.join(wt_b, "runner.blood"), "namespace app\npub fn run(cfg: LegacyConfig) -> str {\n    \"--strict-mode\"\n}\n")?
+        write_file_str(std.path.join(wt_b, "client.ts"), "import { AuthToken } from './types';\nexport function verify(t: AuthToken) { return t.token; }\n")?
+
+        let report = run_scan(repo, "main", true)?
+        let saw_flag = false
+        let saw_blood_export = false
+        let saw_ts_export = false
+        for al in report.alerts {
+            if al.kind == "FLAG_BREAK" && al.file_a == "cli.blood" && al.file_b == "runner.blood" {
+                saw_flag = true
+            }
+            if al.kind == "EXPORT_BREAK" && al.file_a == "cli.blood" && al.file_b == "runner.blood" {
+                saw_blood_export = true
+            }
+            if al.kind == "EXPORT_BREAK" && al.file_a == "types.ts" && al.file_b == "client.ts" {
+                saw_ts_export = true
+            }
+        }
+        assert(saw_flag)
+        assert(saw_blood_export)
+        assert(saw_ts_export)
+
+    }
+}
+
+test "git_sql_and_json_schema_breaks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_schema_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "schema.sql"), "CREATE TABLE users (\n    id INT PRIMARY KEY,\n    legacy_email TEXT,\n    active BOOLEAN\n);\n")?
+        write_file_str(std.path.join(repo, "payload.json"), "{\n  \"version\": 1,\n  \"legacy_token\": \"v0\"\n}\n")?
+        write_file_str(std.path.join(repo, "queries.py"), "def fetch():\n    return None\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/schema-v2")?
+        add_worktree(repo, wt_b, "lane/reporting")?
+
+        // Lane A drops SQL column legacy_email and JSON key legacy_token
+        write_file_str(std.path.join(wt_a, "schema.sql"), "CREATE TABLE users (\n    id INT PRIMARY KEY,\n    active BOOLEAN\n);\n")?
+        write_file_str(std.path.join(wt_a, "payload.json"), "{\n  \"version\": 2\n}\n")?
+        commit_all(wt_a, "drop legacy sql column and json field")?
+
+        // Lane B queries legacy_email and reads payload["legacy_token"]
+        write_file_str(std.path.join(wt_b, "queries.py"), "def fetch(payload):\n    sql = \"SELECT id, legacy_email FROM users\"\n    tok = payload[\"legacy_token\"]\n    return (sql, tok)\n")?
+
+        let report = run_scan(repo, "main", true)?
+        let saw_sql = false
+        let saw_json = false
+        for al in report.alerts {
+            if al.kind == "SCHEMA_BREAK" && al.file_a == "schema.sql" && al.file_b == "queries.py" {
+                saw_sql = true
+            }
+            if al.kind == "SCHEMA_BREAK" && al.file_a == "payload.json" && al.file_b == "queries.py" {
+                saw_json = true
+            }
+        }
+        assert(saw_sql)
+        assert(saw_json)
+
+    }
+}
+
+test "git_manifest_contention_json_roundtrip_and_readonly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_manifest_ro_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "gate.toml"), "[checks]\ntimeout = 30\nretries = 2\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/fast-gate")?
+        add_worktree(repo, wt_b, "lane/slow-gate")?
+
+        write_file_str(std.path.join(wt_a, "gate.toml"), "[checks]\ntimeout = 15\nretries = 2\n")?
+        commit_all(wt_a, "tighten gate timeout")?
+
+        write_file_str(std.path.join(wt_b, "gate.toml"), "[checks]\ntimeout = 90\nretries = 2\n")?
+
+        // Snapshot exact repo & worktree state BEFORE scan
+        let head_main_before = run_git_ok(repo, ["rev-parse", "HEAD"])?
+        let status_main_before = run_git_ok(repo, ["status", "--porcelain"])?
+        let head_a_before = run_git_ok(wt_a, ["rev-parse", "HEAD"])?
+        let status_a_before = run_git_ok(wt_a, ["status", "--porcelain"])?
+        let head_b_before = run_git_ok(wt_b, ["rev-parse", "HEAD"])?
+        let status_b_before = run_git_ok(wt_b, ["status", "--porcelain"])?
+
+        let report = run_scan(repo, "main", true)?
+
+        // Verify manifest contention detected
+        assert(report.stats.manifest_contentions == 1u64)
+        let saw_manifest = false
+        for al in report.alerts {
+            if al.kind == "MANIFEST_CONTENTION" && al.file_a == "gate.toml" {
+                saw_manifest = true
+            }
+        }
+        assert(saw_manifest)
+
+        // Verify text report renders cleanly
+        let txt = format_text_report(report)
+        assert(txt.contains("MANIFEST_CONTENTION"))
+        assert(txt.contains("gate.toml"))
+
+        // Verify JSON round-trip
+        let json_str = format_json_report(report)
+        let decoded = std.json.decode<ScanReport>(json_str)?
+        assert(decoded.version == report.version)
+        assert(decoded.base == "main")
+        assert(decoded.stats.active_worktrees == 2u64)
+        assert(decoded.stats.manifest_contentions == 1u64)
+        assert(decoded.alerts.len() == report.alerts.len())
+
+        // Verify STRICT read-only invariant: zero mutation of heads, indices, or working trees
+        assert(run_git_ok(repo, ["rev-parse", "HEAD"])? == head_main_before)
+        assert(run_git_ok(repo, ["status", "--porcelain"])? == status_main_before)
+        assert(run_git_ok(wt_a, ["rev-parse", "HEAD"])? == head_a_before)
+        assert(run_git_ok(wt_a, ["status", "--porcelain"])? == status_a_before)
+        assert(run_git_ok(wt_b, ["rev-parse", "HEAD"])? == head_b_before)
+        assert(run_git_ok(wt_b, ["status", "--porcelain"])? == status_b_before)
+        assert(!(std.sys.Fs.exists(std.path.join(repo, ".git/index.lock")) ?? false))
+    }
+}
+
+test "git_sql_alter_drop_column_and_func_rename" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_alter_rename_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "mig.sql"), "-- migrations\n")?
+        write_file_str(std.path.join(repo, "api.ts"), "export function fetchUser(id: string) {\n  return id;\n}\n")?
+        write_file_str(std.path.join(repo, "view.ts"), "export function render() { return null; }\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/refactor")?
+        add_worktree(repo, wt_b, "lane/ui")?
+
+        // Lane A adds ALTER TABLE DROP COLUMN and renames fetchUser -> loadUser
+        write_file_str(std.path.join(wt_a, "mig.sql"), "-- migrations\nALTER TABLE accounts DROP COLUMN legacy_tier;\n")?
+        write_file_str(std.path.join(wt_a, "api.ts"), "export function loadUser(id: string) {\n  return id;\n}\n")?
+        commit_all(wt_a, "drop column and rename fn")?
+
+        // Lane B references both in view.ts
+        write_file_str(std.path.join(wt_b, "view.ts"), "import { fetchUser } from './api';\nexport function render() {\n  const q = \"SELECT legacy_tier FROM accounts\";\n  return fetchUser('42') + q;\n}\n")?
+
+        let report = run_scan(repo, "main", true)?
+        let saw_rename = false
+        let saw_drop = false
+        for al in report.alerts {
+            if al.kind == "SEMANTIC_BREAK" && al.file_a == "api.ts" && al.file_b == "view.ts" {
+                saw_rename = true
+            }
+            if al.kind == "SCHEMA_BREAK" && al.file_a == "mig.sql" && al.file_b == "view.ts" {
+                saw_drop = true
+            }
+        }
+        assert(saw_rename)
+        assert(saw_drop)
+    }
+}
+
+test "git_clean_manifest_disjoint_keys_zero_false_positives" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_manifest_ok_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "links.tsv"), "auth\t/auth\n# spacer1\n# spacer2\n# spacer3\nbilling\t/billing\n")?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/auth")?
+        add_worktree(repo, wt_b, "lane/billing")?
+
+        write_file_str(std.path.join(wt_a, "links.tsv"), "auth\t/v2/auth\n# spacer1\n# spacer2\n# spacer3\nbilling\t/billing\n")?
+        write_file_str(std.path.join(wt_b, "links.tsv"), "auth\t/auth\n# spacer1\n# spacer2\n# spacer3\nbilling\t/v2/billing\n")?
+
+        let report = run_scan(repo, "main", true)?
+        assert(report.stats.clean_auto_merges == 1u64)
+        assert(report.stats.manifest_contentions == 0u64)
+        assert(report.alerts.is_empty())
+    }
+}
