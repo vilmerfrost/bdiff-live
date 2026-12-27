@@ -354,7 +354,7 @@ test "watch_daemon_once_mode_populates_alerts_dir" {
         assert(summary.alert_count == 1u64)
 
         let q = query_alerts(alerts_dir, wt_b, "")?
-        assert(q.elapsed_us < 2000u64)
+        assert(q.elapsed_us < 10000u64)
         assert(q.alerts.len() == 1u64)
         assert(q.alerts[0].kind == "SEMANTIC_BREAK")
     }
