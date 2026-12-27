@@ -9,8 +9,17 @@ pub fn run_scan(
     base_ref: str,
     base_explicit: bool,
 ) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+    run_scan_with_options(repo_path, base_ref, base_explicit, default_scan_options())?
+}
+
+pub fn run_scan_with_options(
+    repo_path: str,
+    base_ref: str,
+    base_explicit: bool,
+    opts: ScanOptions,
+) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
     let timer = std.time.Timer.start()
-    let disc = discover_worktrees(repo_path, base_ref, base_explicit)?
+    let disc = discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
     let report = analyze_collisions(disc, 0u64)
     report.elapsed_ms = timer.elapsed_ms()
     report
@@ -55,7 +64,7 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -568,7 +577,67 @@ priv fn run_mcp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process
 }
 
 priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
-    let _res = try std.sys.Stdio.write_out(s)
+    let raw = std.bytes.of_str(s)
+    let view = raw.view_of()
+    let n = view.len()
+    let pos: u64 = 0u64
+    let chunk: u64 = 16384u64
+    while pos < n {
+        let end = std.num.min(pos + chunk, n)
+        let res = try std.sys.Stdio.write_out(view[pos..end])
+        if res.is_err() {
+            // Cleanly stop on broken pipe / SIGPIPE / EPIPE without stalling
+            return ()
+        }
+        pos = end
+    }
+}
+
+priv fn write_text_report_streaming(report: ScanReport) needs { std.sys.Stdio } {
+    let short_sha = if report.base_sha.len() >= 7u64 {
+        report.base_sha[0..7].clone()
+    } else {
+        report.base_sha.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    buf.push_str("bdiff-live scan  repo=${report.repo}  base=${report.base} ($short_sha)\n")
+    buf.push_str(
+        "worktrees: ${report.stats.active_worktrees} active / ${report.stats.total_worktrees} total (${report.stats.clean_skipped} clean skipped) | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
+    )
+
+    if !report.parse_incomplete.is_empty() {
+        buf.push_str("\n")
+        for p in report.parse_incomplete {
+            buf.push_str("[${p.status}] ${p.lane} ${p.file}: ${p.reason}\n")
+            if buf.len() >= 16384u64 {
+                if (try std.sys.Stdio.write_out(buf.view_of())).is_err() {
+                    return ()
+                }
+                buf.clear()
+            }
+        }
+    }
+
+    if report.alerts.is_empty() {
+        buf.push_str("OK - 0 collisions detected across ${report.stats.active_worktrees} active worktree(s).\n")
+    } else {
+        buf.push_str("\n")
+        for a in report.alerts {
+            buf.push_str("[${a.kind}] (${a.detector}) ${a.lane_a} ${a.file_a}:${a.line_a} <-> ${a.lane_b} ${a.file_b}:${a.line_b}\n")
+            buf.push_str("  A (${a.lane_a}): ${a.change_a}\n")
+            buf.push_str("  B (${a.lane_b}): ${a.reference_b}\n")
+            if buf.len() >= 16384u64 {
+                if (try std.sys.Stdio.write_out(buf.view_of())).is_err() {
+                    return ()
+                }
+                buf.clear()
+            }
+        }
+    }
+
+    if !buf.is_empty() {
+        let _r = try std.sys.Stdio.write_out(buf.view_of())
+    }
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
@@ -629,6 +698,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     let base_ref = "main"
     let base_explicit = false
     let json_mode = false
+    let scan_opts = default_scan_options()
 
     let i: u64 = 1
     while i < args.len() {
@@ -638,6 +708,41 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             return 0u8
         } else if arg == "--json" {
             json_mode = true
+            i = i + 1u64
+        } else if arg == "--include-lockfiles" {
+            scan_opts.include_lockfiles = true
+            i = i + 1u64
+        } else if arg == "--max-file-kb" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live scan: missing value for --max-file-kb")
+                return 2u8
+            }
+            let raw = args[i + 1u64].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(kb) => {
+                    let clamped = std.num.min(kb, 16384u64)
+                    scan_opts.max_file_bytes = clamped * 1024u64
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live scan: invalid --max-file-kb '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--max-file-kb=") {
+            let raw = arg[14..arg.len()].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(kb) => {
+                    let clamped = std.num.min(kb, 16384u64)
+                    scan_opts.max_file_bytes = clamped * 1024u64
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live scan: invalid --max-file-kb '$raw'")
+                    return 2u8
+                },
+            }
             i = i + 1u64
         } else if arg == "--repo" {
             if i + 1u64 >= args.len() {
@@ -671,11 +776,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     }
 
     try {
-        let report = run_scan(repo_path, base_ref, base_explicit)?
+        let report = run_scan_with_options(repo_path, base_ref, base_explicit, scan_opts)?
         if json_mode {
             write_stdout_str(format_json_report(report))
         } else {
-            write_stdout_str(format_text_report(report))
+            write_text_report_streaming(report)
         }
         0u8
     } catch {

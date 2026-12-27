@@ -677,6 +677,9 @@ priv fn recompute_watch_collisions(
                     path: cf.path.clone(),
                     kind: cf.kind,
                     is_dirty: cf.is_dirty,
+                    skip_kind: FileSkipKind.None,
+                    base_sha: "",
+                    current_sha: "",
                     base_content: cf.base_content.clone(),
                     current_content: cf.current_content.clone(),
                 })
@@ -795,13 +798,18 @@ pub fn watch_state_init(
         let f_map: Map<str, CachedFile> = Map.new()
         if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
             for cf in disc.active[ai].files {
+                if !(cf.skip_kind is .None) {
+                    continue
+                }
+                let base_c = resolve_blob_content(disc.blobs, cf.base_sha, cf.base_content)
+                let cur_c = resolve_blob_content(disc.blobs, cf.current_sha, cf.current_content)
                 let cfile = build_cached_file(
                     cf.path,
                     cf.kind,
                     cf.is_dirty,
-                    cf.base_content,
+                    base_c,
                     true,
-                    cf.current_content,
+                    cur_c,
                 )
                 f_map.insert(cf.path.clone(), move cfile)
                 files_parsed = files_parsed + 1u64

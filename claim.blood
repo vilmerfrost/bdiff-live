@@ -561,12 +561,17 @@ pub fn run_claim_check(
                 continue
             }
             c_files.push(f.path.clone())
-            let incomplete = match f.current_content {
+            if !(f.skip_kind is .None) {
+                continue
+            }
+            let cur_c = resolve_blob_content(disc.blobs, f.current_sha, f.current_content)
+            let base_c = resolve_blob_content(disc.blobs, f.base_sha, f.base_content)
+            let incomplete = match cur_c {
                 .Some(cur_txt) => check_parse_incomplete(f.path, cur_txt).is_some(),
                 .None => false,
             }
             if !incomplete {
-                let (c_diffs, _m_diffs) = diff_file_contracts(f.path, f.base_content, f.current_content)
+                let (c_diffs, _m_diffs) = diff_file_contracts(f.path, base_c, cur_c)
                 for ch in move c_diffs {
                     c_changes.push(move ch)
                 }

@@ -1998,15 +1998,73 @@ pub fn is_generic_flag(flag: str) -> bool {
 }
 
 pub fn is_lockfile_path(path: str) -> bool {
+    let base = to_ascii_lower(path_basename_for_contracts(path))
+    base == "package-lock.json"
+        || base == "npm-shrinkwrap.json"
+        || base == "yarn.lock"
+        || base == "pnpm-lock.yaml"
+        || base == "cargo.lock"
+        || base == "poetry.lock"
+        || base == "uv.lock"
+        || base == "gemfile.lock"
+        || base == "composer.lock"
+        || base == "package.lock"
+        || base == "bun.lock"
+        || base == "bun.lockb"
+        || base == "flake.lock"
+        || base == "go.sum"
+        || base == "podfile.lock"
+        || base == "mix.lock"
+        || base == "pipfile.lock"
+}
+
+priv fn path_basename_for_contracts(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let start: u64 = 0u64
+    for i in 0..end {
+        if p.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+    }
+    p[start..end].clone()
+}
+
+pub fn is_generated_or_minified_path(path: str) -> bool {
     let lower = to_ascii_lower(path)
-    lower.ends_with("package-lock.json")
-        || lower.ends_with("yarn.lock")
-        || lower.ends_with("pnpm-lock.yaml")
-        || lower.ends_with("cargo.lock")
-        || lower.ends_with("poetry.lock")
-        || lower.ends_with("uv.lock")
-        || lower.ends_with("gemfile.lock")
-        || lower.ends_with("composer.lock")
+    lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
+        || lower.ends_with(".min.cjs")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".chunk.js")
+}
+
+pub fn is_contract_relevant_path(path: str) -> bool {
+    let lang = detect_lang(path)
+    match lang {
+        .Python | .Blood | .TypeScript | .Sql | .Toml | .Json | .Tsv => true,
+        .Other => {
+            if is_manifest_file(path) {
+                return true
+            }
+            let lower = to_ascii_lower(path)
+            if lower.ends_with(".sh")
+                || lower.ends_with(".bash")
+                || lower.ends_with(".zsh")
+                || lower.ends_with(".vue")
+                || lower.ends_with(".svelte")
+            {
+                return true
+            }
+            // Allow extensionless CLI scripts (e.g. bin/tool) while skipping docs/styles/data
+            let base = path_basename_for_contracts(lower)
+            !base.contains(".")
+        },
+    }
 }
 
 pub fn extract_file_contract(file: str, content: str) -> FileContract {
@@ -2018,7 +2076,7 @@ pub fn extract_file_contract(file: str, content: str) -> FileContract {
         flags: [],
         manifest_entries: [],
     }
-    if is_lockfile_path(file) || content.len() > 262144u64 {
+    if is_lockfile_path(file) || is_generated_or_minified_path(file) || content.len() > 262144u64 {
         return contract
     }
     let lines = content.lines()
@@ -2030,7 +2088,11 @@ pub fn extract_file_contract(file: str, content: str) -> FileContract {
         .TypeScript => extract_typescript(file, lines, mut contract),
         .Sql => extract_sql(file, lines, mut contract),
         .Toml => extract_toml(file, lines, mut contract),
-        .Json => extract_json(file, lines, mut contract),
+        .Json => {
+            if is_manifest_file(file) || content.len() <= 16384u64 {
+                extract_json(file, lines, mut contract)
+            }
+        },
         .Tsv => extract_tsv(file, lines, mut contract),
         .Other => (),
     }
@@ -2063,6 +2125,11 @@ pub fn diff_file_contracts(
     let changes: Vec<ContractChange> = []
     let manifest_changes: Vec<ManifestKeyChange> = []
 
+    // Skip test/fixture/doc files BEFORE parsing base or current (massive CPU win!)
+    if is_test_or_fixture_path(file) && !is_manifest_file(file) {
+        return (move changes, move manifest_changes)
+    }
+
     let base_c = match base_opt {
         .Some(txt) => extract_file_contract(file, txt),
         .None => FileContract {
@@ -2086,7 +2153,7 @@ pub fn diff_file_contracts(
         },
     }
 
-    // Skip test/fixture/doc files as contract-break producers (manifest checks still apply)
+    // For test/fixture manifest files, skip contract-break production (manifest checks still apply)
     if is_test_or_fixture_path(file) {
         return (move changes, move manifest_changes)
     }

@@ -1,6 +1,6 @@
 namespace bdiff_live
 
-pub const MAX_MYERS_D: u64 = 1024
+pub const MAX_MYERS_D: u64 = 512
 
 @derive(Copy, Eq, Show)
 pub enum MergeOutcomeKind {
@@ -22,11 +22,16 @@ pub struct Merge3Result {
 }
 
 @derive(Copy, Eq, Show)
-priv struct EditHunk {
-    base_start: u64,
-    base_end: u64,
-    new_start: u64,
-    new_end: u64,
+pub struct EditHunk {
+    pub base_start: u64,
+    pub base_end: u64,
+    pub new_start: u64,
+    pub new_end: u64,
+}
+
+pub struct PrecomputedDiff {
+    pub lines: Vec<str>,
+    pub hunks: Vec<EditHunk>,
 }
 
 @overflow(wrap)
@@ -38,7 +43,7 @@ priv fn hash_line(s: str) -> u64 {
     h
 }
 
-priv fn hash_lines(lines: Vec<str>) -> Vec<u64> {
+pub fn hash_lines(lines: Vec<str>) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(lines.len())
     for l in lines {
         out.push(hash_line(l))
@@ -57,7 +62,14 @@ priv fn lines_equal_at(
     ha[ia] == hb[ib] && a[ia] == b[ib]
 }
 
-// Exact Myers O(ND) diff on slices `[pre .. len - suf)`, returning coalesced EditHunks in full coords
+// Triangular flat trace offset for step `d` (stores ONLY `2*d + 1` elements for `-d..=d`!)
+// Sum_{i=0}^{d-1} (2*i + 1) = d * d.
+priv fn trace_base_idx(d: u64) -> u64 {
+    d * d
+}
+
+// Exact Myers O(ND) diff on slices `[pre .. len - suf)`, returning coalesced EditHunks in full coords.
+// Uses compact triangular trace storage (d^2 entries instead of d*(2*max_d+1)), cutting RAM 8x-100x.
 priv fn diff_lines_hunks(
     base: Vec<str>,
     hbase: Vec<u64>,
@@ -102,7 +114,7 @@ priv fn diff_lines_hunks(
     let offset = max_d.to_i64()
     let v_len = (2u64 * max_d) + 1u64
     let v: Vec<i64> = Vec.filled(v_len, 0i64)
-    let trace: Vec<Vec<i64>> = Vec.with_capacity(max_d + 1u64)
+    let trace_flat: Vec<i64> = Vec.with_capacity(std.num.min((max_d + 1u64) * (max_d + 1u64), 4096u64))
 
     let found_d: Option<u64> = .None
     let n_i = n.to_i64()
@@ -110,7 +122,13 @@ priv fn diff_lines_hunks(
 
     for d in 0..=max_d {
         let d_i = d.to_i64()
-        trace.push(v.clone())
+        // Save ONLY active diagonals [-d..=d] BEFORE updating v for step d
+        let lo_idx = (offset - d_i).to_u64()
+        let hi_idx = (offset + d_i).to_u64()
+        for idx in lo_idx..=hi_idx {
+            trace_flat.push(v[idx])
+        }
+
         let k = -d_i
         while k <= d_i {
             let k_idx = (k + offset).to_u64()
@@ -152,21 +170,24 @@ priv fn diff_lines_hunks(
         },
     }
 
-    // Backtrack Myers trace to collect exact edit operations (0 = equal, 1 = delete, 2 = insert)
+    // Backtrack compact triangular Myers trace to collect exact edit operations (0=eq, 1=del, 2=ins)
     let ops_rev: Vec<u8> = []
     let x = n_i
     let y = m_i
     let step = final_d
     while step > 0u64 {
-        let snap = trace[step].clone()
         let d_i = step.to_i64()
+        let row_base = trace_base_idx(step)
         let k = x - y
-        let prev_k: i64 = if k == -d_i || (k != d_i && snap[(k - 1 + offset).to_u64()] < snap[(k + 1 + offset).to_u64()]) {
+        let prev_k: i64 = if k == -d_i
+            || (k != d_i
+                && trace_flat[row_base + (k - 1 + d_i).to_u64()] < trace_flat[row_base + (k + 1 + d_i).to_u64()])
+        {
             k + 1
         } else {
             k - 1
         }
-        let prev_x = snap[(prev_k + offset).to_u64()]
+        let prev_x = trace_flat[row_base + (prev_k + d_i).to_u64()]
         let prev_y = prev_x - prev_k
 
         while x > prev_x && y > prev_y {
@@ -287,6 +308,66 @@ priv fn first_diff_line(base_s: str, other_s: str) -> u64 {
     }
 }
 
+pub fn compute_base_diff(
+    base_lines: Vec<str>,
+    hbase: Vec<u64>,
+    target_text: str,
+) -> PrecomputedDiff {
+    let target_lines = target_text.lines()
+    let ht = hash_lines(target_lines)
+    let hunks = diff_lines_hunks(base_lines, hbase, target_lines, ht)
+    PrecomputedDiff {
+        lines: move target_lines,
+        hunks: move hunks,
+    }
+}
+
+pub fn merge3_from_precomputed(a: PrecomputedDiff, b: PrecomputedDiff) -> Merge3Result {
+    let conflicts: Vec<MergeConflictSpan> = []
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.hunks.len() && ib < b.hunks.len() {
+        let ea = a.hunks[ia]
+        let eb = b.hunks[ib]
+        if hunks_overlap_or_abut(ea, eb) {
+            if !hunk_replacement_equal(ea, a.lines, eb, b.lines) {
+                let b_lo = std.num.min(ea.base_start, eb.base_start) + 1u64
+                let b_hi = std.num.max(ea.base_end, eb.base_end)
+                let span_label = if b_hi <= b_lo {
+                    "line $b_lo"
+                } else {
+                    "lines $b_lo..$b_hi"
+                }
+                conflicts.push(MergeConflictSpan {
+                    line_a: ea.new_start + 1u64,
+                    line_b: eb.new_start + 1u64,
+                    base_start: b_lo,
+                    base_end: std.num.max(b_lo, b_hi),
+                    reason: "overlapping 3-way edit around base $span_label",
+                })
+            }
+            if ea.base_end < eb.base_end {
+                ia = ia + 1u64
+            } else if eb.base_end < ea.base_end {
+                ib = ib + 1u64
+            } else {
+                ia = ia + 1u64
+                ib = ib + 1u64
+            }
+        } else if ea.base_end < eb.base_start {
+            ia = ia + 1u64
+        } else {
+            ib = ib + 1u64
+        }
+    }
+
+    if conflicts.is_empty() {
+        Merge3Result { kind: MergeOutcomeKind.CleanAutoMerge, conflicts: [] }
+    } else {
+        Merge3Result { kind: MergeOutcomeKind.TextConflict, conflicts: move conflicts }
+    }
+}
+
 pub fn merge3_check(
     base_opt: Option<str>,
     a_opt: Option<str>,
@@ -319,57 +400,10 @@ pub fn merge3_check(
                         return Merge3Result { kind: MergeOutcomeKind.CleanAutoMerge, conflicts: [] }
                     }
                     let base_lines = base_text.lines()
-                    let lines_a = ta.lines()
-                    let lines_b = tb.lines()
                     let hb = hash_lines(base_lines)
-                    let ha = hash_lines(lines_a)
-                    let hbl = hash_lines(lines_b)
-
-                    let hunks_a = diff_lines_hunks(base_lines, hb, lines_a, ha)
-                    let hunks_b = diff_lines_hunks(base_lines, hb, lines_b, hbl)
-
-                    let conflicts: Vec<MergeConflictSpan> = []
-                    let ia: u64 = 0
-                    let ib: u64 = 0
-                    while ia < hunks_a.len() && ib < hunks_b.len() {
-                        let ea = hunks_a[ia]
-                        let eb = hunks_b[ib]
-                        if hunks_overlap_or_abut(ea, eb) {
-                            if !hunk_replacement_equal(ea, lines_a, eb, lines_b) {
-                                let b_lo = std.num.min(ea.base_start, eb.base_start) + 1u64
-                                let b_hi = std.num.max(ea.base_end, eb.base_end)
-                                let span_label = if b_hi <= b_lo {
-                                    "line $b_lo"
-                                } else {
-                                    "lines $b_lo..$b_hi"
-                                }
-                                conflicts.push(MergeConflictSpan {
-                                    line_a: ea.new_start + 1u64,
-                                    line_b: eb.new_start + 1u64,
-                                    base_start: b_lo,
-                                    base_end: std.num.max(b_lo, b_hi),
-                                    reason: "overlapping 3-way edit around base $span_label",
-                                })
-                            }
-                            if ea.base_end < eb.base_end {
-                                ia = ia + 1u64
-                            } else if eb.base_end < ea.base_end {
-                                ib = ib + 1u64
-                            } else {
-                                ia = ia + 1u64
-                                ib = ib + 1u64
-                            }
-                        } else if ea.base_end < eb.base_start {
-                            ia = ia + 1u64
-                        } else {
-                            ib = ib + 1u64
-                        }
-                    }
-
-                    if conflicts.is_empty() {
-                        return Merge3Result { kind: MergeOutcomeKind.CleanAutoMerge, conflicts: [] }
-                    }
-                    return Merge3Result { kind: MergeOutcomeKind.TextConflict, conflicts: move conflicts }
+                    let diff_a = compute_base_diff(base_lines, hb, ta)
+                    let diff_b = compute_base_diff(base_lines, hb, tb)
+                    return merge3_from_precomputed(diff_a, diff_b)
                 },
             }
         },

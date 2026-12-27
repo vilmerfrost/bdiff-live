@@ -493,3 +493,62 @@ test "torture_8_mcp_hammer_and_secret_fence" {
         assert(res.passed)
     }
 }
+
+test "torture_9_lockfile_contention_30_worktrees" {
+    provide { std.sys.Host, std.os.Libc } {
+        let res = run_torture_lockfile_contention_30_worktrees()
+        assert(res.passed)
+    }
+}
+
+test "lockfile_generated_and_oversized_skip_with_opt_in_flags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_skip_opts_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "uv.lock"), "version = 1\nname = \"base\"\n")?
+        write_file_str(std.path.join(repo, "bundle.min.js"), "var a=1;\n")?
+        let pad = std.bytes.Bytes.with_capacity(280000u64)
+        for i in 0..7000 {
+            pad.push_str("line_$i = 012345678901234567890123456789\n")
+        }
+        let big_base = pad.to_str() ?? ""
+        write_file_str(std.path.join(repo, "giant.txt"), big_base)?
+        commit_all(repo, "base with lockfile, min.js, and >256KB file")?
+
+        add_worktree(repo, wt_a, "lane/a")?
+        add_worktree(repo, wt_b, "lane/b")?
+
+        write_file_str(std.path.join(wt_a, "uv.lock"), "version = 1\nname = \"lane-a\"\n")?
+        write_file_str(std.path.join(wt_b, "uv.lock"), "version = 1\nname = \"lane-b\"\n")?
+
+        write_file_str(std.path.join(wt_a, "bundle.min.js"), "var a=2;\n")?
+        write_file_str(std.path.join(wt_b, "bundle.min.js"), "var a=3;\n")?
+
+        write_file_str(std.path.join(wt_a, "giant.txt"), "HEAD_A\n$big_base")?
+        write_file_str(std.path.join(wt_b, "giant.txt"), "HEAD_B\n$big_base")?
+
+        // Default scan: skips lockfiles, *.min.js, and >256 KB files from Myers 3-way diff,
+        // reporting lightweight LOCKFILE_CONTENTION + FILE_OVERLAP cleanly!
+        let def_rep = run_scan(repo, "main", true)?
+        assert(def_rep.stats.text_conflicts == 0u64)
+        assert(def_rep.stats.lockfile_contentions == 1u64)
+        assert(def_rep.stats.file_overlaps == 2u64)
+
+        // Opt-in scan: `--include-lockfiles --max-file-kb 512` runs real 3-way line diff on uv.lock & giant.txt!
+        let opt = ScanOptions {
+            max_file_bytes: 512u64 * 1024u64,
+            include_lockfiles: true,
+            max_merge3_pairs_per_file: 32u64,
+            max_total_merge3_pairs: 2048u64,
+        }
+        let opt_rep = run_scan_with_options(repo, "main", true, opt)?
+        assert(opt_rep.stats.lockfile_contentions == 0u64)
+        assert(opt_rep.stats.text_conflicts >= 2u64)
+    }
+}

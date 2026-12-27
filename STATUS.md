@@ -1,7 +1,7 @@
 # bdiff-live Status
 
-- **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 2 complete & verified** (`bdiff-live scan` + `bdiff-live watch` + `bdiff-live alerts` + `bdiff-live claim-check` + `bdiff-live train-order` + `bdiff-live mcp` + `bdiff-live torture-check`)
+- **Toolchain:** Blood `0.0.25`
+- **Status:** **Slice 2 + Scale/154-Worktree Hardening complete & verified** (`bdiff-live scan` + `bdiff-live watch` + `bdiff-live alerts` + `bdiff-live claim-check` + `bdiff-live train-order` + `bdiff-live mcp` + `bdiff-live torture-check` `9/9 PASS`)
 
 ## Milestones
 
@@ -13,6 +13,7 @@
 | **Slice 1:** `bdiff-live watch` + `bdiff-live alerts` live FSEvents/inotify daemon & sub-ms alert reader | Done | `pkg/watch` FSEvents/inotify, `~0.19 ms` incremental re-check, `12.0 MB` idle RSS across 16 worktrees, `~0.19 ms` alert query, 19/19 tests passing, `0` lint findings |
 | **Slice 2:** `bdiff-live claim-check` + `bdiff-live train-order` + `bdiff-live mcp` | Done | `~0.12 ms` (`116–122 µs`) file-claim heads-up, `bmerge plan --bdiff-json`-compatible ordering & preflight text conflicts with cycle-safe Kahn sort, thin offline stdio MCP server (4 tools, newline + `Content-Length` framing, `BDIFF_OFF=1`), 22/22 tests passing, `0` lint findings, `3/3` torture checks passing, release binary `~1.7 MB` |
 | **Round 2 Deep Adversarial Torture & Concurrency Stress Pass:** `bdiff-live torture-check --all` (`8/8 PASS`) | Done | Expanded torture suite from `3/3` -> `8/8 PASS` (`27/27` tests, `0` lint findings): 9-worktree high-churn `watch` with `23,000+` concurrent `alerts`/`claim-check` reads (`0` corrupt JSON, `0` ghost alerts), hostile 20 MB NUL blob + invalid UTF-8 + broken/loop symlinks (`13.9 MB` RSS), multi-language sneaky breaks (TS interface fields in template literals, Blood fn arity + struct fields, multi-line schema-qualified SQL `ALTER TABLE ... DROP COLUMN`, Python required keyword-only `*, req` vs defaulted `*, opt=1`), 8-lane complex `train-order` graph + `bmerge --bdiff-json` schema validation, and 300-req MCP JSON-RPC hammer (`38 µs` `alerts` p50, `120 µs` `claim_check` p50, `0` secret leaks) |
+| **154-Worktree Scale Hardening & Lockfile/Oversized Fast-Path:** `bdiff-live torture-check --all` (`9/9 PASS`) | Done | Eliminated real-world 154-worktree diverged-base hang (`>1m44s` & `>2.4 GB` RSS -> **`~4.6–5.0 s`** & **`~297 MB`** footprint across `270k+` file entries) and halved 157-worktree monorepo scan latency (`8.8 s` / `211 MB` -> **`4.2–4.6 s`** / **`105 MB`**): pure-object-DB `git diff-tree` deduplicated by head, content-addressed blob pool with chunked pipe-deadlock-free `cat-file --batch-check`/`--batch`, O(1) `LOCKFILE_CONTENTION` & `FILE_OVERLAP` skip for lockfiles / `*.min.js` / `*.map` / `>256 KB` files (`--max-file-kb`, `--include-lockfiles`), triangular Myers trace + precomputed O(V) variant hunk diffing + bounded pairwise merge3, cached coupling checks, streaming SIGPIPE-safe stdout, and Torture 9 (`30` worktrees × `536 KB` `package-lock.json` in **`83–119 ms`**); `29/29` tests, `0` lint findings |
 
 ## Slice 0 Architecture & Verification
 
@@ -31,7 +32,7 @@
   - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 20 unit, real multi-worktree git integration, and Round 1–2 adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, strict read-only verification, and all 8 torture suites.
 
-## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `8/8 PASS`
+## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `9/9 PASS`
 
 | Suite | Result | Verified Invariants |
 |---|---|---|
@@ -42,7 +43,15 @@
 | `torture_5_hostile_files_20mb_binary_symlinks` | PASS | `20 MB` minified/NUL-byte blob, invalid UTF-8 `.py`, broken symlink, and symlink directory loop skipped safely by both `scan` (`64 ms`) and live `watch` (`46 ms`) via `lstat` + `O_NOFOLLOW`; `0` crashes, `0` hangs, **`13.9 MB` RSS** (`<30 MB`) |
 | `torture_6_multi_language_sneaky_breaks` | PASS | Caught all 5 sneaky cross-lane breaks with `0` false positives: TS exported interface field (inside template literal), Blood `fn` arity + struct field removal, multi-line schema-qualified SQL `ALTER TABLE ... DROP COLUMN`, and Python required keyword-only `def f(x, y=1, *, req)` caught while defaulted `def g(x, *, opt=1)` stays `0` FP |
 | `torture_7_train_order_complex_graph_and_bmerge_compat` | PASS | 8-lane complex graph (3-lane producer->consumer chain + diamond dependency + 2-lane cycle + 3-way text conflict) terminates deterministically, emits valid `bmerge plan --bdiff-json` schema, orders all producers ahead of consumers, breaks cycle deterministically, and isolates all 3 conflicting lanes across separate safe batches |
-| `torture_8_mcp_hammer_and_secret_fence` | PASS | 300 rapid JSON-RPC 2.0 requests (valid `bdiff_scan`/`bdiff_alerts`/`bdiff_claim_check`/`bdiff_train_order`, malformed JSON, bad `Content-Length`, secret-fenced `.env`/`*.pem`/`id_rsa` args across all 4 tools, `BDIFF_OFF=1`); `0` crashes, `0` secret leaks, strict fail-open, **`38 µs` `alerts` p50** and **`120 µs` `claim_check` p50** (`<1 ms`) |
+| `torture_8_mcp_hammer_and_secret_fence` | PASS | 300 rapid JSON-RPC 2.0 requests (valid `bdiff_scan`/`bdiff_alerts`/`bdiff_claim_check`/`bdiff_train_order`, malformed JSON, bad `Content-Length`, secret-fenced `.env`/`*.pem`/`id_rsa` args across all 4 tools, `BDIFF_OFF=1`); `0` crashes, `0` secret leaks, strict fail-open, **`20 µs` `alerts` p50** and **`42 µs` `claim_check` p50** (`<1 ms`) |
+| `torture_9_lockfile_contention_30_worktrees` | PASS | 30 worktrees (mix of committed & dirty) all modifying a `536 KB` `package-lock.json` finish in **`83–119 ms`** (`<200 ms`) with `29` linear-topology `LOCKFILE_CONTENTION` alerts, `0` Myers `TEXT_CONFLICT` diffs, `0` hangs |
+
+### Scale & 154-Worktree Hardening Fixes Landed
+- **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree -r --no-commit-id` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.
+- **Chunked pipe-deadlock-free `cat-file --batch-check` + `--batch` (`worktrees.blood`):** Cap per-invocation stdin strictly below OS pipe buffers (`32 KB` << `64 KB`) so thousands of blob specs can never deadlock `write_all`, size-check before fetching (`>256 KB` skipped with zero payload read), and stream directly into `blobs` without double-copying.
+- **O(1) lockfile / generated / oversized skip (`worktrees.blood`, `contracts.blood`, `collide.blood`, `main.blood`):** Skip lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `Cargo.lock`, `poetry.lock`, `Gemfile.lock`, `composer.lock`, `package.lock`, `go.sum`, etc.), `*.min.js`/`*.min.css`/`*.map`, and files `>256 KB` from expensive 3-way line-diffing by default, emitting linear `O(W)` `LOCKFILE_CONTENTION` / `FILE_OVERLAP` alerts with zero disk/blob reads; add `--max-file-kb N` and `--include-lockfiles` opt-in CLI flags.
+- **Triangular Myers trace + O(V) precomputed variant hunks + bounded pairwise `merge3` (`merge3.blood`, `collide.blood`):** Store only `2d+1` active diagonals per step (8x–93x less Myers RAM), group owners by content variant so Myers runs once per distinct variant (`O(V)`) instead of `O(W^2)`, and bound pairwise `merge3` per file & total cleanly.
+- **Deduplicated contract extraction, zero-alloc token lookup & cached coupling (`contracts.blood`, `collide.blood`):** Skip test/fixture files before contract parsing, memoize contract diffs and `parse_incomplete` by SHA, deduplicate reference indexing by unique `(path, sha)`, reorder path coupling before full-text scans with `(file, owner, doc)` memoization, and stream stdout in 16 KB chunks for clean `SIGPIPE` / large-alert handling.
 
 ### Round 2 Hardening Fixes Landed
 - **`lstat` + `O_NOFOLLOW` hostile-file guard (`worktrees.blood`, `watch.blood`):** Check `lstat` kind and byte length before opening/allocating; read with `read_regular_bounded_nofollow`; full-buffer NUL check; never insert ghost `current_content: None` entries for binary/oversized/invalid-UTF-8/symlink files; prune cached descendants on directory deletion/rename.
@@ -55,7 +64,11 @@
 | Workload | Total Worktrees | Active Scanned | Clean Skipped | Changed Files Analyzed | Latency | Peak Footprint / Max RSS |
 |---|---:|---:|---:|---:|---:|---:|
 | Synthetic multi-lane repo (200 files) | 16 | 5 | 11 | 5 | `77 ms` | `1.5 MB` footprint / `8.4 MB` RSS |
-| Large real-world multi-worktree monorepo (read-only) | 144 | 62 | 82 | 709 (`30` secret-fenced skipped) | `4.1–12.5 s` (144-wt `git status` bound) | `~195 MB` RSS (across 62 active lanes / 709 files) |
+| Synthetic lockfile contention gauntlet (`536 KB` `package-lock.json`) | 31 | 30 | 1 | 30 | **`83–119 ms`** | `29` `LOCKFILE_CONTENTION` alerts, `0` Myers diffs |
+| Large real-world multi-worktree repo A (read-only, mixed dirty/ahead) | 157 | 65 | 92 | 717 | **`4.2–4.6 s`** (down from `8.3–8.8 s`) | **`105 MB`** footprint (down from `211 MB` RSS) |
+| Large real-world multi-worktree repo B (read-only, stale base `3,182` commits behind) | 154–155 | 154–155 | 0 | `270k–272k` | **`4.6–5.0 s`** (down from **hang `>1m44s`**) | **`297–323 MB`** footprint (down from `>2.4 GB` RSS) |
+
+*See [BENCHMARKS.md](BENCHMARKS.md) for the full breakdown.*
 
 ### Scan vs. pairwise `git merge-tree` (README chart)
 

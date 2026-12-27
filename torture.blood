@@ -1417,6 +1417,94 @@ pub fn run_torture_mcp_hammer_and_secret_fence() -> TortureCaseResult needs { st
     }
 }
 
+priv fn t_build_500kb_lockfile(variant_tag: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(532480u64)
+    buf.push_str("{\n  \"name\": \"torture-lockfile-bench\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n")
+    buf.push_str("    \"node_modules/contended-pkg\": { \"version\": \"1.0.$variant_tag\", \"integrity\": \"sha512-$variant_tag\" },\n")
+    for i in 0..3800 {
+        buf.push_str("    \"node_modules/dep-pkg-$i\": { \"version\": \"2.4.$i\", \"resolved\": \"https://registry.example.test/dep-pkg-$i/-/dep-pkg-$i-2.4.$i.tgz\" },\n")
+    }
+    buf.push_str("    \"node_modules/zz-tail\": { \"version\": \"1.0.0\" }\n  }\n}\n")
+    buf.to_str() ?? ""
+}
+
+// Torture 9: 30 worktrees all touching a 500+ KB package-lock.json finish in <200 ms with LOCKFILE_CONTENTION and 0 hangs
+pub fn run_torture_lockfile_contention_30_worktrees() -> TortureCaseResult needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = ""
+    let ok = false
+
+    let res: Option<u8> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_t9_lock30_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        t_init_repo(repo)?
+        let base_lock = t_build_500kb_lockfile("base0")
+        let lock_bytes = base_lock.len()
+        t_write(std.path.join(repo, "package-lock.json"), base_lock)?
+        t_write(std.path.join(repo, "app.py"), "def greet():\n    return 'ok'\n")?
+        t_commit(repo, "base with 500KB package-lock.json")?
+
+        // Create 30 worktrees, all modifying the 500+ KB package-lock.json (mix of dirty & committed)
+        let wt_paths: Vec<str> = Vec.with_capacity(30u64)
+        for idx in 1..=30 {
+            let wt = tmp.join("wt-lock-$idx")?
+            t_worktree(repo, wt, "lane/lock-$idx")?
+            let variant = t_build_500kb_lockfile("v$idx")
+            t_write(std.path.join(wt, "package-lock.json"), variant)?
+            if (idx % 2u64) == 0u64 {
+                t_commit(wt, "bump lockfile in lane $idx")?
+            }
+            wt_paths.push(move wt)
+        }
+
+        // Benchmark strictly `run_scan` across all 30 worktrees touching the 500+ KB lockfile!
+        let scan_t = std.time.Timer.start()
+        let report = run_scan(repo, "main", true)?
+        let scan_ms = scan_t.elapsed_ms()
+
+        let all_lockfile_alerts = for al in report.alerts {
+            if al.kind != "LOCKFILE_CONTENTION" || al.file_a != "package-lock.json" {
+                break false
+            }
+        } else {
+            true
+        }
+
+        let size_ok = lock_bytes >= 500000u64
+        let counts_ok = report.stats.active_worktrees == 30u64
+            && report.stats.lockfiles_skipped == 30u64
+            && report.stats.lockfile_contentions == 29u64
+            && report.stats.text_conflicts == 0u64
+            && report.alerts.len() == 29u64
+            && all_lockfile_alerts
+        let speed_ok = scan_ms < 200u64
+
+        if size_ok && counts_ok && speed_ok {
+            ok = true
+            detail = "30 worktrees touching ${lock_bytes / 1024u64} KB package-lock.json scanned in ${scan_ms} ms (<200 ms); ${report.stats.lockfile_contentions} LOCKFILE_CONTENTION alerts, 0 TEXT_CONFLICT, 0 hangs"
+        } else {
+            detail = "size=${lock_bytes}B active=${report.stats.active_worktrees} lock_skipped=${report.stats.lockfiles_skipped} lock_alerts=${report.stats.lockfile_contentions} text_conflicts=${report.stats.text_conflicts} scan_ms=$scan_ms"
+        }
+        0u8
+    }
+
+    if res.is_none() && detail.is_empty() {
+        detail = "failed during 30-worktree lockfile contention torture check"
+    }
+
+    TortureCaseResult {
+        id: "torture_9_lockfile_contention_30_worktrees",
+        name: "30 worktrees x 500 KB package-lock.json (<200 ms, LOCKFILE_CONTENTION, 0 hangs)",
+        passed: ok,
+        elapsed_ms: timer.elapsed_ms(),
+        detail: move detail,
+    }
+}
+
 pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let total_timer = std.time.Timer.start()
     let c1 = run_torture_merge_base_math()
@@ -1427,6 +1515,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c6 = run_torture_multi_language_sneaky_breaks()
     let c7 = run_torture_train_order_complex_graph()
     let c8 = run_torture_mcp_hammer_and_secret_fence()
+    let c9 = run_torture_lockfile_contention_30_worktrees()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1435,11 +1524,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c6.passed
         && c7.passed
         && c8.passed
+        && c9.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9],
     }
 }
 

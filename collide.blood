@@ -31,11 +31,15 @@ pub struct ScanStats {
     pub clean_skipped: u64,
     pub prunable_skipped: u64,
     pub secret_files_skipped: u64,
+    pub lockfiles_skipped: u64,
+    pub oversized_files_skipped: u64,
     pub parse_incomplete_files: u64,
     pub files_analyzed: u64,
     pub shared_file_pairs: u64,
     pub clean_auto_merges: u64,
     pub text_conflicts: u64,
+    pub lockfile_contentions: u64,
+    pub file_overlaps: u64,
     pub signature_breaks: u64,
     pub flag_export_breaks: u64,
     pub schema_breaks: u64,
@@ -72,11 +76,12 @@ pub struct LaneContracts {
     pub manifest_by_file: Map<str, Vec<ManifestKeyChange>>,
 }
 
-@derive(Copy)
 pub struct CollisionCounts {
     pub shared_file_pairs: u64,
     pub clean_auto_merges: u64,
     pub text_conflicts: u64,
+    pub lockfile_contentions: u64,
+    pub file_overlaps: u64,
     pub signature_breaks: u64,
     pub flag_export_breaks: u64,
     pub schema_breaks: u64,
@@ -172,10 +177,10 @@ priv fn top_dir_of_path(path: str) -> str {
     ""
 }
 
-priv fn files_are_coupled(ch: ContractChange, fb: ChangedFile, is_flag: bool) -> bool {
+priv fn files_are_coupled_text(ch: ContractChange, fb_path: str, fb_content: Option<str>, is_flag: bool) -> bool {
     let dir_a = dir_of_path(ch.file)
-    let dir_b = dir_of_path(fb.path)
-    // Same directory (including repo root) -> always coupled
+    let dir_b = dir_of_path(fb_path)
+    // Same directory (including repo root) -> check cheap rules before scanning content
     if dir_a == dir_b {
         if is_flag {
             return !is_generic_flag(ch.name)
@@ -184,37 +189,130 @@ priv fn files_are_coupled(ch: ContractChange, fb: ChangedFile, is_flag: bool) ->
             return true
         }
         if !ch.owner.is_empty() {
-            if fb.current_content is .Some(cb) {
+            if fb_content is .Some(cb) {
                 return cb.contains(ch.owner)
             }
         }
         return false
     }
-    // File B explicitly mentions File A's module stem (import / module ref)
+    // Same top-level package dir AND non-generic specific symbol/flag (O(1) path check BEFORE full-text scan!)
+    let top_a = top_dir_of_path(ch.file)
+    let top_b = top_dir_of_path(fb_path)
+    if !top_a.is_empty() && top_a == top_b {
+        if is_flag {
+            if !is_generic_flag(ch.name) {
+                return true
+            }
+        } else if ch.name.len() >= 6u64 && !is_generic_symbol(ch.name) {
+            return true
+        }
+    }
+    // Only scan File B text if path heuristics didn't already match
     let stem_a = stem_of_path(ch.file)
-    if fb.current_content is .Some(cb) {
+    if fb_content is .Some(cb) {
         if stem_a.len() >= 3u64 && cb.contains(stem_a) {
             return true
         }
-        // File B explicitly mentions the owning struct/class/table name
         if ch.owner.len() >= 3u64 && !is_generic_symbol(ch.owner) && cb.contains(ch.owner) {
             return true
         }
     }
-    // Same top-level package dir AND non-generic specific symbol/flag
-    let top_a = top_dir_of_path(ch.file)
-    let top_b = top_dir_of_path(fb.path)
-    if !top_a.is_empty() && top_a == top_b {
+    false
+}
+
+priv fn files_are_coupled_cached(
+    ch: ContractChange,
+    did: u64,
+    fb_path: str,
+    fb_sha: str,
+    fb_inline: Option<str>,
+    blobs: Map<str, str>,
+    is_flag: bool,
+    mut coupled_cache: Map<str, bool>,
+) -> bool {
+    let dir_a = dir_of_path(ch.file)
+    let dir_b = dir_of_path(fb_path)
+    if dir_a == dir_b {
         if is_flag {
             return !is_generic_flag(ch.name)
         }
-        return ch.name.len() >= 6u64 && !is_generic_symbol(ch.name)
+        if !is_generic_symbol(ch.name) {
+            return true
+        }
+        if ch.owner.is_empty() {
+            return false
+        }
+    } else {
+        let top_a = top_dir_of_path(ch.file)
+        let top_b = top_dir_of_path(fb_path)
+        if !top_a.is_empty() && top_a == top_b {
+            if is_flag {
+                if !is_generic_flag(ch.name) {
+                    return true
+                }
+            } else if ch.name.len() >= 6u64 && !is_generic_symbol(ch.name) {
+                return true
+            }
+        }
     }
-    false
+
+    let ckey = "${ch.file}:${ch.owner}:$did"
+    if coupled_cache.lookup(ckey) is .Some(ans) {
+        return ans
+    }
+
+    let ans = if dir_a == dir_b {
+        // Only reached when generic symbol + non-empty owner
+        if fb_inline is .Some(cb) {
+            cb.contains(ch.owner)
+        } else if !fb_sha.is_empty() {
+            match blobs.get_view(fb_sha) {
+                .Some(cb) => cb.contains(ch.owner),
+                .None => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        let stem_a = stem_of_path(ch.file)
+        let check_stem = stem_a.len() >= 3u64
+        let check_owner = ch.owner.len() >= 3u64 && !is_generic_symbol(ch.owner)
+        if !check_stem && !check_owner {
+            false
+        } else if fb_inline is .Some(cb) {
+            (check_stem && cb.contains(stem_a)) || (check_owner && cb.contains(ch.owner))
+        } else if !fb_sha.is_empty() {
+            match blobs.get_view(fb_sha) {
+                .Some(cb) => (check_stem && cb.contains(stem_a)) || (check_owner && cb.contains(ch.owner)),
+                .None => false,
+            }
+        } else {
+            false
+        }
+    }
+    coupled_cache.insert(move ckey, ans)
+    ans
+}
+
+priv fn files_are_coupled(ch: ContractChange, fb: ChangedFile, is_flag: bool) -> bool {
+    files_are_coupled_text(ch, fb.path, fb.current_content, is_flag)
 }
 
 // Strip inline line comment (respecting string literals) based on file language
 priv fn strip_line_comment(line: str, lang: Lang) -> str {
+    // Fast path: 90%+ of lines have no comment delimiter at all!
+    match lang {
+        .Python | .Toml => {
+            if !line.contains("#") { return line.clone() }
+        },
+        .Blood | .TypeScript => {
+            if !line.contains("//") { return line.clone() }
+        },
+        .Sql => {
+            if !line.contains("--") { return line.clone() }
+        },
+        _ => return line.clone(),
+    }
     let n = line.len()
     let quote: u8 = 0u8
     let esc = false
@@ -575,9 +673,8 @@ priv fn index_file_references(
                     while j < n && (is_ident_char(code.byte(j)) || code.byte(j) == 45u8) {
                         j = j + 1u64
                     }
-                    let flag_tok = code[i..j].clone()
-                    if targets.flags.contains(flag_tok) {
-                        push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, flag_tok, IndexedRef {
+                    if targets.flags.contains(code[i..j]) {
+                        push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, code[i..j].clone(), IndexedRef {
                             wt_idx,
                             file_idx,
                             line: line_no,
@@ -596,13 +693,12 @@ priv fn index_file_references(
                     while j < n && is_ident_char(code.byte(j)) {
                         j = j + 1u64
                     }
-                    let tok = code[i..j].clone()
-                    if targets.fields.contains(tok) {
+                    if targets.fields.contains(code[i..j]) {
                         let exact_quoted = (i > 0u64 && code.byte(i - 1u64) == quote)
                             && (j < n && code.byte(j) == quote)
                         let tmpl_dot = quote == 96u8 && i > 0u64 && code.byte(i - 1u64) == 46u8
                         if exact_quoted || tmpl_dot || looks_sql {
-                            push_indexed_ref(mut idx.field_keys, mut idx.field_buckets, tok, IndexedRef {
+                            push_indexed_ref(mut idx.field_keys, mut idx.field_buckets, code[i..j].clone(), IndexedRef {
                                 wt_idx,
                                 file_idx,
                                 line: line_no,
@@ -627,15 +723,14 @@ priv fn index_file_references(
                 continue
             }
 
-            // Unquoted `--flag` (e.g. shell scripts / markdown / CLI lines)
+            // Unquoted `--flag` (e.g. shell scripts / CLI lines)
             if want_flags && b == 45u8 && i + 2u64 < n && code.byte(i + 1u64) == 45u8 && is_ident_start(code.byte(i + 2u64)) {
                 let j = i + 2u64
                 while j < n && (is_ident_char(code.byte(j)) || code.byte(j) == 45u8) {
                     j = j + 1u64
                 }
-                let flag_tok = code[i..j].clone()
-                if targets.flags.contains(flag_tok) {
-                    push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, flag_tok, IndexedRef {
+                if targets.flags.contains(code[i..j]) {
+                    push_indexed_ref(mut idx.flag_keys, mut idx.flag_buckets, code[i..j].clone(), IndexedRef {
                         wt_idx,
                         file_idx,
                         line: line_no,
@@ -656,6 +751,13 @@ priv fn index_file_references(
                 let j = i + 1u64
                 while j < n && is_ident_char(code.byte(j)) {
                     j = j + 1u64
+                }
+                let hit_func = want_funcs && targets.funcs.contains(code[start..j])
+                let hit_exp = want_exports && !is_exp_def && targets.exports.contains(code[start..j])
+                let hit_field = want_fields && targets.fields.contains(code[start..j])
+                if !hit_func && !hit_exp && !hit_field {
+                    i = j
+                    continue
                 }
                 let tok = code[start..j].clone()
                 let preceded_by_dot = start > 0u64 && code.byte(start - 1u64) == 46u8
@@ -738,6 +840,36 @@ priv fn index_file_references(
     }
 }
 
+priv const MAX_PAIR_MB_SPAWNS: u64 = 256
+priv const MAX_PRECOMPUTED_VARIANTS_PER_FILE: u64 = 8
+priv const MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE: u64 = 128
+priv const MAX_ALERTS_PER_CONTRACT_CHANGE: u64 = 32
+priv const MAX_TOTAL_SEMANTIC_ALERTS: u64 = 10000
+
+priv fn cf_variant_key(cf: ChangedFile, wi: u64, fi: u64) -> str {
+    if !cf.current_sha.is_empty() {
+        return cf.current_sha.clone()
+    }
+    if cf.kind is .Deleted {
+        return "<deleted>"
+    }
+    match cf.current_content {
+        .Some(t) => {
+            let h = std.hash.fnv1a(std.bytes.of_str(t).view_of())
+            "h:$h:${t.len()}"
+        },
+        .None => "wt:$wi:$fi",
+    }
+}
+
+priv fn variant_lane_suffix(count: u64) -> str {
+    if count <= 1u64 {
+        ""
+    } else {
+        " (+${count - 1u64} identical)"
+    }
+}
+
 pub fn analyze_precomputed_collisions(
     repo_path: str,
     active: Vec<WorktreeInfo>,
@@ -746,8 +878,36 @@ pub fn analyze_precomputed_collisions(
     mut pair_mb_cache: Map<str, str>,
     mut pair_blob_cache: Map<str, str>,
 ) -> (Vec<CollisionAlert>, CollisionCounts) needs { std.sys.Process } {
+    let empty_blobs: Map<str, str> = Map.new()
+    analyze_precomputed_collisions_with_blobs(
+        repo_path,
+        active,
+        lane_contracts,
+        incomplete_file_keys,
+        empty_blobs,
+        default_scan_options(),
+        mut pair_mb_cache,
+        mut pair_blob_cache,
+    )
+}
+
+pub fn analyze_precomputed_collisions_with_blobs(
+    repo_path: str,
+    active: Vec<WorktreeInfo>,
+    lane_contracts: Vec<LaneContracts>,
+    incomplete_file_keys: Set<str>,
+    blobs: Map<str, str>,
+    opts: ScanOptions,
+    mut pair_mb_cache: Map<str, str>,
+    mut pair_blob_cache: Map<str, str>,
+) -> (Vec<CollisionAlert>, CollisionCounts) needs { std.sys.Process } {
     let n_active = active.len()
-    let file_owners: Map<str, Vec<(u64, u64)>> = Map.new()
+
+    // Bucket-indexed O(total_files) file_owners construction (zero O(W^2) vector copying!)
+    let owner_keys: Map<str, u64> = Map.new()
+    let owner_paths: Vec<str> = []
+    let owner_buckets: Vec<Vec<(u64, u64)>> = []
+
     let targets = TargetSets {
         funcs: Set.new(),
         flags: Set.new(),
@@ -759,16 +919,17 @@ pub fn analyze_precomputed_collisions(
         let n_files = active[wi].files.len()
         for fi in 0..n_files {
             let fpath = active[wi].files[fi].path.clone()
-            let owners_vec: Vec<(u64, u64)> = match file_owners.get_view(fpath) {
-                .Some(v) => {
-                    let copy_v: Vec<(u64, u64)> = Vec.with_capacity(v.len() + 1u64)
-                    for p in v.view_of() { copy_v.push(p) }
-                    copy_v
+            match owner_keys.get_view(fpath) {
+                .Some(bi) => {
+                    owner_buckets[bi].push((wi, fi))
                 },
-                .None => [],
+                .None => {
+                    let bi = owner_buckets.len()
+                    owner_keys.insert(fpath.clone(), bi)
+                    owner_paths.push(move fpath)
+                    owner_buckets.push([(wi, fi)])
+                },
             }
-            owners_vec.push((wi, fi))
-            file_owners.insert(move fpath, move owners_vec)
         }
         for c in lane_contracts[wi].changes {
             match c.kind {
@@ -793,35 +954,57 @@ pub fn analyze_precomputed_collisions(
     let shared_file_pairs: u64 = 0
     let clean_auto_merges: u64 = 0
     let text_conflicts: u64 = 0
+    let lockfile_contentions: u64 = 0
+    let file_overlaps: u64 = 0
     let signature_breaks: u64 = 0
     let flag_export_breaks: u64 = 0
     let schema_breaks: u64 = 0
     let manifest_contentions: u64 = 0
 
-    // Pre-batch pair merge-bases ONLY for uncached shared-file worktree pairs whose merge_bases differ
+    // Pre-batch pair merge-bases ONLY for uncached non-skipped shared-file pairs whose merge_bases differ
+    // (capped at MAX_PAIR_MB_SPAWNS so huge diverged repos never spawn thousands of git merge-base calls)
     let pair_mb_keys: Vec<(str, str)> = []
     let pair_mb_seen: Set<str> = Set.new()
-    let shared_paths = file_owners.keys_view()
 
-    for sp in shared_paths {
-        if file_owners.get_view(sp) is .Some(v) {
-            if v.len() < 2u64 {
-                continue
+    for bi in 0..owner_buckets.len() {
+        if pair_mb_keys.len() >= MAX_PAIR_MB_SPAWNS {
+            break
+        }
+        if owner_buckets[bi].len() < 2u64 {
+            continue
+        }
+        // Check if file is skipped (lockfile/generated/oversized) -> O(1) skip, no merge-base needed
+        let first_o = owner_buckets[bi][0]
+        if !(active[first_o.0].files[first_o.1].skip_kind is .None) {
+            continue
+        }
+        // Group by (merge_base, head_sha) so we don't repeat identical head pairs
+        let rep_heads: Vec<(str, str)> = []
+        let rep_seen: Set<str> = Set.new()
+        for o in owner_buckets[bi] {
+            let wi = o.0
+            let hk = "${active[wi].merge_base}:${active[wi].head_sha}"
+            if !rep_seen.contains(hk) {
+                rep_seen.insert(move hk)
+                rep_heads.push((active[wi].merge_base.clone(), active[wi].head_sha.clone()))
             }
-            let owners = v.view_of()
-            for oi in 0..owners.len() {
-                for oj in (oi + 1u64)..owners.len() {
-                    let wi = owners[oi].0
-                    let wj = owners[oj].0
-                    if active[wi].merge_base != active[wj].merge_base {
-                        let ha = active[wi].head_sha.clone()
-                        let hb = active[wj].head_sha.clone()
-                        if !ha.is_empty() && !hb.is_empty() {
-                            let pk = "$ha:$hb"
-                            if !pair_mb_cache.contains(pk) && !pair_mb_seen.contains(pk) {
-                                pair_mb_seen.insert(move pk)
-                                pair_mb_keys.push((move ha, move hb))
-                            }
+        }
+        for ri in 0..rep_heads.len() {
+            if pair_mb_keys.len() >= MAX_PAIR_MB_SPAWNS {
+                break
+            }
+            for rj in (ri + 1u64)..rep_heads.len() {
+                if pair_mb_keys.len() >= MAX_PAIR_MB_SPAWNS {
+                    break
+                }
+                if rep_heads[ri].0 != rep_heads[rj].0 {
+                    let ha = rep_heads[ri].1.clone()
+                    let hb = rep_heads[rj].1.clone()
+                    if !ha.is_empty() && !hb.is_empty() {
+                        let pk = "$ha:$hb"
+                        if !pair_mb_cache.contains(pk) && !pair_mb_seen.contains(pk) {
+                            pair_mb_seen.insert(move pk)
+                            pair_mb_keys.push((move ha, move hb))
                         }
                     }
                 }
@@ -845,25 +1028,29 @@ pub fn analyze_precomputed_collisions(
         }
     }
 
-    // Batch fetch any uncached pair-base blobs in ONE single `git cat-file --batch` call!
-    let pair_blob_reqs: Vec<(str, str)> = []
+    // Batch fetch uncached pair-base blobs via chunked deadlock-free `git cat-file --batch`
+    let pair_blob_specs: Vec<str> = []
+    let pair_blob_seen: Set<str> = Set.new()
     if !pair_mb_cache.is_empty() {
-        for sp in shared_paths {
-            if file_owners.get_view(sp) is .Some(v) {
-                if v.len() < 2u64 { continue }
-                let owners = v.view_of()
-                for oi in 0..owners.len() {
-                    for oj in (oi + 1u64)..owners.len() {
-                        let wi = owners[oi].0
-                        let wj = owners[oj].0
-                        if active[wi].merge_base != active[wj].merge_base {
-                            let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
-                            if pair_mb_cache.get_view(pk) is .Some(pmb) {
-                                let pmb_s = pmb.to_owned()
-                                let bspec = "$pmb_s:$sp"
-                                if !pair_blob_cache.contains(bspec) {
-                                    pair_blob_reqs.push((move pmb_s, sp.clone()))
-                                }
+        for bi in 0..owner_buckets.len() {
+            if owner_buckets[bi].len() < 2u64 { continue }
+            let sp = owner_paths[bi].clone()
+            let first_o = owner_buckets[bi][0]
+            if !(active[first_o.0].files[first_o.1].skip_kind is .None) {
+                continue
+            }
+            let n_o = std.num.min(owner_buckets[bi].len(), 32u64)
+            for oi in 0..n_o {
+                for oj in (oi + 1u64)..n_o {
+                    let wi = owner_buckets[bi][oi].0
+                    let wj = owner_buckets[bi][oj].0
+                    if active[wi].merge_base != active[wj].merge_base {
+                        let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
+                        if pair_mb_cache.get_view(pk) is .Some(pmb) {
+                            let bspec = "${pmb.to_owned()}:$sp"
+                            if !pair_blob_cache.contains(bspec) && !pair_blob_seen.contains(bspec) {
+                                pair_blob_seen.insert(bspec.clone())
+                                pair_blob_specs.push(move bspec)
                             }
                         }
                     }
@@ -871,8 +1058,8 @@ pub fn analyze_precomputed_collisions(
             }
         }
     }
-    if !pair_blob_reqs.is_empty() {
-        let fetched_blobs = fetch_git_blobs_batch(repo_path, pair_blob_reqs)
+    if !pair_blob_specs.is_empty() {
+        let fetched_blobs = fetch_git_blobs_specs_batch(repo_path, pair_blob_specs, opts.max_file_bytes)
         for bk in fetched_blobs.keys_view() {
             if fetched_blobs.get_view(bk) is .Some(txt) {
                 pair_blob_cache.insert(bk.clone(), txt.to_owned())
@@ -880,85 +1067,491 @@ pub fn analyze_precomputed_collisions(
         }
     }
 
-    // Detector 1 (3-way merge conflict) & Detector 5 (shared manifest contention):
-    for sp in shared_paths {
-        let owners_list: Vec<(u64, u64)> = match file_owners.get_view(sp) {
-            .Some(v) => {
-                if v.len() < 2u64 { continue }
-                let tmp: Vec<(u64, u64)> = Vec.with_capacity(v.len())
-                for p in v.view_of() { tmp.push(p) }
-                tmp
-            },
-            .None => continue,
+    // Detector 1 (variant-grouped bounded 3-way merge / O(1) lockfile & oversized overlap) & Detector 5 (manifest):
+    let total_merge3_pairs: u64 = 0u64
+
+    for bi in 0..owner_buckets.len() {
+        let n_owners = owner_buckets[bi].len()
+        if n_owners < 2u64 {
+            continue
         }
-        for oi in 0..owners_list.len() {
-            for oj in (oi + 1u64)..owners_list.len() {
-                let wi = owners_list[oi].0
-                let fi = owners_list[oi].1
-                let wj = owners_list[oj].0
-                let fj = owners_list[oj].1
-                shared_file_pairs = shared_file_pairs + 1u64
+        let sp = owner_paths[bi].clone()
 
-                let lane_a = active[wi].lane_name.clone()
-                let lane_b = active[wj].lane_name.clone()
-                let path_a = active[wi].files[fi].path.clone()
-                let path_b = active[wj].files[fj].path.clone()
-
-                let common_base: Option<str> = if active[wi].merge_base == active[wj].merge_base {
-                    active[wi].files[fi].base_content.clone()
-                } else {
-                    let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
-                    match pair_mb_cache.get_view(pk) {
-                        .Some(pmb) => {
-                            let bspec = "${pmb.to_owned()}:$path_a"
-                            match pair_blob_cache.get_view(bspec) {
-                                .Some(txt) => .Some(txt.to_owned()),
-                                .None => active[wi].files[fi].base_content.clone(),
-                            }
-                        },
-                        .None => active[wi].files[fi].base_content.clone(),
+        // Check whether this shared file is skipped from expensive 3-way line diffing
+        let dom_skip = FileSkipKind.None
+        for oi in 0..n_owners {
+            let o = owner_buckets[bi][oi]
+            let sk = active[o.0].files[o.1].skip_kind
+            match sk {
+                .Lockfile => {
+                    dom_skip = FileSkipKind.Lockfile
+                    break
+                },
+                .Oversized => {
+                    if !(dom_skip is .Lockfile) {
+                        dom_skip = FileSkipKind.Oversized
                     }
-                }
+                },
+                .Generated => {
+                    if dom_skip is .None {
+                        dom_skip = FileSkipKind.Generated
+                    }
+                },
+                .None => (),
+            }
+        }
 
-                // Detector 1: 3-way merge conflict check
-                let mres = merge3_check(
-                    common_base,
-                    active[wi].files[fi].current_content,
-                    active[wj].files[fj].current_content,
-                )
-                match mres.kind {
-                    .CleanAutoMerge => {
-                        clean_auto_merges = clean_auto_merges + 1u64
-                    },
-                    .TextConflict => {
-                        for span in mres.conflicts {
-                            let dedup = "merge3:$lane_a:$path_a:${span.line_a}:$lane_b:$path_b:${span.line_b}"
-                            if !seen_alert_keys.contains(dedup) {
-                                seen_alert_keys.insert(move dedup)
-                                text_conflicts = text_conflicts + 1u64
-                                alerts.push(CollisionAlert {
-                                    kind: "TEXT_CONFLICT",
-                                    detector: "merge3",
-                                    severity: "error",
-                                    lane_a: lane_a.clone(),
-                                    file_a: path_a.clone(),
-                                    line_a: span.line_a,
-                                    change_a: span.reason.clone(),
-                                    lane_b: lane_b.clone(),
-                                    file_b: path_b.clone(),
-                                    line_b: span.line_b,
-                                    reference_b: "conflicting edit in $path_b:${span.line_b}",
-                                    summary: "3-way merge conflict on $path_a: $lane_a:${span.line_a} vs $lane_b:${span.line_b} (${span.reason})",
-                                })
-                            }
+        // Group owners by content variant key in O(n_owners)
+        let var_map: Map<str, u64> = Map.new()
+        let var_keys: Vec<str> = []
+        let var_members: Vec<Vec<(u64, u64)>> = []
+        let any_dirty = false
+
+        for oi in 0..n_owners {
+            let o = owner_buckets[bi][oi]
+            let wi = o.0
+            let fi = o.1
+            if active[wi].files[fi].is_dirty {
+                any_dirty = true
+            }
+            let vk = cf_variant_key(active[wi].files[fi], wi, fi)
+            match var_map.get_view(vk) {
+                .Some(vi) => {
+                    var_members[vi].push((wi, fi))
+                },
+                .None => {
+                    let vi = var_members.len()
+                    var_map.insert(vk.clone(), vi)
+                    var_keys.push(move vk)
+                    var_members.push([(wi, fi)])
+                },
+            }
+        }
+
+        // Fast O(1) lightweight reporting for skipped lockfiles / oversized / generated files!
+        if !(dom_skip is .None) {
+            if var_members.len() < 2u64 && !any_dirty {
+                // Every worktree holds the exact same committed blob SHA -> zero contention!
+                let pair_cnt = (n_owners * (n_owners - 1u64)) / 2u64
+                shared_file_pairs = shared_file_pairs + pair_cnt
+                clean_auto_merges = clean_auto_merges + pair_cnt
+                continue
+            }
+            let p0 = owner_buckets[bi][0]
+            let w0 = p0.0
+            let f0 = p0.1
+            let lane_a = active[w0].lane_name.clone()
+            let key_0 = cf_variant_key(active[w0].files[f0], w0, f0)
+            let emitted: u64 = 0u64
+
+            for oi in 1..n_owners {
+                if emitted >= MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE {
+                    break
+                }
+                let ok = owner_buckets[bi][oi]
+                let wk = ok.0
+                let fk = ok.1
+                let key_k = cf_variant_key(active[wk].files[fk], wk, fk)
+                if key_k == key_0 && !active[wk].files[fk].is_dirty && !active[w0].files[f0].is_dirty {
+                    continue
+                }
+                let lane_b = active[wk].lane_name.clone()
+                shared_file_pairs = shared_file_pairs + 1u64
+                match dom_skip {
+                    .Lockfile => {
+                        let dedup = "lockfile:$lane_a:$sp:$lane_b"
+                        if !seen_alert_keys.contains(dedup) {
+                            seen_alert_keys.insert(move dedup)
+                            lockfile_contentions = lockfile_contentions + 1u64
+                            emitted = emitted + 1u64
+                            alerts.push(CollisionAlert {
+                                kind: "LOCKFILE_CONTENTION",
+                                detector: "lockfile",
+                                severity: "warning",
+                                lane_a: lane_a.clone(),
+                                file_a: sp.clone(),
+                                line_a: 1u64,
+                                change_a: "lockfile modified across $n_owners worktrees (3-way line diff skipped; pass --include-lockfiles to diff)",
+                                lane_b: lane_b.clone(),
+                                file_b: sp.clone(),
+                                line_b: 1u64,
+                                reference_b: "concurrent lockfile modification in $sp",
+                                summary: "Lockfile contention on $sp: $lane_a vs $lane_b ($n_owners worktrees touching lockfile; 3-way line diff skipped)",
+                            })
                         }
                     },
+                    .Oversized | .Generated => {
+                        let reason_label = if dom_skip is .Oversized {
+                            "file exceeds ${opts.max_file_bytes / 1024u64} KB diff limit (pass --max-file-kb to raise)"
+                        } else {
+                            "generated/minified asset skipped from 3-way line diff"
+                        }
+                        let dedup = "overlap:$lane_a:$sp:$lane_b"
+                        if !seen_alert_keys.contains(dedup) {
+                            seen_alert_keys.insert(move dedup)
+                            file_overlaps = file_overlaps + 1u64
+                            emitted = emitted + 1u64
+                            alerts.push(CollisionAlert {
+                                kind: "FILE_OVERLAP",
+                                detector: "file_overlap",
+                                severity: "warning",
+                                lane_a: lane_a.clone(),
+                                file_a: sp.clone(),
+                                line_a: 1u64,
+                                change_a: "$reason_label ($n_owners worktrees)",
+                                lane_b: lane_b.clone(),
+                                file_b: sp.clone(),
+                                line_b: 1u64,
+                                reference_b: "concurrent modification in $sp",
+                                summary: "File overlap on $sp: $lane_a vs $lane_b ($reason_label)",
+                            })
+                        }
+                    },
+                    .None => (),
                 }
+            }
+            continue
+        }
 
-                // Detector 5: Shared manifest/config key contention
-                if is_manifest_file(path_a) {
-                    if lane_contracts[wi].manifest_by_file.get_view(path_a) is .Some(ma_v) {
-                        if lane_contracts[wj].manifest_by_file.get_view(path_b) is .Some(mb_v) {
+        // Fast path: all worktrees touching `sp` have the EXACT SAME content variant!
+        let n_vars = var_members.len()
+        if n_vars < 2u64 {
+            let pair_cnt = (n_owners * (n_owners - 1u64)) / 2u64
+            shared_file_pairs = shared_file_pairs + pair_cnt
+            clean_auto_merges = clean_auto_merges + pair_cnt
+            continue
+        }
+
+        // Check if all variant representatives share the same merge_base
+        let first_rep = var_members[0][0]
+        let shared_mb = active[first_rep.0].merge_base.clone()
+        let all_same_mb = for vi in 1..n_vars {
+            let rep = var_members[vi][0]
+            if active[rep.0].merge_base != shared_mb {
+                break false
+            }
+        } else {
+            true
+        }
+
+        let eff_max_pairs_per_file = if n_active > 32u64 {
+            std.num.min(opts.max_merge3_pairs_per_file, 8u64)
+        } else {
+            opts.max_merge3_pairs_per_file
+        }
+        let eff_max_total_pairs = if n_active > 32u64 {
+            std.num.min(opts.max_total_merge3_pairs, 512u64)
+        } else {
+            opts.max_total_merge3_pairs
+        }
+        let max_vars = if n_active > 32u64 { 3u64 } else { MAX_PRECOMPUTED_VARIANTS_PER_FILE }
+        let n_diff_vars = std.num.min(n_vars, max_vars)
+        let file_pairs_checked: u64 = 0u64
+        let file_budget_hit = total_merge3_pairs >= eff_max_total_pairs
+
+        if !file_budget_hit && all_same_mb {
+            let common_base = resolve_blob_content(
+                blobs,
+                active[first_rep.0].files[first_rep.1].base_sha,
+                active[first_rep.0].files[first_rep.1].base_content,
+            )
+            let base_was_missing = !active[first_rep.0].files[first_rep.1].base_sha.is_empty() && common_base.is_none()
+            if base_was_missing {
+                file_budget_hit = true
+            }
+            match move common_base {
+                .Some(base_text) => {
+                    let base_lines = base_text.lines()
+                    let hbase = hash_lines(base_lines)
+
+                    // Precompute Myers hunks ONCE per distinct variant (O(V) instead of O(V^2)!)
+                    let var_texts: Vec<Option<str>> = Vec.with_capacity(n_diff_vars)
+                    let var_diffs: Vec<Option<PrecomputedDiff>> = Vec.with_capacity(n_diff_vars)
+                    let var_avail: Vec<bool> = Vec.with_capacity(n_diff_vars)
+                    for vi in 0..n_diff_vars {
+                        let rep = var_members[vi][0]
+                        let is_del = active[rep.0].files[rep.1].kind is .Deleted
+                        let t_opt = resolve_blob_content(
+                            blobs,
+                            active[rep.0].files[rep.1].current_sha,
+                            active[rep.0].files[rep.1].current_content,
+                        )
+                        match t_opt {
+                            .Some(txt) => {
+                                var_avail.push(true)
+                                if txt == base_text {
+                                    var_texts.push(.Some(move txt))
+                                    var_diffs.push(.None)
+                                } else {
+                                    let pd = compute_base_diff(base_lines, hbase, txt)
+                                    var_texts.push(.Some(move txt))
+                                    var_diffs.push(.Some(move pd))
+                                }
+                            },
+                            .None => {
+                                var_avail.push(is_del)
+                                if !is_del {
+                                    file_budget_hit = true
+                                }
+                                var_texts.push(.None)
+                                var_diffs.push(.None)
+                            },
+                        }
+                    }
+
+                    for va in 0..n_diff_vars {
+                        if !var_avail[va] { continue }
+                        for vb in (va + 1u64)..n_diff_vars {
+                            if !var_avail[vb] { continue }
+                            if file_pairs_checked >= eff_max_pairs_per_file
+                                || total_merge3_pairs >= eff_max_total_pairs
+                            {
+                                file_budget_hit = true
+                                break
+                            }
+                            file_pairs_checked = file_pairs_checked + 1u64
+                            total_merge3_pairs = total_merge3_pairs + 1u64
+                            shared_file_pairs = shared_file_pairs + 1u64
+
+                            let rep_a = var_members[va][0]
+                            let rep_b = var_members[vb][0]
+                            let mres = match (var_diffs[va], var_diffs[vb]) {
+                                (.Some(da), .Some(db)) => merge3_from_precomputed(da, db),
+                                _ => merge3_check(.Some(base_text.clone()), var_texts[va], var_texts[vb]),
+                            }
+
+                            let lane_a = active[rep_a.0].lane_name.clone()
+                            let lane_b = active[rep_b.0].lane_name.clone()
+                            let suf_a = variant_lane_suffix(var_members[va].len())
+                            let suf_b = variant_lane_suffix(var_members[vb].len())
+
+                            match mres.kind {
+                                .CleanAutoMerge => {
+                                    clean_auto_merges = clean_auto_merges + 1u64
+                                },
+                                .TextConflict => {
+                                    for span in mres.conflicts {
+                                        let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
+                                        if !seen_alert_keys.contains(dedup) {
+                                            seen_alert_keys.insert(move dedup)
+                                            text_conflicts = text_conflicts + 1u64
+                                            alerts.push(CollisionAlert {
+                                                kind: "TEXT_CONFLICT",
+                                                detector: "merge3",
+                                                severity: "error",
+                                                lane_a: lane_a.clone(),
+                                                file_a: sp.clone(),
+                                                line_a: span.line_a,
+                                                change_a: span.reason.clone(),
+                                                lane_b: lane_b.clone(),
+                                                file_b: sp.clone(),
+                                                line_b: span.line_b,
+                                                reference_b: "conflicting edit in $sp:${span.line_b}",
+                                                summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
+                                            })
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+                .None => {
+                    if !base_was_missing {
+                        // Add/add conflict (file did not exist at merge-base)
+                        for va in 0..n_diff_vars {
+                            if file_budget_hit { break }
+                            for vb in (va + 1u64)..n_diff_vars {
+                                if file_pairs_checked >= opts.max_merge3_pairs_per_file
+                                    || total_merge3_pairs >= opts.max_total_merge3_pairs
+                                {
+                                    file_budget_hit = true
+                                    break
+                                }
+                                let rep_a = var_members[va][0]
+                                let rep_b = var_members[vb][0]
+                                let cur_a = resolve_blob_content(
+                                    blobs,
+                                    active[rep_a.0].files[rep_a.1].current_sha,
+                                    active[rep_a.0].files[rep_a.1].current_content,
+                                )
+                                let cur_b = resolve_blob_content(
+                                    blobs,
+                                    active[rep_b.0].files[rep_b.1].current_sha,
+                                    active[rep_b.0].files[rep_b.1].current_content,
+                                )
+                                if (!(active[rep_a.0].files[rep_a.1].kind is .Deleted) && cur_a.is_none())
+                                    || (!(active[rep_b.0].files[rep_b.1].kind is .Deleted) && cur_b.is_none())
+                                {
+                                    file_budget_hit = true
+                                    continue
+                                }
+                                file_pairs_checked = file_pairs_checked + 1u64
+                                total_merge3_pairs = total_merge3_pairs + 1u64
+                                shared_file_pairs = shared_file_pairs + 1u64
+
+                                let mres = merge3_check(.None, cur_a, cur_b)
+                                let lane_a = active[rep_a.0].lane_name.clone()
+                                let lane_b = active[rep_b.0].lane_name.clone()
+                                let suf_a = variant_lane_suffix(var_members[va].len())
+                                let suf_b = variant_lane_suffix(var_members[vb].len())
+                                match mres.kind {
+                                    .CleanAutoMerge => {
+                                        clean_auto_merges = clean_auto_merges + 1u64
+                                    },
+                                    .TextConflict => {
+                                        for span in mres.conflicts {
+                                            let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
+                                            if !seen_alert_keys.contains(dedup) {
+                                                seen_alert_keys.insert(move dedup)
+                                                text_conflicts = text_conflicts + 1u64
+                                                alerts.push(CollisionAlert {
+                                                    kind: "TEXT_CONFLICT",
+                                                    detector: "merge3",
+                                                    severity: "error",
+                                                    lane_a: lane_a.clone(),
+                                                    file_a: sp.clone(),
+                                                    line_a: span.line_a,
+                                                    change_a: span.reason.clone(),
+                                                    lane_b: lane_b.clone(),
+                                                    file_b: sp.clone(),
+                                                    line_b: span.line_b,
+                                                    reference_b: "conflicting edit in $sp:${span.line_b}",
+                                                    summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
+                                                })
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        } else if !file_budget_hit {
+            // Variants have differing merge-bases: resolve exact pair merge-base per distinct variant pair
+            for va in 0..n_diff_vars {
+                if file_budget_hit { break }
+                for vb in (va + 1u64)..n_diff_vars {
+                    if file_pairs_checked >= opts.max_merge3_pairs_per_file
+                        || total_merge3_pairs >= opts.max_total_merge3_pairs
+                    {
+                        file_budget_hit = true
+                        break
+                    }
+                    file_pairs_checked = file_pairs_checked + 1u64
+                    total_merge3_pairs = total_merge3_pairs + 1u64
+                    shared_file_pairs = shared_file_pairs + 1u64
+
+                    let rep_a = var_members[va][0]
+                    let rep_b = var_members[vb][0]
+                    let wi = rep_a.0
+                    let fi = rep_a.1
+                    let wj = rep_b.0
+                    let fj = rep_b.1
+                    let lane_a = active[wi].lane_name.clone()
+                    let lane_b = active[wj].lane_name.clone()
+                    let suf_a = variant_lane_suffix(var_members[va].len())
+                    let suf_b = variant_lane_suffix(var_members[vb].len())
+
+                    let common_base: Option<str> = if active[wi].merge_base == active[wj].merge_base {
+                        resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
+                    } else {
+                        let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
+                        match pair_mb_cache.get_view(pk) {
+                            .Some(pmb) => {
+                                let bspec = "${pmb.to_owned()}:$sp"
+                                match pair_blob_cache.get_view(bspec) {
+                                    .Some(txt) => .Some(txt.to_owned()),
+                                    .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
+                                }
+                            },
+                            .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
+                        }
+                    }
+
+                    let cur_a = resolve_blob_content(blobs, active[wi].files[fi].current_sha, active[wi].files[fi].current_content)
+                    let cur_b = resolve_blob_content(blobs, active[wj].files[fj].current_sha, active[wj].files[fj].current_content)
+                    if (!(active[wi].files[fi].kind is .Deleted) && cur_a.is_none())
+                        || (!(active[wj].files[fj].kind is .Deleted) && cur_b.is_none())
+                    {
+                        file_budget_hit = true
+                        continue
+                    }
+
+                    let mres = merge3_check(common_base, cur_a, cur_b)
+                    match mres.kind {
+                        .CleanAutoMerge => {
+                            clean_auto_merges = clean_auto_merges + 1u64
+                        },
+                        .TextConflict => {
+                            for span in mres.conflicts {
+                                let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
+                                if !seen_alert_keys.contains(dedup) {
+                                    seen_alert_keys.insert(move dedup)
+                                    text_conflicts = text_conflicts + 1u64
+                                    alerts.push(CollisionAlert {
+                                        kind: "TEXT_CONFLICT",
+                                        detector: "merge3",
+                                        severity: "error",
+                                        lane_a: lane_a.clone(),
+                                        file_a: sp.clone(),
+                                        line_a: span.line_a,
+                                        change_a: span.reason.clone(),
+                                        lane_b: lane_b.clone(),
+                                        file_b: sp.clone(),
+                                        line_b: span.line_b,
+                                        reference_b: "conflicting edit in $sp:${span.line_b}",
+                                        summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
+                                    })
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+
+        if file_budget_hit || n_vars > max_vars {
+            let rep0 = var_members[0][0]
+            let rep_last = var_members[n_vars - 1u64][0]
+            let lane_a = active[rep0.0].lane_name.clone()
+            let lane_b = active[rep_last.0].lane_name.clone()
+            let dedup = "overlap-cap:$sp"
+            if !seen_alert_keys.contains(dedup) {
+                seen_alert_keys.insert(move dedup)
+                file_overlaps = file_overlaps + 1u64
+                alerts.push(CollisionAlert {
+                    kind: "FILE_OVERLAP",
+                    detector: "file_overlap",
+                    severity: "warning",
+                    lane_a: move lane_a,
+                    file_a: sp.clone(),
+                    line_a: 1u64,
+                    change_a: "high contention across $n_owners worktrees ($n_vars distinct versions; pairwise merge3 bounded)",
+                    lane_b: move lane_b,
+                    file_b: sp.clone(),
+                    line_b: 1u64,
+                    reference_b: "concurrent edits in $sp",
+                    summary: "Bounded merge3 overlap on $sp across $n_owners worktrees ($n_vars distinct versions)",
+                })
+            }
+        }
+
+        // Detector 5: Shared manifest/config key contention (variant-deduplicated & bounded)
+        if is_manifest_file(sp) {
+            let m_pairs: u64 = 0u64
+            for va in 0..n_diff_vars {
+                if m_pairs >= opts.max_merge3_pairs_per_file { break }
+                for vb in (va + 1u64)..n_diff_vars {
+                    if m_pairs >= opts.max_merge3_pairs_per_file { break }
+                    m_pairs = m_pairs + 1u64
+                    let wi = var_members[va][0].0
+                    let wj = var_members[vb][0].0
+                    let lane_a = active[wi].lane_name.clone()
+                    let lane_b = active[wj].lane_name.clone()
+                    if lane_contracts[wi].manifest_by_file.get_view(sp) is .Some(ma_v) {
+                        if lane_contracts[wj].manifest_by_file.get_view(sp) is .Some(mb_v) {
                             let mb_map: Map<str, ManifestKeyChange> = Map.new()
                             for item in mb_v.view_of() {
                                 mb_map.insert(item.key.clone(), item.clone())
@@ -966,7 +1559,7 @@ pub fn analyze_precomputed_collisions(
                             for ca in ma_v.view_of() {
                                 if mb_map.get_view(ca.key) is .Some(cb) {
                                     if ca.after != cb.after {
-                                        let dedup = "manifest:$lane_a:$path_a:${ca.key}:$lane_b"
+                                        let dedup = "manifest:$lane_a:$sp:${ca.key}:$lane_b"
                                         if !seen_alert_keys.contains(dedup) {
                                             seen_alert_keys.insert(move dedup)
                                             manifest_contentions = manifest_contentions + 1u64
@@ -979,14 +1572,14 @@ pub fn analyze_precomputed_collisions(
                                                 detector: "manifest",
                                                 severity: "warning",
                                                 lane_a: lane_a.clone(),
-                                                file_a: path_a.clone(),
+                                                file_a: sp.clone(),
                                                 line_a: ca.line,
                                                 change_a: "key '${ca.key}': $a_before -> $a_after",
                                                 lane_b: lane_b.clone(),
-                                                file_b: path_b.clone(),
+                                                file_b: sp.clone(),
                                                 line_b: cb.line,
                                                 reference_b: "key '${cb.key}': $b_before -> $b_after",
-                                                summary: "Manifest contention in $path_a on key '${ca.key}': $lane_a ($a_after) vs $lane_b ($b_after)",
+                                                summary: "Manifest contention in $sp on key '${ca.key}': $lane_a ($a_after) vs $lane_b ($b_after)",
                                             })
                                         }
                                     }
@@ -999,7 +1592,7 @@ pub fn analyze_precomputed_collisions(
         }
     }
 
-    // Detectors 2, 3, 4: Single-pass O(W * F * L) indexed cross-lane semantic break detection!
+    // Detectors 2, 3, 4: Deduplicated single-pass O(unique_files * L) indexed cross-lane semantic break detection!
     let has_any_targets = !targets.funcs.is_empty()
         || !targets.flags.is_empty()
         || !targets.exports.is_empty()
@@ -1017,137 +1610,312 @@ pub fn analyze_precomputed_collisions(
             field_buckets: [],
         }
 
-        // Index each active worktree's syntax-clean changed files ONCE!
+        // Deduplicate identical `(path, current_sha)` documents across worktrees so we scan each ONCE!
+        let doc_key_to_id: Map<str, u64> = Map.new()
+        let doc_path_variants: Map<str, u64> = Map.new()
+        let idx_path_ok_cache: Map<str, bool> = Map.new()
+        let doc_rep: Vec<(u64, u64)> = []
+        let doc_owners: Vec<Vec<(u64, u64)>> = []
+
         for wj in 0..n_active {
             let lane_j = active[wj].lane_name.clone()
             for fj in 0..active[wj].files.len() {
                 if active[wj].files[fj].kind is .Deleted {
                     continue
                 }
+                if !(active[wj].files[fj].skip_kind is .None) {
+                    continue
+                }
                 let fpath = active[wj].files[fj].path.clone()
+                let path_ok = match idx_path_ok_cache.lookup(fpath) {
+                    .Some(b) => b,
+                    .None => {
+                        let b = is_contract_relevant_path(fpath)
+                            && !is_lockfile_path(fpath)
+                            && !is_generated_or_minified_path(fpath)
+                        idx_path_ok_cache.insert(fpath.clone(), b)
+                        b
+                    },
+                }
+                if !path_ok {
+                    continue
+                }
                 if incomplete_file_keys.contains("$lane_j:$fpath") {
                     continue
                 }
-                if active[wj].files[fj].current_content is .Some(txt) {
-                    if !is_lockfile_path(fpath) && txt.len() <= 262144u64 {
-                        index_file_references(
-                            wj,
-                            fj,
-                            fpath,
-                            txt,
-                            targets,
-                            mut ref_idx,
-                        )
-                    }
+                let dkey = cf_variant_key(active[wj].files[fj], wj, fj)
+                match doc_key_to_id.get_view(dkey) {
+                    .Some(did) => {
+                        doc_owners[did].push((wj, fj))
+                    },
+                    .None => {
+                        let pcnt = match doc_path_variants.lookup(fpath) {
+                            .Some(c) => c,
+                            .None => 0u64,
+                        }
+                        if pcnt >= 6u64 {
+                            continue
+                        }
+                        if resolve_blob_content(
+                            blobs,
+                            active[wj].files[fj].current_sha,
+                            active[wj].files[fj].current_content,
+                        ) is .Some(txt) {
+                            if txt.len() <= opts.max_file_bytes {
+                                let did = doc_rep.len()
+                                doc_key_to_id.insert(move dkey, did)
+                                doc_path_variants.insert(fpath.clone(), pcnt + 1u64)
+                                doc_rep.push((wj, fj))
+                                doc_owners.push([(wj, fj)])
+                                index_file_references(
+                                    did,
+                                    0u64,
+                                    fpath,
+                                    txt,
+                                    targets,
+                                    mut ref_idx,
+                                )
+                            }
+                        }
+                    },
                 }
             }
         }
 
-        // Match each Lane A contract change in O(1) against pre-indexed sites in other lanes!
+        // Match each Lane A contract change in O(1) against deduplicated indexed documents!
+        let total_sem_emitted: u64 = 0u64
+        let change_emitted: Map<str, u64> = Map.new()
+        let coupled_cache: Map<str, bool> = Map.new()
+
         for wi in 0..n_active {
+            if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS {
+                break
+            }
             if lane_contracts[wi].changes.is_empty() {
                 continue
             }
             let lane_a = active[wi].lane_name.clone()
             for ch in lane_contracts[wi].changes {
+                if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS {
+                    break
+                }
+                let prod_sig = "${ch.kind}:${ch.file}:${ch.name}:${ch.before}:${ch.after}"
+                let cur_prod_count: u64 = match change_emitted.lookup(prod_sig) {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                if cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE {
+                    continue
+                }
+
+                let checked_dids: Set<u64> = Set.new()
+
                 match ch.kind {
                     .FuncRemoved | .FuncRenamed | .FuncArityChanged => {
                         if ref_idx.call_keys.get_view(ch.name) is .Some(bi) {
                             for cs in ref_idx.call_buckets[bi] {
-                                if cs.wt_idx == wi { continue }
+                                if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                {
+                                    break
+                                }
                                 if ch.is_method && !cs.preceded_by_dot { continue }
-                                let fb_path = active[cs.wt_idx].files[cs.file_idx].path.clone()
+                                let did = cs.wt_idx
+                                if checked_dids.contains(did) { continue }
+                                let rep = doc_rep[did]
+                                let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file && cs.line == ch.line { continue }
-                                let lane_b = active[cs.wt_idx].lane_name.clone()
-                                let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
-                                if seen_alert_keys.contains(dedup) { continue }
                                 let breaks = call_breaks_contract(ch, cs)
                                 if !breaks { continue }
-                                if !files_are_coupled(ch, active[cs.wt_idx].files[cs.file_idx], false) {
+                                checked_dids.insert(did)
+                                if !files_are_coupled_cached(
+                                    ch,
+                                    did,
+                                    fb_path,
+                                    active[rep.0].files[rep.1].current_sha,
+                                    active[rep.0].files[rep.1].current_content,
+                                    blobs,
+                                    false,
+                                    mut coupled_cache,
+                                ) {
                                     continue
                                 }
-                                seen_alert_keys.insert(move dedup)
-                                signature_breaks = signature_breaks + 1u64
-                                let change_desc = truncate_str("${ch.before} -> ${ch.after}", 140u64)
-                                let snip = truncate_str(cs.snippet, 140u64)
-                                alerts.push(CollisionAlert {
-                                    kind: "SEMANTIC_BREAK",
-                                    detector: "signature",
-                                    severity: "error",
-                                    lane_a: lane_a.clone(),
-                                    file_a: ch.file.clone(),
-                                    line_a: ch.line,
-                                    change_a: change_desc.clone(),
-                                    lane_b: lane_b.clone(),
-                                    file_b: fb_path.clone(),
-                                    line_b: cs.line,
-                                    reference_b: move snip,
-                                    summary: "Signature break on '${ch.name}': $lane_a (${ch.file}:${ch.line}) $change_desc breaks $lane_b ($fb_path:${cs.line}) calling with ${cs.arg_count} arg(s)",
-                                })
+                                let max_doc_emit = if doc_owners[did].len() <= 8u64 {
+                                    doc_owners[did].len()
+                                } else {
+                                    1u64
+                                }
+                                let doc_emitted: u64 = 0u64
+                                for owner in doc_owners[did] {
+                                    if doc_emitted >= max_doc_emit
+                                        || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                        || total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    {
+                                        break
+                                    }
+                                    let ow = owner.0
+                                    if ow == wi { continue }
+                                    let lane_b = active[ow].lane_name.clone()
+                                    let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                    if seen_alert_keys.contains(dedup) { continue }
+                                    seen_alert_keys.insert(move dedup)
+                                    signature_breaks = signature_breaks + 1u64
+                                    cur_prod_count = cur_prod_count + 1u64
+                                    total_sem_emitted = total_sem_emitted + 1u64
+                                    doc_emitted = doc_emitted + 1u64
+                                    let change_desc = truncate_str("${ch.before} -> ${ch.after}", 140u64)
+                                    let snip = truncate_str(cs.snippet, 140u64)
+                                    alerts.push(CollisionAlert {
+                                        kind: "SEMANTIC_BREAK",
+                                        detector: "signature",
+                                        severity: "error",
+                                        lane_a: lane_a.clone(),
+                                        file_a: ch.file.clone(),
+                                        line_a: ch.line,
+                                        change_a: change_desc.clone(),
+                                        lane_b: lane_b.clone(),
+                                        file_b: fb_path.clone(),
+                                        line_b: cs.line,
+                                        reference_b: move snip,
+                                        summary: "Signature break on '${ch.name}': $lane_a (${ch.file}:${ch.line}) $change_desc breaks $lane_b ($fb_path:${cs.line}) calling with ${cs.arg_count} arg(s)",
+                                    })
+                                }
                             }
                         }
                     },
                     .FlagRemoved => {
                         if ref_idx.flag_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.flag_buckets[bi] {
-                                if r.wt_idx == wi { continue }
-                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
+                                if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                {
+                                    break
+                                }
+                                let did = r.wt_idx
+                                if checked_dids.contains(did) { continue }
+                                checked_dids.insert(did)
+                                let rep = doc_rep[did]
+                                let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file { continue }
-                                let lane_b = active[r.wt_idx].lane_name.clone()
-                                let dedup = "flag:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
-                                if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], true) {
+                                if !files_are_coupled_cached(
+                                    ch,
+                                    did,
+                                    fb_path,
+                                    active[rep.0].files[rep.1].current_sha,
+                                    active[rep.0].files[rep.1].current_content,
+                                    blobs,
+                                    true,
+                                    mut coupled_cache,
+                                ) {
                                     continue
                                 }
-                                seen_alert_keys.insert(move dedup)
-                                flag_export_breaks = flag_export_breaks + 1u64
-                                let snip = truncate_str(r.snippet, 140u64)
-                                alerts.push(CollisionAlert {
-                                    kind: "FLAG_BREAK",
-                                    detector: "flag_export",
-                                    severity: "error",
-                                    lane_a: lane_a.clone(),
-                                    file_a: ch.file.clone(),
-                                    line_a: ch.line,
-                                    change_a: "CLI flag '${ch.name}' removed",
-                                    lane_b: lane_b.clone(),
-                                    file_b: fb_path.clone(),
-                                    line_b: r.line,
-                                    reference_b: move snip,
-                                    summary: "CLI flag break: $lane_a (${ch.file}:${ch.line}) removed '${ch.name}' still used by $lane_b ($fb_path:${r.line})",
-                                })
+                                let max_doc_emit = if doc_owners[did].len() <= 8u64 {
+                                    doc_owners[did].len()
+                                } else {
+                                    1u64
+                                }
+                                let doc_emitted: u64 = 0u64
+                                for owner in doc_owners[did] {
+                                    if doc_emitted >= max_doc_emit
+                                        || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                        || total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    {
+                                        break
+                                    }
+                                    let ow = owner.0
+                                    if ow == wi { continue }
+                                    let lane_b = active[ow].lane_name.clone()
+                                    let dedup = "flag:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                    if seen_alert_keys.contains(dedup) { continue }
+                                    seen_alert_keys.insert(move dedup)
+                                    flag_export_breaks = flag_export_breaks + 1u64
+                                    cur_prod_count = cur_prod_count + 1u64
+                                    total_sem_emitted = total_sem_emitted + 1u64
+                                    doc_emitted = doc_emitted + 1u64
+                                    let snip = truncate_str(r.snippet, 140u64)
+                                    alerts.push(CollisionAlert {
+                                        kind: "FLAG_BREAK",
+                                        detector: "flag_export",
+                                        severity: "error",
+                                        lane_a: lane_a.clone(),
+                                        file_a: ch.file.clone(),
+                                        line_a: ch.line,
+                                        change_a: "CLI flag '${ch.name}' removed",
+                                        lane_b: lane_b.clone(),
+                                        file_b: fb_path.clone(),
+                                        line_b: r.line,
+                                        reference_b: move snip,
+                                        summary: "CLI flag break: $lane_a (${ch.file}:${ch.line}) removed '${ch.name}' still used by $lane_b ($fb_path:${r.line})",
+                                    })
+                                }
                             }
                         }
                     },
                     .ExportRemoved => {
                         if ref_idx.export_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.export_buckets[bi] {
-                                if r.wt_idx == wi { continue }
-                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
+                                if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                {
+                                    break
+                                }
+                                let did = r.wt_idx
+                                if checked_dids.contains(did) { continue }
+                                checked_dids.insert(did)
+                                let rep = doc_rep[did]
+                                let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file { continue }
-                                let lane_b = active[r.wt_idx].lane_name.clone()
-                                let dedup = "export:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
-                                if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], false) {
+                                if !files_are_coupled_cached(
+                                    ch,
+                                    did,
+                                    fb_path,
+                                    active[rep.0].files[rep.1].current_sha,
+                                    active[rep.0].files[rep.1].current_content,
+                                    blobs,
+                                    false,
+                                    mut coupled_cache,
+                                ) {
                                     continue
                                 }
-                                seen_alert_keys.insert(move dedup)
-                                flag_export_breaks = flag_export_breaks + 1u64
-                                let snip = truncate_str(r.snippet, 140u64)
-                                alerts.push(CollisionAlert {
-                                    kind: "EXPORT_BREAK",
-                                    detector: "flag_export",
-                                    severity: "error",
-                                    lane_a: lane_a.clone(),
-                                    file_a: ch.file.clone(),
-                                    line_a: ch.line,
-                                    change_a: "${ch.before} -> REMOVED",
-                                    lane_b: lane_b.clone(),
-                                    file_b: fb_path.clone(),
-                                    line_b: r.line,
-                                    reference_b: move snip,
-                                    summary: "Export break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
-                                })
+                                let max_doc_emit = if doc_owners[did].len() <= 8u64 {
+                                    doc_owners[did].len()
+                                } else {
+                                    1u64
+                                }
+                                let doc_emitted: u64 = 0u64
+                                for owner in doc_owners[did] {
+                                    if doc_emitted >= max_doc_emit
+                                        || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                        || total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    {
+                                        break
+                                    }
+                                    let ow = owner.0
+                                    if ow == wi { continue }
+                                    let lane_b = active[ow].lane_name.clone()
+                                    let dedup = "export:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                    if seen_alert_keys.contains(dedup) { continue }
+                                    seen_alert_keys.insert(move dedup)
+                                    flag_export_breaks = flag_export_breaks + 1u64
+                                    cur_prod_count = cur_prod_count + 1u64
+                                    total_sem_emitted = total_sem_emitted + 1u64
+                                    doc_emitted = doc_emitted + 1u64
+                                    let snip = truncate_str(r.snippet, 140u64)
+                                    alerts.push(CollisionAlert {
+                                        kind: "EXPORT_BREAK",
+                                        detector: "flag_export",
+                                        severity: "error",
+                                        lane_a: lane_a.clone(),
+                                        file_a: ch.file.clone(),
+                                        line_a: ch.line,
+                                        change_a: "${ch.before} -> REMOVED",
+                                        lane_b: lane_b.clone(),
+                                        file_b: fb_path.clone(),
+                                        line_b: r.line,
+                                        reference_b: move snip,
+                                        summary: "Export break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
+                                    })
+                                }
                             }
                         }
                     },
@@ -1157,8 +1925,15 @@ pub fn analyze_precomputed_collisions(
                         }
                         if ref_idx.field_keys.get_view(ch.name) is .Some(bi) {
                             for r in ref_idx.field_buckets[bi] {
-                                if r.wt_idx == wi { continue }
-                                let fb_path = active[r.wt_idx].files[r.file_idx].path.clone()
+                                if total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                {
+                                    break
+                                }
+                                let did = r.wt_idx
+                                if checked_dids.contains(did) { continue }
+                                let rep = doc_rep[did]
+                                let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file { continue }
                                 let valid_ref = if ch.detail_kind == "column" {
                                     r.is_quoted || r.is_dot || r.looks_sql
@@ -1171,38 +1946,69 @@ pub fn analyze_precomputed_collisions(
                                     r.is_dot || r.is_quoted || r.is_colon
                                 }
                                 if !valid_ref { continue }
-                                let lane_b = active[r.wt_idx].lane_name.clone()
-                                let dedup = "schema:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
-                                if seen_alert_keys.contains(dedup) { continue }
-                                if !files_are_coupled(ch, active[r.wt_idx].files[r.file_idx], false) {
+                                checked_dids.insert(did)
+                                if !files_are_coupled_cached(
+                                    ch,
+                                    did,
+                                    fb_path,
+                                    active[rep.0].files[rep.1].current_sha,
+                                    active[rep.0].files[rep.1].current_content,
+                                    blobs,
+                                    false,
+                                    mut coupled_cache,
+                                ) {
                                     continue
                                 }
-                                seen_alert_keys.insert(move dedup)
-                                schema_breaks = schema_breaks + 1u64
-                                let snip = truncate_str(r.snippet, 140u64)
-                                let alert_kind = if ch.detail_kind == "dict_key" {
-                                    "SEMANTIC_BREAK"
+                                let max_doc_emit = if doc_owners[did].len() <= 8u64 {
+                                    doc_owners[did].len()
                                 } else {
-                                    "SCHEMA_BREAK"
+                                    1u64
                                 }
-                                alerts.push(CollisionAlert {
-                                    kind: move alert_kind,
-                                    detector: "schema",
-                                    severity: "error",
-                                    lane_a: lane_a.clone(),
-                                    file_a: ch.file.clone(),
-                                    line_a: ch.line,
-                                    change_a: "${ch.before} -> REMOVED",
-                                    lane_b: lane_b.clone(),
-                                    file_b: fb_path.clone(),
-                                    line_b: r.line,
-                                    reference_b: move snip,
-                                    summary: "Schema break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
-                                })
+                                let doc_emitted: u64 = 0u64
+                                for owner in doc_owners[did] {
+                                    if doc_emitted >= max_doc_emit
+                                        || cur_prod_count >= MAX_ALERTS_PER_CONTRACT_CHANGE
+                                        || total_sem_emitted >= MAX_TOTAL_SEMANTIC_ALERTS
+                                    {
+                                        break
+                                    }
+                                    let ow = owner.0
+                                    if ow == wi { continue }
+                                    let lane_b = active[ow].lane_name.clone()
+                                    let dedup = "schema:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
+                                    if seen_alert_keys.contains(dedup) { continue }
+                                    seen_alert_keys.insert(move dedup)
+                                    schema_breaks = schema_breaks + 1u64
+                                    cur_prod_count = cur_prod_count + 1u64
+                                    total_sem_emitted = total_sem_emitted + 1u64
+                                    doc_emitted = doc_emitted + 1u64
+                                    let snip = truncate_str(r.snippet, 140u64)
+                                    let alert_kind = if ch.detail_kind == "dict_key" {
+                                        "SEMANTIC_BREAK"
+                                    } else {
+                                        "SCHEMA_BREAK"
+                                    }
+                                    alerts.push(CollisionAlert {
+                                        kind: move alert_kind,
+                                        detector: "schema",
+                                        severity: "error",
+                                        lane_a: lane_a.clone(),
+                                        file_a: ch.file.clone(),
+                                        line_a: ch.line,
+                                        change_a: "${ch.before} -> REMOVED",
+                                        lane_b: lane_b.clone(),
+                                        file_b: fb_path.clone(),
+                                        line_b: r.line,
+                                        reference_b: move snip,
+                                        summary: "Schema break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
+                                    })
+                                }
                             }
                         }
                     },
                 }
+
+                change_emitted.insert(move prod_sig, cur_prod_count)
             }
         }
     }
@@ -1213,6 +2019,8 @@ pub fn analyze_precomputed_collisions(
             shared_file_pairs,
             clean_auto_merges,
             text_conflicts,
+            lockfile_contentions,
+            file_overlaps,
             signature_breaks,
             flag_export_breaks,
             schema_breaks,
@@ -1231,7 +2039,14 @@ pub fn analyze_collisions(
     let parse_incomplete: Vec<ParseIncompleteFile> = []
     let incomplete_file_keys: Set<str> = Set.new()
 
-    // Step 1: Extract contract diffs ONLY for changed files in each active worktree
+    // Memoize path flags, parse_incomplete & diff_file_contracts by unique `(path, base_sha, current_sha)`!
+    let path_syntax_cache: Map<str, bool> = Map.new()
+    let path_contract_cache: Map<str, bool> = Map.new()
+    let pi_cache: Map<str, Option<str>> = Map.new()
+    let contract_cache: Map<str, (Vec<ContractChange>, Vec<ManifestKeyChange>)> = Map.new()
+    let contract_copy_counts: Map<str, u64> = Map.new()
+
+    // Step 1: Extract contract diffs ONLY for unique non-skipped changed files in each active worktree
     for wi in 0..n_active {
         let wt_changes: Vec<ContractChange> = []
         let wt_manifests: Map<str, Vec<ManifestKeyChange>> = Map.new()
@@ -1239,36 +2054,131 @@ pub fn analyze_collisions(
         files_analyzed = files_analyzed + n_files
 
         for fi in 0..n_files {
+            if !(disc.active[wi].files[fi].skip_kind is .None) {
+                continue
+            }
+            let cur_sha = disc.active[wi].files[fi].current_sha.clone()
+            let base_sha = disc.active[wi].files[fi].base_sha.clone()
+            // Fast skip if neither current nor inline content was loaded into blobs (capped/single-variant non-contract)
+            if !cur_sha.is_empty() && !disc.blobs.contains(cur_sha) && disc.active[wi].files[fi].current_content.is_none() {
+                continue
+            }
             let fpath = disc.active[wi].files[fi].path.clone()
 
             // Mid-edit resilience: skip contract extraction on half-saved syntax-broken files
             let is_incomplete = false
-            if disc.active[wi].files[fi].current_content is .Some(cur_txt) {
-                if check_parse_incomplete(fpath, cur_txt) is .Some(reason) {
-                    is_incomplete = true
-                    incomplete_file_keys.insert("${disc.active[wi].lane_name}:$fpath")
-                    parse_incomplete.push(ParseIncompleteFile {
-                        status: "parse_incomplete",
-                        lane: disc.active[wi].lane_name.clone(),
-                        file: fpath.clone(),
-                        reason: move reason,
-                    })
+            let check_syntax = match path_syntax_cache.lookup(fpath) {
+                .Some(b) => b,
+                .None => {
+                    let flang = detect_lang(fpath)
+                    let b = flang is .Python || flang is .Blood || flang is .TypeScript
+                    path_syntax_cache.insert(fpath.clone(), b)
+                    b
+                },
+            }
+            if check_syntax {
+                let cached_pi_hit = false
+                if !cur_sha.is_empty() {
+                    if pi_cache.get_view(cur_sha) is .Some(cached_pi) {
+                        cached_pi_hit = true
+                        if cached_pi is .Some(reason) {
+                            is_incomplete = true
+                            incomplete_file_keys.insert("${disc.active[wi].lane_name}:$fpath")
+                            parse_incomplete.push(ParseIncompleteFile {
+                                status: "parse_incomplete",
+                                lane: disc.active[wi].lane_name.clone(),
+                                file: fpath.clone(),
+                                reason: reason.clone(),
+                            })
+                        }
+                    }
+                }
+                if !cached_pi_hit {
+                    let cur_txt_opt = resolve_blob_content(disc.blobs, cur_sha, disc.active[wi].files[fi].current_content)
+                    let pi_res: Option<str> = match cur_txt_opt {
+                        .Some(cur_txt) => check_parse_incomplete(fpath, cur_txt),
+                        .None => .None,
+                    }
+                    if !cur_sha.is_empty() {
+                        pi_cache.insert(cur_sha.clone(), pi_res.clone())
+                    }
+                    if pi_res is .Some(reason) {
+                        is_incomplete = true
+                        incomplete_file_keys.insert("${disc.active[wi].lane_name}:$fpath")
+                        parse_incomplete.push(ParseIncompleteFile {
+                            status: "parse_incomplete",
+                            lane: disc.active[wi].lane_name.clone(),
+                            file: fpath.clone(),
+                            reason: move reason,
+                        })
+                    }
                 }
             }
             if is_incomplete {
                 continue
             }
 
-            let (c_diffs, m_diffs) = diff_file_contracts(
-                fpath,
-                disc.active[wi].files[fi].base_content,
-                disc.active[wi].files[fi].current_content,
-            )
-            for c in move c_diffs {
-                wt_changes.push(move c)
+            let is_contract = match path_contract_cache.lookup(fpath) {
+                .Some(b) => b,
+                .None => {
+                    let b = is_contract_relevant_path(fpath)
+                    path_contract_cache.insert(fpath.clone(), b)
+                    b
+                },
             }
-            if !m_diffs.is_empty() {
-                wt_manifests.insert(fpath, move m_diffs)
+            if !is_contract {
+                continue
+            }
+
+            let c_key = if !cur_sha.is_empty() || !base_sha.is_empty() {
+                "$fpath:$base_sha:$cur_sha"
+            } else {
+                ""
+            }
+
+            if !c_key.is_empty() && contract_cache.get_view(c_key) is .Some(cached_pair) {
+                // Avoid cloning the exact same inherited committed ContractChange 150x across branches
+                let dup_cnt = match contract_copy_counts.lookup(c_key) {
+                    .Some(n) => n,
+                    .None => 1u64,
+                }
+                if dup_cnt < 2u64 {
+                    contract_copy_counts.insert(c_key.clone(), dup_cnt + 1u64)
+                    for c in cached_pair.0.view_of() {
+                        wt_changes.push(c.clone())
+                    }
+                    if !cached_pair.1.is_empty() {
+                        let m_copy: Vec<ManifestKeyChange> = Vec.with_capacity(cached_pair.1.len())
+                        for m in cached_pair.1.view_of() {
+                            m_copy.push(m.clone())
+                        }
+                        wt_manifests.insert(fpath, move m_copy)
+                    }
+                }
+            } else {
+                let base_opt = resolve_blob_content(disc.blobs, base_sha, disc.active[wi].files[fi].base_content)
+                let cur_opt = resolve_blob_content(disc.blobs, cur_sha, disc.active[wi].files[fi].current_content)
+                // Never treat a capped/unfetched blob as a file deletion or addition!
+                if (!(disc.active[wi].files[fi].kind is .Added) && !base_sha.is_empty() && base_opt.is_none())
+                    || (!(disc.active[wi].files[fi].kind is .Deleted) && !cur_sha.is_empty() && cur_opt.is_none())
+                {
+                    continue
+                }
+                let (c_diffs, m_diffs) = diff_file_contracts(fpath, base_opt, cur_opt)
+                if !c_key.is_empty() {
+                    let c_save: Vec<ContractChange> = Vec.with_capacity(c_diffs.len())
+                    for c in c_diffs { c_save.push(c.clone()) }
+                    let m_save: Vec<ManifestKeyChange> = Vec.with_capacity(m_diffs.len())
+                    for m in m_diffs { m_save.push(m.clone()) }
+                    contract_cache.insert(c_key.clone(), (move c_save, move m_save))
+                    contract_copy_counts.insert(move c_key, 1u64)
+                }
+                for c in move c_diffs {
+                    wt_changes.push(move c)
+                }
+                if !m_diffs.is_empty() {
+                    wt_manifests.insert(fpath, move m_diffs)
+                }
             }
         }
 
@@ -1278,13 +2188,20 @@ pub fn analyze_collisions(
         })
     }
 
+    // Free Step 1 caches before allocating reference indexes & collision alerts
+    pi_cache = Map.new()
+    contract_cache = Map.new()
+    contract_copy_counts = Map.new()
+
     let pair_mb_cache: Map<str, str> = Map.new()
     let pair_blob_cache: Map<str, str> = Map.new()
-    let (alerts, counts) = analyze_precomputed_collisions(
+    let (alerts, counts) = analyze_precomputed_collisions_with_blobs(
         disc.repo_path,
         disc.active,
         lane_contracts,
         incomplete_file_keys,
+        disc.blobs,
+        disc.options,
         mut pair_mb_cache,
         mut pair_blob_cache,
     )
@@ -1317,11 +2234,15 @@ pub fn analyze_collisions(
             clean_skipped: disc.clean_skipped,
             prunable_skipped: disc.prunable_skipped,
             secret_files_skipped: disc.secret_files_skipped,
+            lockfiles_skipped: disc.lockfiles_skipped,
+            oversized_files_skipped: disc.oversized_files_skipped,
             parse_incomplete_files,
             files_analyzed,
             shared_file_pairs: counts.shared_file_pairs,
             clean_auto_merges: counts.clean_auto_merges,
             text_conflicts: counts.text_conflicts,
+            lockfile_contentions: counts.lockfile_contentions,
+            file_overlaps: counts.file_overlaps,
             signature_breaks: counts.signature_breaks,
             flag_export_breaks: counts.flag_export_breaks,
             schema_breaks: counts.schema_breaks,
@@ -1391,6 +2312,9 @@ pub fn match_claimed_files_against_lane(
             path: move fpath,
             kind: FileChangeKind.Modified,
             is_dirty: false,
+            skip_kind: FileSkipKind.None,
+            base_sha: "",
+            current_sha: "",
             base_content: .None,
             current_content: .Some(move txt),
         })
