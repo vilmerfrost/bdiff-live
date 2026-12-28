@@ -51,11 +51,45 @@ test "cross host manifests detect collisions in both directions" {
     }
 }
 
+test "lanes collide through every table DDL form" {
+    provide { std.sys.Host } {
+        let result = torture_sql_ddl_forms()
+        if !result.passed { dbg(result.detail) }
+        assert result.passed
+    }
+}
+
 test "migration prefixes and DDL ignore literals and comments" {
     assert migration_prefix("db/20261228001234_add.sql") == "20261228001234"
     assert migration_prefix("db/2026122800123x_add.sql") == ""
     let changes = ddl_statements("-- ALTER TABLE noise;\nSELECT 'drop table fake'; /* create table skipped */\nCREATE\n TABLE IF NOT EXISTS public.\"Users\"(id int); DROP TABLE IF EXISTS users;", "db.sql")
     assert changes.len() == 2 && changes[0].key == "table:users" && changes[1].key == "table:users"
+}
+
+priv fn ddl_keys(sql: str) -> str {
+    let keys = Vec.new<str>()
+    for t in ddl_statements(sql, "db.sql") { keys.push("${t.key[6..t.key.len()]}:${t.line}") }
+    std.text.join(keys, " ")
+}
+
+test "every table DDL form names its tables" {
+    assert ddl_keys("CREATE UNLOGGED TABLE a (id int);\nCREATE TEMP TABLE IF NOT EXISTS b (id int);\nCREATE TEMPORARY TABLE c (id int);") == "a:1 b:2 c:3"
+    assert ddl_keys("create global temporary table g (id int); CREATE OR REPLACE TABLE r (id int)") == "g:1 r:1"
+    assert ddl_keys("DROP TABLE a, b;") == "a:1 b:1"
+    assert ddl_keys("DROP TABLE IF EXISTS public.a, \"B\" ,\n s.`c` CASCADE; ALTER TABLE ONLY d ADD x int, ADD y int;") == "a:1 b:1 c:1 d:2"
+    assert ddl_keys("CREATE TABLE [dbo].[Users] (id int);") == "users:1"
+    assert ddl_keys("CREATE INDEX t ON a (b); CREATE UNIQUE INDEX table_x ON a (b); DROP VIEW a, b; CREATE TEMP VIEW v AS SELECT 1;") == ""
+}
+
+test "DDL after any string literal is found" {
+    assert ddl_keys("INSERT INTO p VALUES ('C:\\');\nDROP TABLE a;") == "a:2"
+    assert ddl_keys("INSERT INTO p VALUES ('C:\\'), ('D:\\');\nDROP TABLE a;\nSELECT 'x';") == "a:2"
+    assert ddl_keys("INSERT INTO p VALUES ('it\\'s');\nDROP TABLE a;\nSELECT 'x', 'don\\'t';") == "a:2"
+    assert ddl_keys("SELECT 'it''s', '''', '';\nDROP TABLE a;") == "a:2"
+    assert ddl_keys("SELECT E'it\\'s', e'\\\\';\nDROP TABLE a;") == "a:2"
+    assert ddl_keys("SELECT $$$$it's$$$$, $$q$$it's$$q$$;\nDROP TABLE a;") == "a:2"
+    assert ddl_keys("DO $$$$\nBEGIN\n  CREATE TABLE inner_t (id int);\nEND $$$$;\nDROP TABLE a;") == "inner_t:3 a:5"
+    assert ddl_keys("SELECT 'DROP TABLE no', 'a''; DROP TABLE no', \"x; DROP TABLE no\";") == ""
 }
 
 test "compact dependency and script keys compare independently" {

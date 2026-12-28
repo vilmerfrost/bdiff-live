@@ -28,6 +28,42 @@ priv fn host_fixture(root: str, lane: str, producer: bool) needs { std.sys.Proce
     t_commit(lane, "feature")?
 }
 
+/// Two lanes whose migrations meet only through DDL forms that are easy to miss.
+priv fn torture_sql_ddl_forms() -> TortureCaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "DDL fixture failed"
+    let ok = false
+    let result: Option<u8> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_ddl_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "base.txt"), "base")?
+        t_commit(repo, "base")?
+        let left = tmp.join("left")?
+        let right = tmp.join("right")?
+        t_worktree(repo, left, "left")?
+        t_worktree(repo, right, "right")?
+        t_write(std.path.join(left, "20261228000001_a.sql"),
+            "CREATE UNLOGGED TABLE cache_rows (id int);\nDROP TABLE IF EXISTS old_a, public.old_b;\nINSERT INTO paths VALUES ('C:\\');\nDROP TABLE after_path;\nCREATE TABLE only_left (id int);\n")?
+        t_write(std.path.join(right, "20261228000002_b.sql"),
+            "INSERT INTO notes VALUES ('it\\'s; DROP TABLE only_left');\nALTER TABLE cache_rows ADD x int;\nCREATE TEMPORARY TABLE IF NOT EXISTS old_b (id int);\nALTER TABLE after_path ADD y int;\nSELECT 'don\\'t';\n")?
+        t_commit(left, "left")?
+        t_commit(right, "right")?
+        let report = run_scan_with_options(repo, "main", true, default_scan_options())?
+        let hits = Set.new<str>()
+        for alert in report.alerts {
+            if alert.kind == "MIGRATION_COLLISION" { hits.insert(alert.change_a.clone()) }
+        }
+        ok = hits.contains("table:cache_rows") && hits.contains("table:old_b") && hits.contains("table:after_path") && !hits.contains("table:old_a")
+        detail = "UNLOGGED, TEMPORARY, a DROP list and DDL behind 'C:\\' matched ${hits.len()} tables"
+        0u8
+    }
+    TortureCaseResult { id: "torture_11_sql_ddl_forms", name: "Migration collisions across all table DDL forms",
+        passed: ok && result.is_some(), elapsed_ms: timer.elapsed_ms(), detail }
+}
+
 priv fn torture_cross_host() -> TortureCaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let timer = std.time.Timer.start()
     let detail = "cross-host fixture failed"

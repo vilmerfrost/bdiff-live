@@ -76,9 +76,9 @@ Repeat `--merge-remote` for more hosts. Use distinct host labels and the same ba
 
 Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`. Only local pairs have enough source for a three-way merge. The scanner compares exported signatures against calls in either direction. A remote claim requires a live repository and bypasses the alerts cache.
 
-`MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
+`MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (10/10).
+The release gate is `./bdiff-live torture-check --all` (11/11).
 
 ## Build
 
