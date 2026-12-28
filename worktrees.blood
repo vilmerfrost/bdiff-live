@@ -24,6 +24,7 @@ pub enum FileSkipKind {
 }
 
 pub struct ScanOptions {
+    pub remote_paths: Vec<str> = [],
     pub max_file_bytes: u64,
     pub include_lockfiles: bool,
     pub max_merge3_pairs_per_file: u64,
@@ -53,6 +54,7 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
         brs.push(b.clone())
     }
     ScanOptions {
+        remote_paths: opts.remote_paths.clone(),
         max_file_bytes: opts.max_file_bytes,
         include_lockfiles: opts.include_lockfiles,
         max_merge3_pairs_per_file: opts.max_merge3_pairs_per_file,
@@ -97,6 +99,7 @@ pub struct KnownWorktree {
 }
 
 pub struct DiscoveryResult {
+    pub remote: Vec<ActiveLane> = [],
     pub repo_path: str,
     pub base_ref: str,
     pub base_sha: str,

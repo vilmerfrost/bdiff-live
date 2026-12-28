@@ -1,0 +1,73 @@
+namespace bdiff_live
+
+test "CLI exports metadata and merges two remote hosts into an idle checkout" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_cli_hosts_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let idle = tmp.join("idle")?
+        std.sys.Fs.make_dir_all(idle)?
+        t_init_repo(idle)?
+        t_write(tmp.join("idle/base.txt")?, "base")?
+        t_commit(idle, "initial")?
+        let paths = Vec.new<str>()
+        for label in ["west", "east"] {
+            let repo = tmp.join(label)?
+            host_fixture(repo, tmp.join("$label-feature")?, label == "west")?
+            let path = tmp.join("$label.json")?
+            provide { std.sys.Stdio.Capture } {
+                assert run_cli(["export-active", "--repo", repo, "--active-only", "--json", "--host", label.clone()]) == 0u8
+                let payload = std.sys.Stdio.Capture.stdout_text()?
+                assert payload.len() < 50000 && !payload.contains(".env") && !payload.contains("private payload")
+                t_write(path, payload)?
+            }
+            paths.push(path)
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["scan", "--repo", idle.clone(), "--merge-remote", paths[0].clone(),
+                "--merge-remote", paths[1].clone(), "--json"]) == 0u8
+            let report = std.json.decode<ScanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.active_worktrees == 2 && report.stats.migration_collisions == 2
+            assert report.stats.manifest_contentions == 3 && report.stats.signature_breaks == 1
+            assert report.stats.file_overlaps == 4 && report.alerts.len() == 10
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["claim-check", "--repo", idle.clone(), "--files", "shared.txt", "--merge-remote",
+                paths[0].clone(), "--merge-remote", paths[1].clone(), "--json"]) == 0u8
+            let claim = std.json.decode<ClaimCheckResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert claim.matches.len() == 2
+        }
+        t_write(paths[0], "invalid")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli(["claim-check", "--repo", idle, "--files", "shared.txt", "--merge-remote", paths[0].clone()]) == 2u8
+        }
+    }
+}
+
+test "cross host manifests detect collisions in both directions" {
+    provide { std.sys.Host } {
+        let result = torture_cross_host()
+        if !result.passed { dbg(result.detail) }
+        assert result.passed
+    }
+}
+
+test "migration prefixes and DDL ignore literals and comments" {
+    assert migration_prefix("db/20261228001234_add.sql") == "20261228001234"
+    assert migration_prefix("db/2026122800123x_add.sql") == ""
+    let changes = ddl_statements("-- ALTER TABLE noise;\nSELECT 'drop table fake'; /* create table skipped */\nCREATE\n TABLE IF NOT EXISTS public.\"Users\"(id int); DROP TABLE IF EXISTS users;", "db.sql")
+    assert changes.len() == 2 && changes[0].key == "table:users" && changes[1].key == "table:users"
+}
+
+test "compact dependency and script keys compare independently" {
+    let (_, js) = diff_file_contracts("package.json", .Some("{\"scripts\":{\"run\":\"x\"},\"dependencies\":{\"lib\":\"1\"}}"),
+        .Some("{\"scripts\":{\"run\":\"y\"},\"dependencies\":{\"lib\":\"1\"}}"))
+    assert js.len() == 1 && js[0].key == "scripts.run"
+    let (_, pkg) = diff_file_contracts("package.blood", .None, .Some("Package { deps: [Dep { name: \"http\", source: .Blood }] }"))
+    assert pkg.len() == 1 && pkg[0].key == "deps.http"
+    let (_, gate) = diff_file_contracts("ci/gate-inputs.d/build.toml", .None, .Some("[jobs]\ncompile = true\n"))
+    assert gate.len() == 1 && gate[0].key == "jobs.compile"
+    let (_, py) = diff_file_contracts("pyproject.toml",
+        .Some("[project]\ndependencies = [\n  'core>=1',\n  'extra'\n]\n"),
+        .Some("[project]\ndependencies = ['extra', 'core>=2']\n"))
+    assert py.len() == 1 && py[0].key == "project.dependencies.core"
+}

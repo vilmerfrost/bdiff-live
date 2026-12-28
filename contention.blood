@@ -1,0 +1,213 @@
+namespace bdiff_live
+
+// Keep the schema extractor intact. Compare JSON leaves, independent of layout.
+priv fn json_manifest_entries(value: std.json.Value, parent: str, lines: Vec<str>, mut entries: Vec<ManifestEntry>) {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let full = if parent.is_empty() { key.clone() } else { "$parent.$key" }
+            if values[i].is_object() {
+                json_manifest_entries(values[i], full, lines, mut entries)
+            } else {
+                let n = 1u64
+                let quoted = std.json.encode(key)
+                for line in lines {
+                    if line.contains(quoted) { break }
+                    n = n + 1
+                }
+                entries.push(ManifestEntry { key: full, value: values[i].encode(), line: n })
+            }
+        }
+    }
+}
+
+priv struct Marker {
+    word: str,
+    line: u64,
+}
+
+// Tokenize only identifiers, delimiters and quoted atoms. SQL literals are opaque,
+// and comments cannot introduce a table or package key.
+priv fn marker_tokens(src: str, sql: bool) -> Vec<Marker> {
+    let tokens = Vec.new<Marker>()
+    let i = 0u64
+    let line = 1u64
+    while i < src.len() {
+        let c = src.byte(i)
+        let next = if i + 1 < src.len() { src.byte(i + 1) } else { 0u8 }
+        if c == 10u8 { line = line + 1 }
+        if c <= 32u8 { i = i + 1; continue }
+        if (sql && c == 45u8 && next == 45u8) || (!sql && c == 47u8 && next == 47u8) {
+            while i < src.len() && src.byte(i) != 10u8 { i = i + 1 }
+            continue
+        }
+        if c == 47u8 && next == 42u8 {
+            i = i + 2
+            while i + 1 < src.len() && !(src.byte(i) == 42u8 && src.byte(i + 1) == 47u8) {
+                if src.byte(i) == 10u8 { line = line + 1 }
+                i = i + 1
+            }
+            i = i + 2
+            continue
+        }
+        let start = i
+        let n = line
+        i = i + 1
+        if c == 34u8 || c == 39u8 || c == 96u8 {
+            while i < src.len() {
+                let b = src.byte(i)
+                if b == 10u8 { line = line + 1 }
+                i = i + 1
+                if b == 92u8 && i < src.len() { i = i + 1; continue }
+                if b == c {
+                    if sql && i < src.len() && src.byte(i) == c { i = i + 1; continue }
+                    break
+                }
+            }
+        } else if is_ident_char(c) {
+            while i < src.len() && is_ident_char(src.byte(i)) { i = i + 1 }
+        } else if c >= 128u8 { continue }
+        if !src.is_char_boundary(i) { continue }
+        let word = src[start..i].clone()
+        tokens.push(Marker { word, line: n })
+    }
+    tokens
+}
+
+// PEP 621 lists can span lines. Compare each distribution independently of order.
+priv fn python_requirements(lines: Vec<str>, first: u64, initial: str, key: str, mut entries: Vec<ManifestEntry>) -> u64 {
+    for n in first..lines.len() {
+        let line = if n == first { initial } else { lines[n] }
+        let i = 0u64
+        while i < line.len() {
+            let quote = line.byte(i)
+            if quote == 93u8 { return n + 1 }
+            if quote == 35u8 { break }
+            i = i + 1
+            if quote != 34u8 && quote != 39u8 { continue }
+            let start = i
+            while i < line.len() && line.byte(i) != quote {
+                if line.byte(i) == 92u8 && i + 1 < line.len() { i = i + 1 }
+                i = i + 1
+            }
+            if i == line.len() { return n + 1 }
+            let spec = line[start..i].trim()
+            i = i + 1
+            let end = 0u64
+            while end < spec.len() && (is_ident_char(spec.byte(end)) || spec.byte(end) == 45u8 || spec.byte(end) == 46u8) {
+                end = end + 1
+            }
+            if end == 0 { continue }
+            let name = to_ascii_lower(spec[0..end].clone()).replace("_", "-").replace(".", "-")
+            entries.push(ManifestEntry { key: "$key.$name", value: spec, line: n + 1 })
+        }
+    }
+    lines.len()
+}
+
+priv fn package_entries(content: str, mut entries: Vec<ManifestEntry>) {
+    let t = marker_tokens(content, false)
+    let i = 0u64
+    while i + 2 < t.len() {
+        if t[i + 1].word != ":" || !is_ident_start(t[i].word.byte(0)) { i = i + 1; continue }
+        let key = t[i].word.clone()
+        let line = t[i].line
+        i = i + 2
+        let depth = 0u64
+        let dep = ""
+        let value = ""
+        let named = false
+        while i < t.len() {
+            let w = t[i].word.clone()
+            if depth == 0 && (w == "," || w == "}" || (i + 1 < t.len() && t[i + 1].word == ":")) { break }
+            if depth == 1 && w == "Dep" { value = "" }
+            if w == "[" || w == "{" { depth = depth + 1 }
+            if depth == 2 && w == "name" && i + 2 < t.len() && t[i + 1].word == ":" {
+                dep = strip_sql_ident_quotes(t[i + 2].word)
+            }
+            value.push(w)
+            i = i + 1
+            if (w == "]" || w == "}") && depth > 0 {
+                depth = depth - 1
+                if depth == 1 && !dep.is_empty() {
+                    entries.push(ManifestEntry { key: "$key.$dep", value, line })
+                    named = true
+                    value = ""
+                    dep = ""
+                }
+                if depth == 0 { break }
+            }
+        }
+        if !named { entries.push(ManifestEntry { key, value, line }) }
+    }
+}
+
+@derive(std.Json)
+struct Touch {
+    file: str,
+    key: str,
+    line: u64,
+    digest: str = "",
+}
+
+priv fn migration_prefix(path: str) -> str {
+    let name = path_basename_for_contracts(path)
+    if name.len() <= 19 || !name.ends_with(".sql") || name.byte(14) != 95u8 { return "" }
+    for i in 0..14 {
+        if name.byte(i) < 48u8 || name.byte(i) > 57u8 { return "" }
+    }
+    name[0..14].clone()
+}
+
+priv fn ddl_statements(text: str, file: str) -> Vec<Touch> {
+    let tokens = marker_tokens(text, true)
+    let out = Vec.new<Touch>()
+    let i = 0u64
+    while i + 2 < tokens.len() {
+        let op = to_ascii_lower(tokens[i].word)
+        if (op != "alter" && op != "create" && op != "drop") || to_ascii_lower(tokens[i + 1].word) != "table" {
+            i = i + 1
+            continue
+        }
+        let first = i
+        i = i + 2
+        if to_ascii_lower(tokens[i].word) == "if" {
+            i = i + 1
+            if i < tokens.len() && to_ascii_lower(tokens[i].word) == "not" { i = i + 1 }
+            if i >= tokens.len() || to_ascii_lower(tokens[i].word) != "exists" { continue }
+            i = i + 1
+        }
+        if i < tokens.len() && to_ascii_lower(tokens[i].word) == "only" { i = i + 1 }
+        while i + 2 < tokens.len() && tokens[i + 1].word == "." { i = i + 2 }
+        if i >= tokens.len() { break }
+        let table = to_ascii_lower(strip_sql_ident_quotes(tokens[i].word))
+        if table.is_empty() || !is_ident_start(table.byte(0)) { continue }
+        let stmt = ""
+        let j = first
+        while j < tokens.len() && tokens[j].word != ";" {
+            stmt.push(tokens[j].word)
+            stmt.push(" ")
+            j = j + 1
+        }
+        out.push(Touch { file: file.clone(), key: "table:$table", line: tokens[first].line, digest: content_hash_key(stmt) })
+        i = j
+    }
+    out
+}
+
+priv fn migration_changes(file: ChangedFile, blobs: Map<str, str>, mut out: Vec<Touch>) {
+    if !file.path.ends_with(".sql") || file.kind == .Deleted { return }
+    let stamp = migration_prefix(file.path)
+    if file.kind == .Added && !stamp.is_empty() {
+        out.push(Touch { file: file.path.clone(), key: "timestamp:$stamp", line: 1 })
+    }
+    if file.skip_kind != .None { return }
+    let .Some(cur) = resolve_blob_content(blobs, file.current_sha, file.current_content) else { return }
+    let base = resolve_blob_content(blobs, file.base_sha, file.base_content)
+    if file.kind != .Added && base.is_none() { return }
+    let old = Set.new<str>()
+    for t in ddl_statements(base ?? "", file.path) { old.insert(t.digest.clone()) }
+    for t in ddl_statements(cur, file.path) {
+        if !old.contains(t.digest) { out.push(t.clone()) }
+    }
+}

@@ -1909,7 +1909,9 @@ priv fn extract_sql(file: str, lines: Vec<str>, mut contract: FileContract) {
 
 priv fn extract_toml(file: str, lines: Vec<str>, mut contract: FileContract) {
     let section = ""
+    let next_line = 0u64
     for li in 0..lines.len() {
+        if li < next_line { continue }
         let raw = lines[li].clone()
         // Strip '#' comments outside quotes
         let cut = raw.len()
@@ -1949,11 +1951,16 @@ priv fn extract_toml(file: str, lines: Vec<str>, mut contract: FileContract) {
                 } else {
                     "$section.$key"
                 }
-                contract.manifest_entries.push(ManifestEntry {
-                    key: full_key.clone(),
-                    value: move val,
-                    line: li + 1u64,
-                })
+                let deps = full_key == "project.dependencies" || full_key.starts_with("project.optional-dependencies.")
+                if deps && val.starts_with("[") && file.ends_with("pyproject.toml") {
+                    next_line = python_requirements(lines, li, val, full_key, mut contract.manifest_entries)
+                } else {
+                    contract.manifest_entries.push(ManifestEntry {
+                        key: full_key.clone(),
+                        value: move val,
+                        line: li + 1u64,
+                    })
+                }
                 contract.fields.push(FieldItem {
                     owner: section.clone(),
                     name: move key,
@@ -2289,6 +2296,15 @@ pub fn extract_file_contract(file: str, content: str) -> FileContract {
         },
         .Tsv => extract_tsv(file, lines, mut contract),
         .Other => (),
+    }
+
+    if path_basename_for_contracts(file) == "package.json" {
+        if (try std.json.decode_value_bytes(std.bytes.of_str(content), 64u64)) is .Ok(root) {
+            contract.manifest_entries = []
+            json_manifest_entries(root, "", lines, mut contract.manifest_entries)
+        }
+    } else if path_basename_for_contracts(file) == "package.blood" {
+        package_entries(content, mut contract.manifest_entries)
     }
 
     // Extract CLI --flags for code/script files

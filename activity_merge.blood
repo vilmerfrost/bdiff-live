@@ -1,0 +1,110 @@
+namespace bdiff_live
+
+priv fn touch_pairs(a: str, left: Vec<Touch>, b: str, right: Vec<Touch>, sql: bool, mut report: ScanReport) {
+    if left.is_empty() || right.is_empty() { return }
+    let seen = Set.new<str>()
+    for x in left {
+        for y in right {
+            if x.key != y.key || (!sql && (x.file != y.file || x.digest == y.digest)) { continue }
+            if !seen.insert("${x.file}:${y.file}:${x.key}") { continue }
+            let kind = if sql { "MIGRATION_COLLISION" } else { "MANIFEST_CONTENTION" }
+            let detector = if sql { "migration" } else { "manifest" }
+            report.alerts.push(CollisionAlert {
+                kind, detector, severity: "warning", lane_a: a.clone(), file_a: x.file.clone(),
+                line_a: x.line, change_a: x.key.clone(), lane_b: b.clone(), file_b: y.file.clone(),
+                line_b: y.line, reference_b: y.key.clone(), summary: "$a and $b both change ${x.key}",
+            })
+            if sql { report.stats.migration_collisions = report.stats.migration_collisions + 1 }
+            else { report.stats.manifest_contentions = report.stats.manifest_contentions + 1 }
+        }
+    }
+}
+
+priv fn match_remote_calls(producer: ActiveLane, consumer: ActiveLane, mut report: ScanReport) {
+    for ch in producer.contract_changes {
+        if ch.kind != .FuncArityChanged && ch.kind != .FuncRenamed && ch.kind != .FuncRemoved { continue }
+        let lang = detect_lang(ch.file)
+        let module = if lang == .Blood { ch.module_ns.clone() } else { stem_of_path(ch.file) }
+        for file in consumer.consumers {
+            if detect_lang(file.file) != lang || !file.modules.contains(module) { continue }
+            for call in file.calls {
+                if call.n != ch.name || (ch.is_method && (call.f & 4) == 0) || (ch.file == file.file && ch.line == call.l) { continue }
+                let indexed = IndexedCall { wt_idx: 0, file_idx: 0, line: call.l, snippet: "",
+                    arg_count: call.a, has_spread: (call.f & 1) != 0, has_kw_spread: (call.f & 2) != 0,
+                    passed_kwargs: call.k.clone(), preceded_by_dot: (call.f & 4) != 0 }
+                if !call_breaks_contract(ch, indexed) { continue }
+                report.alerts.push(CollisionAlert {
+                    kind: "SEMANTIC_BREAK", detector: "signature", severity: "error", lane_a: producer.lane.clone(),
+                    file_a: ch.file.clone(), line_a: ch.line, change_a: ch.name.clone(), lane_b: consumer.lane.clone(),
+                    file_b: file.file.clone(), line_b: call.l, reference_b: "${call.a} arguments",
+                    summary: "Signature break on '${ch.name}' affects ${consumer.lane} in ${file.file}",
+                })
+                report.stats.signature_breaks = report.stats.signature_breaks + 1
+                break
+            }
+        }
+    }
+}
+
+priv fn remote_pairs(a: ActiveLane, b: ActiveLane, mut report: ScanReport) {
+    for path in a.touched_files {
+        if !b.touched_files.contains(path) { continue }
+        report.stats.shared_file_pairs = report.stats.shared_file_pairs + 1
+        report.stats.file_overlaps = report.stats.file_overlaps + 1
+        report.alerts.push(CollisionAlert {
+            kind: "FILE_OVERLAP", detector: "claim_overlap", severity: "warning", lane_a: a.lane.clone(),
+            file_a: path.clone(), line_a: 1, change_a: "active edit in other lane", lane_b: b.lane.clone(),
+            file_b: path.clone(), line_b: 1, reference_b: "active edit in other lane",
+            summary: "${a.lane} and ${b.lane} both modify $path",
+        })
+    }
+    touch_pairs(a.lane, a.manifest_keys, b.lane, b.manifest_keys, false, mut report)
+    match_remote_calls(a, b, mut report)
+}
+
+// Do not pass remote paths or refs to Git. Only local pairs have blobs for merge3.
+// Remote producers use the same signature, schema, flag and export matcher as claims.
+priv fn merge_activity(disc: DiscoveryResult, contracts: Vec<LaneContracts>, mut report: ScanReport) {
+    let locals = disc.active.len()
+    let lanes = Vec.new<ActiveLane>()
+    for i in 0..locals {
+        let c: Option<LaneContracts> = if disc.remote.is_empty() { .None } else { .Some(contracts[i].clone()) }
+        lanes.push(local_activity(disc.active[i], disc.blobs, c, false))
+    }
+    for remote in disc.remote {
+        report.worktrees.push(WorktreeSummary { lane: remote.lane.clone(), path: "", branch: remote.branch.clone(),
+            head_sha: remote.head_sha.clone(), merge_base: remote.merge_base.clone(),
+            commits_ahead: remote.head_sha != remote.merge_base, dirty_files: 0, changed_files: remote.touched_files.len() })
+        report.stats.total_worktrees = report.stats.total_worktrees + 1
+        report.stats.active_worktrees = report.stats.active_worktrees + 1
+        report.stats.files_analyzed = report.stats.files_analyzed + remote.touched_files.len()
+        lanes.push(remote.clone())
+    }
+    for i in 0..lanes.len() {
+        let texts = Vec.new<(str, str)>()
+        if i < locals && !disc.remote.is_empty() {
+            for f in disc.active[i].files {
+                if f.skip_kind != .None || is_secret_fenced_path(f.path) { continue }
+                if resolve_blob_content(disc.blobs, f.current_sha, f.current_content) is .Some(src) {
+                    if check_parse_incomplete(f.path, src).is_none() { texts.push((f.path.clone(), src)) }
+                }
+            }
+        }
+        for j in (i + 1)..lanes.len() {
+            touch_pairs(lanes[i].lane, lanes[i].sql_migrations, lanes[j].lane, lanes[j].sql_migrations, true, mut report)
+            if j < locals { continue }
+            remote_pairs(lanes[i], lanes[j], mut report)
+            if i >= locals {
+                match_remote_calls(lanes[j], lanes[i], mut report)
+                continue
+            }
+            let alerts = match_claimed_files_against_lane(lanes[j].lane, lanes[j].contract_changes, lanes[i].lane, texts)
+            for alert in alerts {
+                if alert.detector == "signature" { report.stats.signature_breaks = report.stats.signature_breaks + 1 }
+                else if alert.detector == "schema" { report.stats.schema_breaks = report.stats.schema_breaks + 1 }
+                else { report.stats.flag_export_breaks = report.stats.flag_export_breaks + 1 }
+                report.alerts.push(alert.clone())
+            }
+        }
+    }
+}

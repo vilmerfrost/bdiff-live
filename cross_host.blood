@@ -1,0 +1,84 @@
+namespace bdiff_live
+
+priv fn host_fixture(root: str, lane: str, producer: bool) needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.Fs.make_dir_all(root)?
+    t_init_repo(root)?
+    t_write(std.path.join(root, "rates.py"), "def compute_rate(x):\n    return x\n")?
+    t_write(std.path.join(root, "shared.txt"), "common\n")?
+    t_commit(root, "base")?
+    t_worktree(root, lane, "feature")?
+    std.sys.Fs.make_dir_all(std.path.join(lane, "ci"))?
+    let n = if producer { "2" } else { "3" }
+    t_write(std.path.join(lane, "shared.txt"), "private payload $n\n")?
+    t_write(std.path.join(lane, ".env"), "never publish this")?
+    t_write(std.path.join(lane, "ci/gate.toml"), "[checks]\nworkers = $n\n")?
+    t_write(std.path.join(lane, "pyproject.toml"), "[project]\nversion = \"0.0.$n\"\n")?
+    t_write(std.path.join(lane, "package.blood"), "Package { name: \"app\" version: \"0.0.$n\" }\n")?
+    if producer {
+        t_write(std.path.join(lane, "rates.py"), "def compute_rate(x, y):\n    return x + y\n")?
+        t_write(std.path.join(lane, "20261228000000_a.sql"), "ALTER TABLE public.orders ADD fee int;\n")?
+        t_write(std.path.join(lane, "20261228000001_x.sql"), "CREATE TABLE only_here (id int);\n")?
+    } else {
+        t_write(std.path.join(lane, "client.py"), "from rates import compute_rate\nresult = compute_rate(1)\n")?
+        t_write(std.path.join(lane, "20261228000000_b.sql"), "alter table IF EXISTS orders add amount int;\n")?
+        t_write(std.path.join(lane, "20261228000002_y.sql"), "-- DROP TABLE only_here;\nDROP TABLE IF EXISTS unrelated;\n")?
+    }
+    t_commit(lane, "feature")?
+}
+
+priv fn torture_cross_host() -> TortureCaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "cross-host fixture failed"
+    let ok = false
+    let result: Option<u8> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_hosts_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let path = tmp.join("remote.json")?
+        host_fixture(a, tmp.join("producer")?, true)?
+        host_fixture(b, tmp.join("consumer")?, false)?
+        let opts = default_scan_options()
+        opts.remote_paths.push(path.clone())
+        let passes = 0u64
+        let pairs = [(a.clone(), b.clone()), (b, a)]
+        for idx in 0..2 {
+            let reverse = idx == 1
+            let from = pairs[idx].0
+            let to = pairs[idx].1.clone()
+            let json = export_active(discover_worktrees(from, "main", true)?, "peer.local")?
+            if json.contains("private payload") || json.contains(".env") || json.contains("0.0.2")
+                || json.contains("return x") || json.contains(tmp.path()) || json.len() >= 50000 { break }
+            t_write(path, json)?
+            let report = run_scan_with_options(to, "main", true, opts)?
+            let hits = Set.new<str>()
+            for alert in report.alerts {
+                if alert.lane_a != "peer:feature" && alert.lane_b != "peer:feature" { continue }
+                if alert.kind == "MIGRATION_COLLISION" { hits.insert(alert.change_a.clone()) }
+                else { hits.insert("${alert.kind}:${alert.file_a}") }
+            }
+            detail = "reverse=$reverse alerts=${report.alerts.len()} matched=${hits.len()}"
+            if report.alerts.len() != 10 || hits.len() != 10 || !hits.contains("FILE_OVERLAP:shared.txt")
+                || !hits.contains("SEMANTIC_BREAK:rates.py") || !hits.contains("timestamp:20261228000000")
+                || !hits.contains("table:orders") { break }
+            let manifests = 0u64
+            for file in ["ci/gate.toml", "pyproject.toml", "package.blood"] {
+                if hits.contains("MANIFEST_CONTENTION:$file") && hits.contains("FILE_OVERLAP:$file") {
+                    manifests = manifests + 1
+                }
+            }
+            if manifests != 3 { break }
+            let claim = run_claim_check(ClaimCheckOptions { repo_path: to, branch: "feature", files: ["shared.txt"],
+                base_ref: "main", base_explicit: true, alerts_dir: "", remote_paths: [path.clone()], json_mode: true })
+            if !claim.error.is_empty() || claim.matches.len() != 1 || claim.matches[0].other_lane != "peer:feature" { break }
+            passes = passes + 1
+        }
+        ok = passes == 2
+        if ok { detail = "both directions: 4 overlaps, 1 signature, 2 migrations, 3 manifest keys, 0 false positives" }
+        0u8
+    }
+    TortureCaseResult { id: "torture_10_cross_host", name: "Cross-host active manifest and claims",
+        passed: ok && result.is_some(), elapsed_ms: timer.elapsed_ms(), detail }
+}

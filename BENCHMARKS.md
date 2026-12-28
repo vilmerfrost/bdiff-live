@@ -37,4 +37,4 @@ Peak for the 16-lane scan: `8.8 MB` RSS, `1.6 MB` physical footprint.
 
 ## Adversarial Torture Suite (`./bdiff-live torture-check --all`)
 
-All **9/9** adversarial torture checks pass in **`~5.0 s`** total (`29/29` unit & integration tests, `0` lint findings).
+The original nine checks ran in about 5 s with 29 unit and integration tests. The current gate adds a cross-host test for a total of 10 torture checks.

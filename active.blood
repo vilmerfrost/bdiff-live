@@ -1,0 +1,202 @@
+namespace bdiff_live
+
+// Reserve one byte for the trailing newline. Never truncate a lane to meet the cap.
+priv const ACTIVE_LIMIT: u64 = 49999u64
+
+@derive(std.Json)
+priv struct ActiveManifest {
+    host: str,
+    base: str,
+    worktrees: Vec<ActiveLane>,
+}
+
+@derive(std.Json)
+pub struct ActiveLane {
+    lane: str,
+    branch: str,
+    head_sha: str,
+    merge_base: str,
+    touched_files: Vec<str>,
+    contract_changes: Vec<ContractChange>,
+    sql_migrations: Vec<Touch>,
+    manifest_keys: Vec<Touch>,
+    consumers: Vec<Consumer> = [],
+}
+
+@derive(std.Json)
+struct Consumer {
+    file: str,
+    modules: Vec<str>,
+    calls: Vec<CallSite>,
+}
+
+// Short wire keys keep one record per distinct call shape within the export budget.
+@derive(std.Json)
+struct CallSite {
+    n: str, // name
+    l: u64, // line
+    a: u64, // arity
+    f: u64, // spread, keyword spread and dotted access
+    @std.Json(omit_empty)
+    k: Vec<str> = [],
+}
+
+priv fn host_label(raw: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == 46u8 || buf.len() == 63 { break }
+        if is_ident_char(c) || c == 45u8 { buf.push_byte(c) }
+        else { buf.push_byte(45u8) }
+    }
+    if buf.is_empty() { return "host" }
+    buf.to_str() ?? "host"
+}
+
+// Index call shape and module identifiers only. Never serialize source snippets,
+// argument expressions, literal defaults, imports or a worktree's disk location.
+priv fn collect_consumer(file: str, src: str, mut consumers: Vec<Consumer>) {
+    let lang = detect_lang(file)
+    if lang != .Python && lang != .Blood && lang != .TypeScript { return }
+    let targets = TargetSets { all_calls: true, funcs: Set.new(), flags: Set.new(), exports: Set.new(), fields: Set.new() }
+    let idx = RefIndexes { call_keys: Map.new(), call_buckets: [], flag_keys: Map.new(), flag_buckets: [],
+        export_keys: Map.new(), export_buckets: [], field_keys: Map.new(), field_buckets: [] }
+    index_file_references(0, 0, file, src, targets, mut idx)
+    if idx.call_keys.is_empty() { return }
+    let modules = Vec.new<str>()
+    if lang == .Blood {
+        let ns = extract_blood_namespace_from_text(src)
+        if !ns.is_empty() { modules.push(ns) }
+    } else {
+        for raw in src.lines() {
+            let line = strip_line_comment(raw, lang).trim()
+            if !line.starts_with("from ") && !line.starts_with("import ") && !line.contains("require(")
+                && !line.contains("import(") && !line.starts_with("export ") { continue }
+            let i = 0u64
+            while i < line.len() {
+                if !is_ident_start(line.byte(i)) { i = i + 1; continue }
+                let start = i
+                while i < line.len() && is_ident_char(line.byte(i)) { i = i + 1 }
+                let name = line[start..i].clone()
+                if !modules.contains(name) && ((lang == .Python && python_imports_module(line, name))
+                    || (lang == .TypeScript && ts_imports_module(line, name))) { modules.push(name) }
+            }
+        }
+    }
+    if modules.is_empty() { return }
+    let calls = Vec.new<CallSite>()
+    let seen = Set.new<str>()
+    for name in idx.call_keys.keys_view() {
+        if idx.call_keys.lookup(name) is .Some(b) {
+            for call in idx.call_buckets[b] {
+                let flags = if call.has_spread { 1u64 } else { 0u64 }
+                if call.has_kw_spread { flags = flags + 2 }
+                if call.preceded_by_dot { flags = flags + 4 }
+                let key = "$name:${call.arg_count}:$flags:${std.text.join(call.passed_kwargs, ",")}"
+                if seen.insert(key) {
+                    calls.push(CallSite { n: name.clone(), l: call.line, a: call.arg_count, f: flags, k: call.passed_kwargs.clone() })
+                }
+            }
+        }
+    }
+    consumers.push(Consumer { file: file.clone(), modules, calls })
+}
+
+priv fn add_keys(changes: Vec<ManifestKeyChange>, mut keys: Vec<Touch>) {
+    for k in changes {
+        keys.push(Touch { file: k.file.clone(), key: k.key.clone(), line: k.line, digest: content_hash_key(k.after) })
+    }
+}
+
+priv fn local_activity(wt: WorktreeInfo, blobs: Map<str, str>, contracts: Option<LaneContracts>, export: bool) -> ActiveLane {
+    let lane = ActiveLane { lane: wt.lane_name.clone(), branch: wt.branch.clone(), head_sha: wt.head_sha.clone(),
+        merge_base: wt.merge_base.clone(), touched_files: [], sql_migrations: [], contract_changes: [], manifest_keys: [] }
+    if contracts is .Some(c) {
+        lane.contract_changes = c.changes.clone()
+        for file in c.manifest_by_file.keys_view() {
+            if c.manifest_by_file.get_view(file) is .Some(keys) { add_keys(keys, mut lane.manifest_keys) }
+        }
+    }
+    for f in wt.files {
+        if is_secret_fenced_path(f.path) { continue }
+        migration_changes(f, blobs, mut lane.sql_migrations)
+        if !export && contracts.is_none() { continue }
+        lane.touched_files.push(f.path.clone())
+        if !export || f.skip_kind != .None || !is_contract_relevant_path(f.path) { continue }
+        let base = resolve_blob_content(blobs, f.base_sha, f.base_content)
+        let cur = resolve_blob_content(blobs, f.current_sha, f.current_content)
+        if (f.kind != .Added && base.is_none()) || (f.kind != .Deleted && cur.is_none()) { continue }
+        if cur is .Some(src) {
+            if check_parse_incomplete(f.path, src).is_some() { continue }
+            collect_consumer(f.path, src, mut lane.consumers)
+        }
+        let (changes, keys) = diff_file_contracts(f.path, base, cur)
+        add_keys(keys, mut lane.manifest_keys)
+        for c in changes {
+            let safe = c.clone()
+            safe.before = c.name.clone()
+            safe.after = match c.kind {
+                .FuncArityChanged => "arity ${c.new_min_args}..${c.new_max_args}",
+                .FuncRenamed => "renamed",
+                _ => "removed",
+            }
+            lane.contract_changes.push(safe)
+        }
+    }
+    lane
+}
+
+priv fn export_active(disc: DiscoveryResult, host: str) -> str fails { ScanError } {
+    let rows = Vec.new<ActiveLane>()
+    for wt in disc.active {
+        let lane = local_activity(wt, disc.blobs, .None, true)
+        if !lane.touched_files.is_empty() { rows.push(lane) }
+    }
+    let manifest = ActiveManifest { host: host_label(host), base: disc.base_ref.clone(), worktrees: rows }
+    let json = std.json.encode(manifest)
+    if json.len() >= ACTIVE_LIMIT {
+        fail ScanError.GitFailed { message: "active manifest exceeds 50 KB, narrow --branches" }
+    }
+    "$json\n"
+}
+
+priv fn valid_remote(row: ActiveLane) -> bool {
+    if row.lane.is_empty() || row.lane.contains(":") { return false }
+    let files = Set.new<str>()
+    for path in row.touched_files {
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..")
+            || is_secret_fenced_path(path) || !files.insert(path.clone()) { return false }
+    }
+    for c in row.contract_changes { if !files.contains(c.file) { return false } }
+    for c in row.consumers { if !files.contains(c.file) { return false } }
+    for k in row.manifest_keys { if !files.contains(k.file) { return false } }
+    for m in row.sql_migrations { if !files.contains(m.file) { return false } }
+    true
+}
+
+priv fn load_remote_lanes(paths: Vec<str>, base: str) -> Vec<ActiveLane> needs { std.sys.Fs } fails { ScanError } {
+    let lanes = Vec.new<ActiveLane>()
+    let seen = Set.new<str>()
+    for path in paths {
+        if is_secret_fenced_path(path) { fail ScanError.GitFailed { message: "refused secret-fenced manifest" } }
+        let remote = try {
+            let bytes = std.sys.Fs.read_regular_bounded(path, ACTIVE_LIMIT)?
+            std.json.decode<ActiveManifest>(bytes.to_str()?)?
+        } catch {
+            _ => fail ScanError.GitFailed { message: "cannot read --merge-remote manifest (expected JSON under 50 KB)" },
+        }
+        if remote.base != base || host_label(remote.host) != remote.host {
+            fail ScanError.GitFailed { message: "remote host or base mismatch" }
+        }
+        for row in remote.worktrees {
+            let id = "${remote.host}:${row.lane}"
+            if !valid_remote(row) || !seen.insert(id.clone()) {
+                fail ScanError.GitFailed { message: "invalid or duplicate remote lane" }
+            }
+            let lane = row.clone()
+            lane.lane = id
+            lanes.push(lane)
+        }
+    }
+    lanes
+}

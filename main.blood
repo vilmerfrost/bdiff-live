@@ -1,7 +1,10 @@
 namespace bdiff_live
 
+// One version source for --version and the hub's in-process binary inventory.
+priv const VERSION_BANNER: str = "bdiff-live 0.1.0"
+
 pub fn version() -> str {
-    "0.1.0"
+    VERSION_BANNER["bdiff-live ".len()..VERSION_BANNER.len()].clone()
 }
 
 pub fn run_scan(
@@ -20,6 +23,7 @@ pub fn run_scan_with_options(
 ) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
     let timer = std.time.Timer.start()
     let disc = discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
+    disc.remote = load_remote_lanes(opts.remote_paths, disc.base_ref)?
     let report = analyze_collisions(disc, 0u64)
     report.elapsed_ms = timer.elapsed_ms()
     report
@@ -64,7 +68,7 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--active-only] [--include-stale] [--max-age DAYS] [--branches b1,b2,...] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live export-active --repo PATH [--base main] [--active-only] [--host NAME] [--json]\n  bdiff-live scan --repo PATH [--merge-remote PATH]... [--base main] [--active-only] [--include-stale] [--max-age DAYS] [--branches b1,b2,...] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--merge-remote PATH]... [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -365,6 +369,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
 
     let alerts_dir = ""
     let files: Vec<str> = []
+    let remote_paths = Vec.new<str>()
     let branch = ""
     let repo_path = ""
     let base_ref = "main"
@@ -389,6 +394,10 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         } else if arg.starts_with("--alerts-dir=") {
             alerts_dir = arg[13..arg.len()].clone()
             i = i + 1u64
+        } else if arg == "--merge-remote" {
+            if i + 1 >= args.len() { return 2u8 }
+            remote_paths.push(args[i + 1].clone())
+            i = i + 2
         } else if arg == "--files" || arg == "--file" {
             if i + 1u64 >= args.len() {
                 return 0u8
@@ -412,7 +421,8 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             i = i + 1u64
         } else if arg == "--repo" {
             if i + 1u64 >= args.len() {
-                return 0u8
+                std.sys.Stdio.eprintln("claim-check requires a path after --repo")
+                return 2u8
             }
             repo_path = args[i + 1u64].clone()
             i = i + 2u64
@@ -440,6 +450,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
     }
 
     let res = run_claim_check(ClaimCheckOptions {
+        remote_paths,
         alerts_dir: move alerts_dir,
         files: move files,
         branch: move branch,
@@ -665,7 +676,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
 
     let first = args[0].clone()
     if first == "--version" || first == "-V" || first == "version" {
-        write_stdout_str("bdiff-live ${version()}\n")
+        write_stdout_str("$VERSION_BANNER\n")
         return 0u8
     }
     if first == "--help" || first == "-h" || first == "help" {
@@ -694,7 +705,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             if a == "--json" {
                 json_mode = true
             } else if a == "--all" {
-                // Default runs full 8-check adversarial torture suite
+                // Default runs full 10-check adversarial torture suite
             } else if a == "--help" || a == "-h" {
                 write_stdout_str(usage_text())
                 return 0u8
@@ -705,8 +716,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
         }
         return run_torture_cli(json_mode)
     }
-    if first != "scan" {
-        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'watch', 'alerts', 'claim-check', 'train-order', 'mcp', or 'torture-check')")
+    let exporting = first == "export-active"
+    if first != "scan" && !exporting {
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'export-active', 'watch', 'alerts', 'claim-check', 'train-order', 'mcp', or 'torture-check')")
         std.sys.Stdio.eprintln(usage_text())
         return 2u8
     }
@@ -716,6 +728,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     let base_explicit = false
     let json_mode = false
     let scan_opts = default_scan_options()
+    let host = ""
+    if exporting { repo_path = "" }
 
     let i: u64 = 1
     while i < args.len() {
@@ -726,6 +740,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
         } else if arg == "--json" {
             json_mode = true
             i = i + 1u64
+        } else if arg == "--host" && exporting {
+            if i + 1 >= args.len() { return 2u8 }
+            host = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--merge-remote" && !exporting {
+            if i + 1 >= args.len() { return 2u8 }
+            scan_opts.remote_paths.push(args[i + 1].clone())
+            i = i + 2
         } else if arg == "--include-lockfiles" {
             scan_opts.include_lockfiles = true
             i = i + 1u64
@@ -848,6 +870,16 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     }
 
     try {
+        if exporting {
+            if repo_path.is_empty() || scan_opts.include_stale {
+                std.sys.Stdio.eprintln("export-active requires --repo and active worktrees")
+                return 2u8
+            }
+            if host.is_empty() { host = std.sys.Env.hostname() ?? "host" }
+            let disc = discover_worktrees_with_options(repo_path, base_ref, base_explicit, scan_opts)?
+            write_stdout_str(export_active(disc, host)?)
+            return 0u8
+        }
         let report = run_scan_with_options(repo_path, base_ref, base_explicit, scan_opts)?
         if json_mode {
             write_stdout_str(format_json_report(report))

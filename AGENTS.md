@@ -24,7 +24,8 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bdiff-live`)
-- Run `./bdiff-live torture-check --all --json` (`9/9` torture checks) after worktree, contract, merge3, watch, or MCP edits.
+- Check `export-active --json` and repeated `--merge-remote` in `scan` and `claim-check`. Keep exports below 50 KB and free of source text and fenced paths. Check #10 covers both directions, SQL targets and manifest keys.
+- Run `./bdiff-live torture-check --all --json` (`10/10` torture checks) after worktree, contract, merge3, watch, or MCP edits.
 - Send `<= 32 KB`, then drain `stdout` before writing the next batch when feeding `git cat-file --batch` to avoid `64 KB` pipe deadlocks on macOS and Linux. Preserve `~20 ms` live `--repo` (`0.12 ms` cached `--alerts-dir`) `claim-check` latency.
 - Kill switch: `BDIFF_OFF=1` or its alias `BDIFF_LIVE_OFF=1` stops `claim-check` (exit `0`; empty stdout in text mode, valid JSON with `"disabled":true` under `--json`) and MCP only. It does NOT stop `scan`.
 - `claim-check` exits `0` even with conflicts, but exits `2` with a reason (`error` in `--json`, `isError` over MCP) when `--repo` is missing or git cannot scan it. Never turn "could not check" into "0 conflicts".

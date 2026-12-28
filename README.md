@@ -63,6 +63,23 @@ Git was faster with 4 lanes. Each repository held two breaks: bdiff-live found b
 
 Very large setups are still slow: a real repository with 144 worktrees took 4 to 12 seconds, most of it in `git status`. [All measurements](STATUS.md#anonymized-benchmarks-macos-release-build)
 
+## Compare active lanes across hosts
+
+```sh
+bdiff-live export-active --repo . --base main --host east --json > /tmp/east.json
+# Copy the JSON to the other machine, then run these there.
+bdiff-live scan --repo . --merge-remote /tmp/east.json --json
+bdiff-live claim-check --repo . --files src/api.py --merge-remote /tmp/east.json --json
+```
+
+Repeat `--merge-remote` for more hosts. Use distinct host labels and the same base ref. The default label is the short hostname with unsafe characters replaced. The export contains active lanes, branch and commit IDs, relative paths, contract and call metadata, migration targets and changed keys with value fingerprints. It excludes fenced files, file bodies and worktree directories. A manifest must fit below 50 KB. Use `--branches` to narrow a large export. Invalid, duplicate or incompatible remote lanes fail the scan.
+
+Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`. Only local pairs have enough source for a three-way merge. The scanner compares exported signatures against calls in either direction. A remote claim requires a live repository and bypasses the alerts cache.
+
+`MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
+
+The release gate is `./bdiff-live torture-check --all` (10/10).
+
 ## Build
 
 ```sh

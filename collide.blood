@@ -26,6 +26,7 @@ pub struct ParseIncompleteFile {
 
 @derive(std.Json)
 pub struct ScanStats {
+    pub migration_collisions: u64 = 0,
     pub total_worktrees: u64,
     pub active_worktrees: u64,
     pub clean_skipped: u64,
@@ -113,6 +114,7 @@ priv struct IndexedRef {
 }
 
 priv struct TargetSets {
+    all_calls: bool = false,
     funcs: Set<str>,
     flags: Set<str>,
     exports: Set<str>,
@@ -840,7 +842,7 @@ priv fn index_file_references(
 ) {
     let lang = detect_lang(file_path)
     let lines = content.lines()
-    let want_funcs = !targets.funcs.is_empty()
+    let want_funcs = targets.all_calls || !targets.funcs.is_empty()
     let want_flags = !targets.flags.is_empty()
     let want_exports = !targets.exports.is_empty()
     let want_fields = !targets.fields.is_empty()
@@ -992,7 +994,7 @@ priv fn index_file_references(
                 while j < n && is_ident_char(code.byte(j)) {
                     j = j + 1u64
                 }
-                let hit_func = want_funcs && targets.funcs.contains(code[start..j])
+                let hit_func = targets.all_calls || (want_funcs && targets.funcs.contains(code[start..j]))
                 let hit_exp = want_exports && !is_exp_def && targets.exports.contains(code[start..j])
                 let hit_field = want_fields && targets.fields.contains(code[start..j])
                 if !hit_func && !hit_exp && !hit_field {
@@ -1030,7 +1032,7 @@ priv fn index_file_references(
                 }
                 let is_call = p_call < n && code.byte(p_call) == 40u8
 
-                if want_funcs && is_call && !is_fn_def && targets.funcs.contains(tok) {
+                if want_funcs && is_call && !is_fn_def && (targets.all_calls || targets.funcs.contains(tok)) {
                     let (argc, has_spread, has_kw_spread, passed_kwargs) = count_call_args(lines, li, p_call)
                     push_indexed_call(mut idx.call_keys, mut idx.call_buckets, tok, IndexedCall {
                         wt_idx,
@@ -2497,7 +2499,7 @@ pub fn analyze_collisions(
 
     let parse_incomplete_files = parse_incomplete.len()
 
-    ScanReport {
+    let report = ScanReport {
         version: version(),
         repo: disc.repo_path.clone(),
         base: disc.base_ref.clone(),
@@ -2528,6 +2530,8 @@ pub fn analyze_collisions(
         parse_incomplete: move parse_incomplete,
         alerts: move alerts,
     }
+    merge_activity(disc, lane_contracts, mut report)
+    report
 }
 
 // Fast single-pass contract matcher for `bdiff-live claim-check`:

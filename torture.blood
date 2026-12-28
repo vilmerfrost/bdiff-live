@@ -1516,6 +1516,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c7 = run_torture_train_order_complex_graph()
     let c8 = run_torture_mcp_hammer_and_secret_fence()
     let c9 = run_torture_lockfile_contention_30_worktrees()
+    let c10 = torture_cross_host()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1525,11 +1526,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c7.passed
         && c8.passed
         && c9.passed
+        && c10.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10],
     }
 }
 

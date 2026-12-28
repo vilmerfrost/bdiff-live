@@ -1,6 +1,7 @@
 namespace bdiff_live
 
 pub struct ClaimCheckOptions {
+    pub remote_paths: Vec<str> = [],
     pub alerts_dir: str,
     pub files: Vec<str>,
     pub branch: str,
@@ -532,8 +533,11 @@ pub fn run_claim_check(
     }
 
     // Path A: Ultra-fast (<2 ms) read from `bdiff-live watch` alerts cache
-    if run_claim_check_cached_fs(opts) is .Some(cached) {
-        return cached
+    if opts.remote_paths.is_empty() {
+        if run_claim_check_cached_fs(opts) is .Some(cached) { return cached }
+    }
+    if opts.repo_path.is_empty() {
+        return claim_check_failed(move norm_branch, ScanError.InvalidRepo { path: "", reason: "--repo is required for a live scan" })
     }
 
     let timer = std.time.Timer.start()
@@ -570,6 +574,10 @@ pub fn run_claim_check(
         .Err(e) => return claim_check_failed(move norm_branch, move e),
     }
 
+    disc.remote = match (try load_remote_lanes(opts.remote_paths, disc.base_ref)) {
+        .Ok(lanes) => lanes,
+        .Err(e) => return claim_check_failed(move norm_branch, move e),
+    }
     // Extract active lanes' contract changes + find claiming branch's worktree path
     let claim_wt_path = ""
     for kw in disc.all_worktrees {
@@ -616,6 +624,12 @@ pub fn run_claim_check(
         })
     }
 
+    for remote in disc.remote {
+        other_lane_snaps.push(LaneClaimSnapshot {
+            lane: remote.lane.clone(), branch: remote.branch.clone(), worktree: "",
+            changed_files: remote.touched_files.clone(), contract_changes: remote.contract_changes.clone(),
+        })
+    }
     let report = analyze_collisions(disc, 0u64)
 
     let matches: Vec<ClaimHeadsUp> = []
