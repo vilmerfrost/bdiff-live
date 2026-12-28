@@ -9,7 +9,7 @@ Run `scan` for a single check, or leave `watch` running and let agents ask befor
 
 | Command | What it does |
 |---|---|
-| `scan` | Checks all worktrees once. `--active-only` skips idle, merged and stale ones. |
+| `scan` | Checks the active worktrees once. It skips those idle for 7 days, and merged ones idle for a day. `--active-only` states that default, `--include-stale` checks everything and `--max-age DAYS` changes the limit. |
 | `watch` | Keeps checking as files change and writes alerts to a folder you choose with `--alerts-dir`. |
 | `alerts` | Reads that folder. Filter with `--branch` or `--worktree`. |
 | `claim-check` | Tells an agent whether another lane already touches the files it wants to edit. |
