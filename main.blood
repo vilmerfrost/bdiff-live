@@ -345,8 +345,21 @@ priv fn run_alerts_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 }
 
 priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    // Instant 0-byte exit 0 when BDIFF_OFF=1 (never blocks a claim!)
+    // Instant exit 0 when BDIFF_OFF=1 or BDIFF_LIVE_OFF=1 (never blocks a claim!)
+    // Emit valid JSON when --json is requested so JSON consumers never fail on empty stdout.
     if is_bdiff_off() {
+        let want_json = false
+        let j: u64 = 1u64
+        while j < args.len() {
+            if args[j] == "--json" {
+                want_json = true
+                break
+            }
+            j = j + 1u64
+        }
+        if want_json {
+            write_stdout_str("{\"version\":\"${version()}\",\"disabled\":true,\"source\":\"disabled\",\"branch\":\"\",\"files\":[],\"secret_files_skipped\":0,\"elapsed_us\":0,\"matches\":[]}\n")
+        }
         return 0u8
     }
 

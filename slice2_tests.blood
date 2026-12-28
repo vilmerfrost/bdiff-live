@@ -245,7 +245,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
         assert(r_fallback.matches.len() == 1u64)
         assert(r_fallback.matches[0].kind == "SEMANTIC_BREAK")
 
-        // 6. BDIFF_OFF=1 -> instant disabled 0-byte result
+        // 6. BDIFF_OFF=1 and BDIFF_LIVE_OFF=1 -> instant disabled result
         let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
         provide { std.sys.Env.Overlay(move patch) } {
             let r_off = run_claim_check(ClaimCheckOptions {
@@ -260,6 +260,23 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
             assert(r_off.disabled)
             assert(r_off.matches.is_empty())
             assert(format_claim_check_text(r_off).is_empty())
+        }
+        let patch_alias = std.sys.EnvPatch.new().set("BDIFF_LIVE_OFF", "1")?
+        provide { std.sys.Env.Overlay(move patch_alias) } {
+            assert(is_bdiff_off())
+            let r_off2 = run_claim_check(ClaimCheckOptions {
+                alerts_dir: alerts_dir.clone(),
+                files: ["checkout.py"],
+                branch: "lane/consumer",
+                repo_path: repo.clone(),
+                base_ref: "main",
+                base_explicit: true,
+                json_mode: true,
+            })
+            assert(r_off2.disabled)
+            assert(r_off2.matches.is_empty())
+            let j_off = format_claim_check_json(r_off2)
+            assert(j_off.contains("\"disabled\": true"))
         }
     }
 }

@@ -38,14 +38,18 @@ pub struct ClaimCheckResult {
     pub matches: Vec<ClaimHeadsUp>,
 }
 
-pub fn is_bdiff_off() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("BDIFF_OFF") {
+priv fn is_truthy_env(var_name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(var_name) {
         .Some(v) => {
             let norm = to_ascii_lower(v.trim())
             norm == "1" || norm == "true" || norm == "yes" || norm == "on"
         },
         .None => false,
     }
+}
+
+pub fn is_bdiff_off() -> bool needs { std.sys.Env } {
+    is_truthy_env("BDIFF_OFF") || is_truthy_env("BDIFF_LIVE_OFF")
 }
 
 pub fn strip_branch_prefix(name: str) -> str {
