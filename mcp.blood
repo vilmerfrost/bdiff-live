@@ -234,6 +234,9 @@ priv fn handle_mcp_tool_call(
             base_explicit,
             json_mode: fmt != "text",
         })
+        if !res.error.is_empty() {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: ${res.error}", true))
+        }
         let out = if fmt == "text" {
             format_claim_check_text(res)
         } else {

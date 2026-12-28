@@ -36,6 +36,9 @@ pub struct ClaimCheckResult {
     pub secret_files_skipped: u64,
     pub elapsed_us: u64,
     pub matches: Vec<ClaimHeadsUp>,
+    /// Why nothing was checked. Non-empty means `matches` says nothing about conflicts.
+    @std.Json(omit_empty)
+    pub error: str = "",
 }
 
 priv fn is_truthy_env(var_name: str) -> bool needs { std.sys.Env } {
@@ -471,11 +474,35 @@ pub fn run_claim_check_cached_fs(
     })
 }
 
+priv fn claim_check_failed(move branch: str, move err: ScanError) -> ClaimCheckResult {
+    let why = match err {
+        .InvalidRepo { path, reason } => {
+            let shown = if is_secret_fenced_path(path) { "<redacted>" } else { path }
+            "invalid repo '$shown': $reason"
+        },
+        .InvalidBase { base_ref, reason } => "invalid base ref '$base_ref': $reason",
+        .GitFailed { message } => "git failure: $message",
+    }
+    ClaimCheckResult {
+        version: version(),
+        disabled: false,
+        source: "error",
+        branch: move branch,
+        files: [],
+        secret_files_skipped: 0u64,
+        elapsed_us: 0u64,
+        matches: [],
+        error: move why,
+    }
+}
+
 // Sub-2ms non-blocking file-claim heads-up:
 //   - Honors BDIFF_OFF=1 (instant 0-work disabled result)
 //   - Strict secret fencing before any stat/read/git call
 //   - Reads watch's live alert + contract cache when --alerts-dir is present
 //   - Falls back to a quick read-only scan only when --alerts-dir is absent or uninitialized
+//   - Sets `error` when the given repo is missing or cannot be scanned: "could not check" must
+//     never read as "0 conflicts"
 pub fn run_claim_check(
     opts: ClaimCheckOptions,
 ) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -492,6 +519,16 @@ pub fn run_claim_check(
             elapsed_us: 0u64,
             matches: [],
         }
+    }
+
+    if !opts.repo_path.is_empty() && !(std.sys.Fs.exists(opts.repo_path) ?? false) {
+        return claim_check_failed(
+            move norm_branch,
+            ScanError.InvalidRepo {
+                path: opts.repo_path.clone(),
+                reason: "repository path does not exist",
+            },
+        )
     }
 
     // Path A: Ultra-fast (<2 ms) read from `bdiff-live watch` alerts cache
@@ -530,18 +567,7 @@ pub fn run_claim_check(
     let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
     let disc = match (try discover_worktrees(repo, base_ref, opts.base_explicit)) {
         .Ok(d) => move d,
-        .Err(_) => {
-            return ClaimCheckResult {
-                version: version(),
-                disabled: false,
-                source: "empty",
-                branch: move norm_branch,
-                files: move clean_files,
-                secret_files_skipped: secret_skipped,
-                elapsed_us: timer.elapsed_ns() / 1000u64,
-                matches: [],
-            }
-        },
+        .Err(e) => return claim_check_failed(move norm_branch, move e),
     }
 
     // Extract active lanes' contract changes + find claiming branch's worktree path

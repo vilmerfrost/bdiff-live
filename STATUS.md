@@ -100,7 +100,7 @@ Synthetic 16-worktree / 200-file Python repo with `bdiff-live watch --debounce-m
 
 | Operation | Measured Latency | Notes |
 |---|---:|---|
-| `bdiff-live claim-check` (cross-lane arity/flag break via `--alerts-dir`) | **`0.12 ms`** (`116–122 µs`) internal | `<2 ms` target; catches breaks on claimed files & imports; exit `0` always |
+| `bdiff-live claim-check` (cross-lane arity/flag break via `--alerts-dir`) | **`0.12 ms`** (`116–122 µs`) internal | `<2 ms` target; catches breaks on claimed files & imports; exit `0` even with conflicts, `2` when `--repo` cannot be scanned |
 | `bdiff-live claim-check` (unrelated clean claim) | **`0.13 ms`** (`130 µs`) internal | `0`-byte text output; secret-fenced paths skipped with `0` reads/leaks |
 | `bdiff-live claim-check` with `BDIFF_OFF=1` | **`0 µs`** | Instant `0`-byte stdout, exit `0` |
 | `bdiff-live train-order --json` | `~55 ms` (scan) / `<1 ms` (`--alerts-dir`) | Verified end-to-end with `bmerge plan --bdiff-json`; flags 3-way text conflicts & breaks cycles deterministically |

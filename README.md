@@ -5,7 +5,16 @@
 
 bdiff-live compares the git worktrees of one repository and reports the changes that will break each other, before anyone merges. It is a single native [Blood](https://blood-lang.org) binary and only reads your worktrees.
 
-Early work: `bdiff-live scan` checks once, when you run it. The `watch` mode that gives the project its name comes next.
+Run `scan` for a single check, or leave `watch` running and let agents ask before they edit a file.
+
+| Command | What it does |
+|---|---|
+| `scan` | Checks all worktrees once. `--active-only` skips idle, merged and stale ones. |
+| `watch` | Keeps checking as files change and writes alerts to a folder you choose with `--alerts-dir`. |
+| `alerts` | Reads that folder. Filter with `--branch` or `--worktree`. |
+| `claim-check` | Tells an agent whether another lane already touches the files it wants to edit. |
+| `train-order` | Suggests an order for merging the branches. [bmerge](https://github.com/vilmerfrost/bmerge) can read its `--json` output. |
+| `mcp` | Offers the same checks to any MCP client. |
 
 ## What git misses
 
@@ -28,6 +37,17 @@ $ bdiff-live scan --repo .
 
 It reads Python, Blood, TypeScript, JavaScript, SQL, TOML, JSON and TSV. Files that look like secrets, such as `.env` and `*.pem`, are never opened.
 
+## Before an agent edits a file
+
+```console
+$ bdiff-live claim-check --repo . --files main.blood
+bdiff-live heads-up: [FILE_OVERLAP] main already modifies claimed main.blood
+```
+
+This took about 20 ms on a small repository, or about 0.12 ms with `--alerts-dir` and a running `watch`. A warning still exits with 0, because the check never blocks an edit. If `--repo` is missing or git can't scan it, `claim-check` prints the reason and exits with 2, since "could not check" is not the same as "no conflicts".
+
+`BDIFF_OFF=1` or `BDIFF_LIVE_OFF=1` turns `claim-check` and `mcp` off. `claim-check --json` then prints valid JSON with `"disabled": true` and exits with 0. `scan` still runs.
+
 ## Scan benchmarks
 
 Median of 25 rounds on an Apple M5 that was also running other work. The test repository has 200 Python files, and each lane has one committed change. `merge-tree` runs `git merge-tree` once for every pair of lanes. Shorter bars are better. Each panel uses its own scale.
@@ -46,8 +66,8 @@ Very large setups are still slow: a real repository with 144 worktrees took 4 to
 ## Build
 
 ```sh
-blood check && blood test              # needs Blood 0.0.23 and git
-blood build --release -o bdiff-live    # makes ./bdiff-live, about 1 MB
+blood check && blood test              # needs Blood 0.0.25 and git
+blood build --release -o bdiff-live    # makes ./bdiff-live, about 2.3 MB
 ```
 
 Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. A scan that finds breaks still exits with 0, so scripts should read `alerts` in the JSON.

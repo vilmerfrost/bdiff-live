@@ -449,6 +449,10 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         json_mode,
     })
 
+    let unchecked = !res.error.is_empty()
+    if unchecked {
+        std.sys.Stdio.eprintln("bdiff-live claim-check: ${res.error}")
+    }
     if json_mode {
         write_stdout_str(format_claim_check_json(res))
     } else {
@@ -457,7 +461,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             write_stdout_str(txt)
         }
     }
-    0u8
+    if unchecked { 2u8 } else { 0u8 }
 }
 
 priv fn run_train_order_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {

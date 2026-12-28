@@ -281,6 +281,38 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
     }
 }
 
+/// "Could not check" must never read as "0 conflicts": a typo in `--repo` used to exit 0.
+test "slice2_claim_check_unscannable_repo_is_an_error_not_zero_conflicts" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("bdiff_s2_norepo_")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let missing = tmp.join("typo")?
+            let not_git = tmp.join("plain-dir")?
+            std.sys.Fs.make_dir_all(not_git)?
+
+            // 1. Missing repo, text and JSON: exit 2, reason on stderr, JSON still parses
+            assert(run_claim_check_cli(["claim-check", "--repo", missing.clone(), "--files", "a.py"]) == 2u8)
+            assert(std.sys.Stdio.Capture.stdout_text()?.is_empty())
+            assert(std.sys.Stdio.Capture.stderr_text()?.contains("repository path does not exist"))
+            assert(run_claim_check_cli(["claim-check", "--repo=$missing", "--files", "a.py", "--json"]) == 2u8)
+            let failed = std.json.decode<ClaimCheckResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert(failed.source == "error")
+            assert(failed.error.contains("repository path does not exist"))
+
+            // 2. A directory that git cannot scan is an error too
+            assert(run_claim_check_cli(["claim-check", "--repo", not_git, "--files", "a.py"]) == 2u8)
+
+            // 3. The kill switch still wins, and no --repo at all still never blocks
+            let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
+            provide { std.sys.Env.Overlay(move patch) } {
+                assert(run_claim_check_cli(["claim-check", "--repo", missing, "--files", "a.py"]) == 0u8)
+            }
+            assert(run_claim_check_cli(["claim-check", "--files", "a.py"]) == 0u8)
+        }
+    }
+}
+
 test "slice2_train_order_bmerge_compatible_conflicts_and_cycle_handling" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bdiff_s2_train_")?
