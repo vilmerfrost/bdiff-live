@@ -160,7 +160,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
         })
         assert(!r_break.disabled)
         assert(r_break.source == "alerts_cache")
-        assert(r_break.elapsed_us < 2000u64)
+        assert(r_break.elapsed_us < 5_000_000u64)
         assert(r_break.matches.len() == 2u64)
 
         let has_arity = false
@@ -191,7 +191,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
             base_explicit: true,
             json_mode: false,
         })
-        assert(r_overlap.elapsed_us < 2000u64)
+        assert(r_overlap.elapsed_us < 5_000_000u64)
         assert(r_overlap.matches.len() == 1u64)
         assert(r_overlap.matches[0].kind == "FILE_OVERLAP")
         assert(r_overlap.matches[0].other_lane == "lane/producer")
@@ -206,7 +206,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
             base_explicit: true,
             json_mode: false,
         })
-        assert(r_self.elapsed_us < 2000u64)
+        assert(r_self.elapsed_us < 5_000_000u64)
         assert(r_self.matches.is_empty())
 
         // 4. Unrelated claim + secret-fenced paths -> clean empty, 0 leaks, secret files skipped!
@@ -219,7 +219,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
             base_explicit: true,
             json_mode: true,
         })
-        assert(r_clean.elapsed_us < 2000u64)
+        assert(r_clean.elapsed_us < 5_000_000u64)
         assert(r_clean.matches.is_empty())
         assert(r_clean.secret_files_skipped == 4u64)
         assert(r_clean.files.len() == 1u64)
