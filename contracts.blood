@@ -16,6 +16,7 @@ pub enum Lang {
 
 pub struct FuncSig {
     pub name: str,
+    pub owner: str,
     pub min_args: u64,
     pub max_args: u64,
     pub req_kwonly: Vec<str>,
@@ -53,6 +54,7 @@ pub struct ManifestEntry {
 }
 
 pub struct FileContract {
+    pub module_ns: str,
     pub funcs: Vec<FuncSig>,
     pub exports: Vec<ExportItem>,
     pub fields: Vec<FieldItem>,
@@ -76,6 +78,7 @@ pub struct ContractChange {
     pub kind: ContractChangeKind,
     pub name: str,
     pub owner: str,
+    pub module_ns: str,
     pub detail_kind: str,
     pub file: str,
     pub line: u64,
@@ -364,58 +367,205 @@ priv fn collect_paren_body(lines: Vec<str>, start_line: u64, open_paren_idx: u64
     out.to_str() ?? ""
 }
 
-// Extract CLI `--flag` strings from quoted literals in any source file
-priv fn extract_cli_flags(file: str, lines: Vec<str>, mut flags: Vec<FlagItem>) {
-    let seen: Set<str> = Set.new()
-    for li in 0..lines.len() {
-        let line = lines[li].clone()
-        let n = line.len()
-        let i: u64 = 0
-        while i + 3u64 < n {
-            let b = line.byte(i)
-            if b == 34u8 || b == 39u8 {
-                let q = b
-                let j = i + 1u64
-                if j + 2u64 < n && line.byte(j) == 45u8 && line.byte(j + 1u64) == 45u8 {
-                    let k = j + 2u64
-                    if k < n && is_ident_start(line.byte(k)) {
-                        while k < n && is_flag_char(line.byte(k)) {
-                            k = k + 1u64
-                        }
-                        // Ensure flag ends at closing quote, '=', space, or comma
-                        if k < n {
-                            let end_b = line.byte(k)
-                            if end_b == q || end_b == 61u8 || end_b == 32u8 || end_b == 44u8 {
-                                let flag = line[j..k].clone()
-                                if flag.len() >= 4u64 && !seen.contains(flag) {
-                                    seen.insert(flag.clone())
-                                    flags.push(FlagItem {
-                                        flag: move flag,
-                                        file: file.clone(),
-                                        line: li + 1u64,
-                                    })
-                                }
+priv fn is_flag_decl_call_opener(trimmed: str) -> bool {
+    trimmed.contains("add_argument(")
+        || trimmed.contains("add_option(")
+        || trimmed.contains("click.option(")
+        || trimmed.contains("@option(")
+        || trimmed.contains("typer.Option(")
+        || trimmed.contains("Flag(")
+        || trimmed.contains("flag.String(")
+        || trimmed.contains("flag.Bool(")
+        || trimmed.contains("flag.Int(")
+        || trimmed.contains("flag.Float(")
+        || trimmed.contains("flag.Var(")
+        || trimmed.contains("define_flag(")
+        || trimmed.contains(".option(")
+        || trimmed.contains(".requiredOption(")
+        || trimmed.contains("getopt(")
+}
+
+priv fn is_flag_decl_line(trimmed: str) -> bool {
+    if is_flag_decl_call_opener(trimmed) {
+        return true
+    }
+    if trimmed.contains("== \"--")
+        || trimmed.contains("== '--")
+        || trimmed.contains("!= \"--")
+        || trimmed.contains("!= '--")
+        || trimmed.contains(".starts_with(\"--")
+        || trimmed.contains(".starts_with('--")
+        || trimmed.contains(".startswith(\"--")
+        || trimmed.contains(".startswith('--")
+        || trimmed.contains(".startsWith(\"--")
+        || trimmed.contains(".startsWith('--")
+        || trimmed.contains("case \"--")
+        || trimmed.contains("case '--")
+        || trimmed.contains("in (\"--")
+        || trimmed.contains("in ('--")
+    {
+        return true
+    }
+    // Match/switch arm: `"--flag" =>` or `'--flag':`
+    if (trimmed.starts_with("\"--") || trimmed.starts_with("'--"))
+        && (trimmed.contains("=>") || trimmed.contains(":"))
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_command_invocation_line(trimmed: str) -> bool {
+    trimmed.contains("subprocess.")
+        || trimmed.contains("Popen(")
+        || trimmed.contains("check_call(")
+        || trimmed.contains("check_output(")
+        || trimmed.contains("uv run ")
+        || trimmed.contains("\"uv\", \"run\"")
+        || trimmed.contains("'uv', 'run'")
+}
+
+priv fn extract_quoted_flags_on_line(
+    file: str,
+    line: str,
+    line_no: u64,
+    mut seen: Set<str>,
+    mut flags: Vec<FlagItem>,
+) {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 3u64 < n {
+        let b = line.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            let j = i + 1u64
+            if j + 2u64 < n && line.byte(j) == 45u8 && line.byte(j + 1u64) == 45u8 {
+                let k = j + 2u64
+                if k < n && is_ident_start(line.byte(k)) {
+                    while k < n && is_flag_char(line.byte(k)) {
+                        k = k + 1u64
+                    }
+                    // Ensure flag ends at closing quote, '=', space, or comma
+                    if k < n {
+                        let end_b = line.byte(k)
+                        if end_b == q || end_b == 61u8 || end_b == 32u8 || end_b == 44u8 {
+                            let flag = line[j..k].clone()
+                            if flag.len() >= 4u64 && !seen.contains(flag) {
+                                seen.insert(flag.clone())
+                                flags.push(FlagItem {
+                                    flag: move flag,
+                                    file: file.clone(),
+                                    line: line_no,
+                                })
                             }
                         }
                     }
                 }
-                // Advance past string literal
-                let p = i + 1u64
-                let esc = false
-                while p < n {
-                    let pb = line.byte(p)
-                    if esc {
-                        esc = false
-                    } else if pb == 92u8 {
-                        esc = true
-                    } else if pb == q {
-                        break
-                    }
-                    p = p + 1u64
+            }
+            // Advance past string literal
+            let p = i + 1u64
+            let esc = false
+            while p < n {
+                let pb = line.byte(p)
+                if esc {
+                    esc = false
+                } else if pb == 92u8 {
+                    esc = true
+                } else if pb == q {
+                    break
                 }
-                i = p + 1u64
-            } else {
-                i = i + 1u64
+                p = p + 1u64
+            }
+            i = p + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn count_paren_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let quote: u8 = 0u8
+    let esc = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if esc { esc = false }
+            else if b == 92u8 { esc = true }
+            else if b == quote { quote = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 40u8 {
+            delta = delta + 1
+        } else if b == 41u8 {
+            delta = delta - 1
+        }
+    }
+    delta
+}
+
+// Extract CLI `--flag` definitions ONLY from real parser declaration contexts
+// (add_argument, add_option, click.option, typer.Option, Flag, arg == "--...",
+// .starts_with("--..."), case "--...", match arms, and shell `case` arms),
+// NEVER from subprocess / `uv run` / command-invocation string lists.
+priv fn extract_cli_flags(file: str, lines: Vec<str>, mut flags: Vec<FlagItem>) {
+    let seen: Set<str> = Set.new()
+    let decl_paren_depth: i64 = 0
+    let is_shell = to_ascii_lower(file).ends_with(".sh")
+        || to_ascii_lower(file).ends_with(".bash")
+        || to_ascii_lower(file).ends_with(".zsh")
+
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//") {
+            continue
+        }
+
+        let in_decl = decl_paren_depth > 0
+        let opens_call = is_flag_decl_call_opener(trimmed)
+        let is_decl = in_decl || is_flag_decl_line(trimmed)
+
+        if opens_call && decl_paren_depth == 0 {
+            let d = count_paren_delta(trimmed)
+            if d > 0 {
+                decl_paren_depth = d
+            }
+        } else if decl_paren_depth > 0 {
+            decl_paren_depth = decl_paren_depth + count_paren_delta(trimmed)
+            if decl_paren_depth < 0 {
+                decl_paren_depth = 0
+            }
+        }
+
+        if is_decl && (!is_command_invocation_line(trimmed) || opens_call) {
+            extract_quoted_flags_on_line(file, raw, li + 1u64, mut seen, mut flags)
+            continue
+        }
+
+        // Shell `case` pattern arms: `--my-flag)` or `--my-flag|...` or `--my-flag=*)`
+        if is_shell && trimmed.starts_with("--") && trimmed.contains(")") {
+            let k: u64 = 2u64
+            if k < trimmed.len() && is_ident_start(trimmed.byte(k)) {
+                while k < trimmed.len() && is_flag_char(trimmed.byte(k)) {
+                    k = k + 1u64
+                }
+                if k < trimmed.len() {
+                    let eb = trimmed.byte(k)
+                    if eb == 41u8 || eb == 124u8 || eb == 61u8 || eb == 32u8 {
+                        let flag = trimmed[0..k].clone()
+                        if flag.len() >= 4u64 && !seen.contains(flag) {
+                            seen.insert(flag.clone())
+                            flags.push(FlagItem {
+                                flag: move flag,
+                                file: file.clone(),
+                                line: li + 1u64,
+                            })
+                        }
+                    }
+                }
             }
         }
     }
@@ -892,18 +1042,22 @@ priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
             ret_dict_depth = 0
         }
 
-        // Continue multi-line `return { ... }` dict key extraction
+        // Continue multi-line `return { ... }` dict key extraction (skip private `_helper` functions)
         if ret_dict_depth > 0 {
             let d_owner = if !cur_fn.is_empty() { cur_fn.clone() } else { in_class.clone() }
-            ret_dict_depth = extract_python_dict_keys_on_line(
-                raw,
-                0u64,
-                mut ret_dict_depth,
-                d_owner,
-                file,
-                li + 1u64,
-                mut contract.fields,
-            )
+            if !d_owner.starts_with("_") {
+                ret_dict_depth = extract_python_dict_keys_on_line(
+                    raw,
+                    0u64,
+                    mut ret_dict_depth,
+                    d_owner,
+                    file,
+                    li + 1u64,
+                    mut contract.fields,
+                )
+            } else {
+                ret_dict_depth = 0
+            }
             continue
         }
 
@@ -934,6 +1088,10 @@ priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
 
         if def_pos is .Some(offset) {
             let (fname, after_name) = read_ident(trimmed, offset)
+            // Skip nested local functions defined inside another function body (private closures/helpers)
+            if !cur_fn.is_empty() && indent > cur_fn_indent {
+                continue
+            }
             if !fname.is_empty() && !(fname.starts_with("__") && fname.ends_with("__")) {
                 cur_fn = fname.clone()
                 cur_fn_indent = indent
@@ -943,10 +1101,12 @@ priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
                     let raw_open = raw.find("(") ?? 0u64
                     let body = collect_paren_body(lines, li, raw_open)
                     let is_method = !in_class.is_empty() && indent > class_indent
+                    let fn_owner = if is_method { in_class.clone() } else { "" }
                     let (min_a, max_a, req_kw) = parse_python_params(body, is_method)
                     let sig_text = "$fname(${body.trim()})"
                     contract.funcs.push(FuncSig {
                         name: move fname,
+                        owner: move fn_owner,
                         min_args: min_a,
                         max_args: max_a,
                         req_kwonly: move req_kw,
@@ -960,22 +1120,24 @@ priv fn extract_python(file: str, lines: Vec<str>, mut contract: FileContract) {
             continue
         }
 
-        // Detect `return { "key": ... }` JSON/dict payload keys inside functions
+        // Detect `return { "key": ... }` JSON/dict payload keys inside non-private functions
         if trimmed.starts_with("return ") {
             let rest_ret = trimmed[7..trimmed.len()].trim()
             if rest_ret.starts_with("{") {
-                if (try raw.find("{")) is .Ok(bpos) {
-                    let d_owner = if !cur_fn.is_empty() { cur_fn.clone() } else { in_class.clone() }
-                    let zero_d: i64 = 0
-                    ret_dict_depth = extract_python_dict_keys_on_line(
-                        raw,
-                        bpos,
-                        mut zero_d,
-                        d_owner,
-                        file,
-                        li + 1u64,
-                        mut contract.fields,
-                    )
+                let d_owner = if !cur_fn.is_empty() { cur_fn.clone() } else { in_class.clone() }
+                if !d_owner.starts_with("_") {
+                    if (try raw.find("{")) is .Ok(bpos) {
+                        let zero_d: i64 = 0
+                        ret_dict_depth = extract_python_dict_keys_on_line(
+                            raw,
+                            bpos,
+                            mut zero_d,
+                            d_owner,
+                            file,
+                            li + 1u64,
+                            mut contract.fields,
+                        )
+                    }
                 }
             }
             continue
@@ -1051,6 +1213,23 @@ priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
         }
         let trimmed = code_line.trim()
         if trimmed.is_empty() {
+            continue
+        }
+
+        if contract.module_ns.is_empty() && trimmed.starts_with("namespace ") {
+            let rest_ns = trimmed[10..trimmed.len()].trim()
+            let ns_end: u64 = 0u64
+            while ns_end < rest_ns.len() {
+                let nb = rest_ns.byte(ns_end)
+                if is_ident_char(nb) || nb == 46u8 {
+                    ns_end = ns_end + 1u64
+                } else {
+                    break
+                }
+            }
+            if ns_end > 0u64 {
+                contract.module_ns = rest_ns[0..ns_end].clone()
+            }
             continue
         }
 
@@ -1134,6 +1313,7 @@ priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
                     let sig_text = "$full_name(${body.trim()})"
                     contract.funcs.push(FuncSig {
                         name: full_name.clone(),
+                        owner: "",
                         min_args: min_a,
                         max_args: max_a,
                         req_kwonly: [],
@@ -1146,6 +1326,7 @@ priv fn extract_blood(file: str, lines: Vec<str>, mut contract: FileContract) {
                         let (m_min, m_max) = parse_blood_params(body, true)
                         contract.funcs.push(FuncSig {
                             name: move method_short,
+                            owner: first_id.clone(),
                             min_args: m_min,
                             max_args: m_max,
                             req_kwonly: [],
@@ -1385,6 +1566,7 @@ priv fn extract_typescript(file: str, lines: Vec<str>, mut contract: FileContrac
                     let sig_text = "$fname(${body.trim()})"
                     contract.funcs.push(FuncSig {
                         name: fname.clone(),
+                        owner: "",
                         min_args: min_a,
                         max_args: max_a,
                         req_kwonly: [],
@@ -1456,6 +1638,7 @@ priv fn extract_typescript(file: str, lines: Vec<str>, mut contract: FileContrac
                     let sig_text = "$cname(${body.trim()})"
                     contract.funcs.push(FuncSig {
                         name: cname.clone(),
+                        owner: "",
                         min_args: min_a,
                         max_args: max_a,
                         req_kwonly: [],
@@ -1885,6 +2068,8 @@ pub fn is_test_or_fixture_path(path: str) -> bool {
         || lower.contains("/test/")
         || lower.contains("/fixtures/")
         || lower.contains("/evals/")
+        || lower.contains("/bench/")
+        || lower.contains("/cases/")
         || lower.contains("test_")
         || lower.ends_with("_test.py")
         || lower.ends_with("_test.ts")
@@ -1979,6 +2164,14 @@ pub fn is_generic_symbol(name: str) -> bool {
         || name == "commit"
         || name == "repo"
         || name == "fixture"
+        || name == "lock"
+        || name == "worker"
+        || name == "case"
+        || name == "cases"
+        || name == "stub"
+        || name == "meta"
+        || name == "info"
+        || name == "spec"
 }
 
 pub fn is_generic_flag(flag: str) -> bool {
@@ -2069,6 +2262,7 @@ pub fn is_contract_relevant_path(path: str) -> bool {
 
 pub fn extract_file_contract(file: str, content: str) -> FileContract {
     let contract = FileContract {
+        module_ns: "",
         funcs: [],
         exports: [],
         fields: [],
@@ -2110,7 +2304,11 @@ pub fn extract_file_contract(file: str, content: str) -> FileContract {
 
 priv fn func_key(f: FuncSig) -> str {
     let m = if f.is_method { "M:" } else { "F:" }
-    "$m${f.name}"
+    if f.owner.is_empty() {
+        "$m${f.name}"
+    } else {
+        "$m${f.owner}.${f.name}"
+    }
 }
 
 priv fn field_key(f: FieldItem) -> str {
@@ -2133,6 +2331,7 @@ pub fn diff_file_contracts(
     let base_c = match base_opt {
         .Some(txt) => extract_file_contract(file, txt),
         .None => FileContract {
+            module_ns: "",
             funcs: [],
             exports: [],
             fields: [],
@@ -2144,6 +2343,7 @@ pub fn diff_file_contracts(
     let cur_c = match cur_opt {
         .Some(txt) => extract_file_contract(file, txt),
         .None => FileContract {
+            module_ns: "",
             funcs: [],
             exports: [],
             fields: [],
@@ -2151,6 +2351,11 @@ pub fn diff_file_contracts(
             flags: [],
             manifest_entries: [],
         },
+    }
+    let file_ns = if !cur_c.module_ns.is_empty() {
+        cur_c.module_ns.clone()
+    } else {
+        base_c.module_ns.clone()
     }
 
     // For test/fixture manifest files, skip contract-break production (manifest checks still apply)
@@ -2199,7 +2404,8 @@ pub fn diff_file_contracts(
                     changes.push(ContractChange {
                         kind: ContractChangeKind.FuncRenamed,
                         name: old_f.name.clone(),
-                        owner: "",
+                        owner: old_f.owner.clone(),
+                        module_ns: file_ns.clone(),
                         detail_kind: "function",
                         file: file.clone(),
                         line: old_f.line,
@@ -2214,7 +2420,8 @@ pub fn diff_file_contracts(
                     changes.push(ContractChange {
                         kind: ContractChangeKind.FuncRemoved,
                         name: old_f.name.clone(),
-                        owner: "",
+                        owner: old_f.owner.clone(),
+                        module_ns: file_ns.clone(),
                         detail_kind: "function",
                         file: file.clone(),
                         line: old_f.line,
@@ -2243,7 +2450,8 @@ pub fn diff_file_contracts(
                     changes.push(ContractChange {
                         kind: ContractChangeKind.FuncArityChanged,
                         name: old_f.name.clone(),
-                        owner: "",
+                        owner: new_f.owner.clone(),
+                        module_ns: file_ns.clone(),
                         detail_kind: "function",
                         file: file.clone(),
                         line: new_f.line,
@@ -2270,6 +2478,7 @@ pub fn diff_file_contracts(
                 kind: ContractChangeKind.ExportRemoved,
                 name: old_e.name.clone(),
                 owner: "",
+                module_ns: file_ns.clone(),
                 detail_kind: old_e.kind.clone(),
                 file: file.clone(),
                 line: old_e.line,
@@ -2294,6 +2503,7 @@ pub fn diff_file_contracts(
                 kind: ContractChangeKind.FlagRemoved,
                 name: old_fl.flag.clone(),
                 owner: "",
+                module_ns: file_ns.clone(),
                 detail_kind: "cli_flag",
                 file: file.clone(),
                 line: old_fl.line,
@@ -2314,6 +2524,11 @@ pub fn diff_file_contracts(
     }
     for old_fld in base_c.fields {
         if !cur_fields.contains(field_key(old_fld)) {
+            if (old_fld.kind == "dict_key" || old_fld.kind == "json_key" || old_fld.kind == "toml_key")
+                && is_generic_symbol(old_fld.name)
+            {
+                continue
+            }
             let label = if old_fld.owner.is_empty() {
                 old_fld.name.clone()
             } else {
@@ -2323,6 +2538,7 @@ pub fn diff_file_contracts(
                 kind: ContractChangeKind.FieldRemoved,
                 name: old_fld.name.clone(),
                 owner: old_fld.owner.clone(),
+                module_ns: file_ns.clone(),
                 detail_kind: old_fld.kind.clone(),
                 file: file.clone(),
                 line: old_fld.line,
@@ -2348,6 +2564,7 @@ pub fn diff_file_contracts(
                 kind: ContractChangeKind.FieldRemoved,
                 name: df.name.clone(),
                 owner: df.owner.clone(),
+                module_ns: file_ns.clone(),
                 detail_kind: "column",
                 file: file.clone(),
                 line: df.line,

@@ -64,7 +64,7 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live scan --repo PATH [--base main] [--active-only] [--include-stale] [--max-age DAYS] [--branches b1,b2,...] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -711,6 +711,61 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             i = i + 1u64
         } else if arg == "--include-lockfiles" {
             scan_opts.include_lockfiles = true
+            i = i + 1u64
+        } else if arg == "--active-only" {
+            scan_opts.active_only = true
+            scan_opts.include_stale = false
+            i = i + 1u64
+        } else if arg == "--include-stale" {
+            scan_opts.include_stale = true
+            scan_opts.active_only = false
+            scan_opts.max_age_days = 0u64
+            i = i + 1u64
+        } else if arg == "--max-age" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live scan: missing value for --max-age")
+                return 2u8
+            }
+            let raw = args[i + 1u64].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(days) => {
+                    scan_opts.max_age_days = days
+                    if days == 0u64 {
+                        scan_opts.include_stale = true
+                    }
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live scan: invalid --max-age '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--max-age=") {
+            let raw = arg[10..arg.len()].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(days) => {
+                    scan_opts.max_age_days = days
+                    if days == 0u64 {
+                        scan_opts.include_stale = true
+                    }
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bdiff-live scan: invalid --max-age '$raw'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if arg == "--branches" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live scan: missing value for --branches")
+                return 2u8
+            }
+            scan_opts.branches.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg.starts_with("--branches=") {
+            scan_opts.branches.push(arg[11..arg.len()].clone())
             i = i + 1u64
         } else if arg == "--max-file-kb" {
             if i + 1u64 >= args.len() {

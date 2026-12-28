@@ -541,14 +541,333 @@ test "lockfile_generated_and_oversized_skip_with_opt_in_flags" {
         assert(def_rep.stats.file_overlaps == 2u64)
 
         // Opt-in scan: `--include-lockfiles --max-file-kb 512` runs real 3-way line diff on uv.lock & giant.txt!
-        let opt = ScanOptions {
-            max_file_bytes: 512u64 * 1024u64,
-            include_lockfiles: true,
-            max_merge3_pairs_per_file: 32u64,
-            max_total_merge3_pairs: 2048u64,
-        }
+        let opt = default_scan_options()
+        opt.max_file_bytes = 512u64 * 1024u64
+        opt.include_lockfiles = true
         let opt_rep = run_scan_with_options(repo, "main", true, opt)?
         assert(opt_rep.stats.lockfile_contentions == 0u64)
         assert(opt_rep.stats.text_conflicts >= 2u64)
+    }
+}
+
+// ---- Precision Regression Tests (All 5 False-Positive Root Causes) ----
+
+test "precision_rc1_stale_worktree_skip_branches_and_own_merge_base" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_rc1_stale_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_old = tmp.join("wt-old")?
+        let wt_fresh = tmp.join("wt-fresh")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(std.path.join(repo, "shared.py"), "A = 1\nB = 2\n")?
+        write_file_str(std.path.join(repo, "evolving.py"), "def old_fn(x):\n    return x\n")?
+        // Commit initial base with an old committer date (2020) so wt_old starts ancient
+        let _add = run_git_ok(repo, ["add", "-A"])?
+        let _old_c = std.sys.Process.run(std.sys.Command {
+            program: "sh",
+            args: ["-c", "GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git commit -m 'ancient base'"],
+            cwd: repo.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        })?
+        let sha_old = run_git_ok(repo, ["rev-parse", "HEAD"])?.trim()
+
+        // Create wt_old at ancient base, with dirty edit to shared.py only
+        add_worktree(repo, wt_old, "lane/old")?
+        write_file_str(std.path.join(wt_old, "shared.py"), "A = 99\nB = 2\n")?
+        // Backdate wt_old's gitdir index to 2020 so its activity timestamp is genuinely old
+        let dot_git = std.sys.Fs.read_text(std.path.join(wt_old, ".git"))?.trim()
+        let gd = dot_git[8..dot_git.len()].trim()
+        let idx_p = std.path.join(gd, "index")
+        let _t = std.sys.Process.run(std.sys.Command {
+            program: "touch",
+            args: ["-t", "202001010000", idx_p],
+            cwd: repo.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        })?
+
+        // Advance main to today with a totally unrelated edit to evolving.py
+        write_file_str(std.path.join(repo, "evolving.py"), "def new_fn(x, y):\n    return x + y\n")?
+        commit_all(repo, "main advances today")?
+
+        // Fresh worktree at main tip with dirty edit to unrelated file
+        add_worktree(repo, wt_fresh, "lane/fresh")?
+        write_file_str(std.path.join(wt_fresh, "fresh.py"), "X = 1\n")?
+
+        // 1. Default scan skips ancient wt_old (stale_skipped >= 1) and keeps lane/fresh
+        let def_rep = run_scan(repo, "main", true)?
+        assert(def_rep.stats.stale_skipped >= 1u64)
+        assert(def_rep.stats.active_worktrees == 1u64)
+        assert(def_rep.worktrees[0].lane == "lane/fresh")
+
+        // 2. --include-stale scans wt_old, diffing against its OWN merge_base (sha_old), NOT main tip!
+        //    So wt_old reports ONLY shared.py (1 changed file), never phantom diff on evolving.py!
+        let stale_opts = default_scan_options()
+        stale_opts.include_stale = true
+        stale_opts.max_age_days = 0u64
+        let stale_rep = run_scan_with_options(repo, "main", true, stale_opts)?
+        let saw_old = false
+        for w in stale_rep.worktrees {
+            if w.lane == "lane/old" {
+                saw_old = true
+                assert(w.merge_base == sha_old)
+                assert(w.changed_files == 1u64)
+            }
+        }
+        assert(saw_old)
+
+        // 3. --branches allowlist restricts discovery strictly to requested branch
+        let br_opts = default_scan_options()
+        br_opts.branches = ["lane/fresh"]
+        let br_rep = run_scan_with_options(repo, "main", true, br_opts)?
+        assert(br_rep.stats.active_worktrees == 1u64)
+        assert(br_rep.worktrees[0].lane == "lane/fresh")
+    }
+}
+
+test "precision_rc2_semantic_break_requires_import_or_owner_qualification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_rc2_sem_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "pkg"))?
+
+        init_test_repo(repo)?
+        write_file_str(
+            std.path.join(repo, "pkg/broker.py"),
+            "class Broker:\n    def finish(self, status, code=None):\n        return (status, code)\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "pkg/unrelated.py"),
+            "class Trace:\n    def finish(self):\n        return None\n\ndef run(trace):\n    return 0\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "pkg/caller.py"),
+            "from broker import Broker\n\ndef run_broker(b):\n    return 0\n",
+        )?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/broker")?
+        add_worktree(repo, wt_b, "lane/callers")?
+
+        // Lane A tightens Broker.finish to require `code` (2 args)
+        write_file_str(
+            std.path.join(wt_a, "pkg/broker.py"),
+            "class Broker:\n    def finish(self, status, code):\n        return (status, code)\n",
+        )?
+        commit_all(wt_a, "require code on Broker.finish")?
+
+        // Lane B calls trace.finish() in unrelated.py (NO import of broker!) AND b.finish('ok') in caller.py (imports broker!)
+        write_file_str(
+            std.path.join(wt_b, "pkg/unrelated.py"),
+            "class Trace:\n    def finish(self):\n        return None\n\ndef run(trace):\n    return trace.finish()\n",
+        )?
+        write_file_str(
+            std.path.join(wt_b, "pkg/caller.py"),
+            "from broker import Broker\n\ndef run_broker(b):\n    return b.finish('ok')\n",
+        )?
+
+        let report = run_scan(repo, "main", true)?
+        let hit_caller = false
+        let hit_unrelated = false
+        for al in report.alerts {
+            if al.kind == "SEMANTIC_BREAK" && al.file_b == "pkg/caller.py" {
+                hit_caller = true
+            }
+            if al.file_b == "pkg/unrelated.py" {
+                hit_unrelated = true
+            }
+        }
+        assert(hit_caller)
+        assert(!hit_unrelated)
+    }
+}
+
+test "precision_rc3_schema_break_requires_import_edge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_rc3_schema_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "pkg"))?
+
+        init_test_repo(repo)?
+        write_file_str(
+            std.path.join(repo, "pkg/coverage.py"),
+            "class Use:\n    used: bool\n    count: int\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "pkg/unrelated.py"),
+            "class PreToolUse:\n    pass\n\ndef check(item):\n    return False\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "pkg/consumer.py"),
+            "from coverage import Use\n\ndef inspect(u):\n    return False\n",
+        )?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/schema")?
+        add_worktree(repo, wt_b, "lane/readers")?
+
+        // Lane A drops Use.used
+        write_file_str(
+            std.path.join(wt_a, "pkg/coverage.py"),
+            "class Use:\n    count: int\n",
+        )?
+        commit_all(wt_a, "remove Use.used")?
+
+        // Lane B accesses .used in both unrelated.py (no import, even has `PreToolUse`!) and consumer.py (imports coverage)
+        write_file_str(
+            std.path.join(wt_b, "pkg/unrelated.py"),
+            "class PreToolUse:\n    pass\n\ndef check(item):\n    return item.used\n",
+        )?
+        write_file_str(
+            std.path.join(wt_b, "pkg/consumer.py"),
+            "from coverage import Use\n\ndef inspect(u):\n    return u.used\n",
+        )?
+
+        let report = run_scan(repo, "main", true)?
+        let hit_consumer = false
+        let hit_unrelated = false
+        for al in report.alerts {
+            if al.kind == "SCHEMA_BREAK" && al.file_b == "pkg/consumer.py" {
+                hit_consumer = true
+            }
+            if al.file_b == "pkg/unrelated.py" {
+                hit_unrelated = true
+            }
+        }
+        assert(hit_consumer)
+        assert(!hit_unrelated)
+    }
+}
+
+test "precision_rc4_flag_break_ignores_command_invocations_catches_parser_decl" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_rc4_flags_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        init_test_repo(repo)?
+        write_file_str(
+            std.path.join(repo, "installer.py"),
+            "import subprocess\n\ndef install(d):\n    subprocess.run(['uv', 'run', '--directory', d, '--locked', 'pytest'])\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "mycli.py"),
+            "def configure(parser):\n    parser.add_argument('--strict-verify', action='store_true')\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "runner.py"),
+            "import mycli\nimport installer\n\ndef run():\n    return []\n",
+        )?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/cli-edit")?
+        add_worktree(repo, wt_b, "lane/caller")?
+
+        // Lane A removes `uv run --directory --locked` invocation AND removes parser.add_argument('--strict-verify')
+        write_file_str(
+            std.path.join(wt_a, "installer.py"),
+            "import subprocess\n\ndef install(d):\n    subprocess.run(['pytest', d])\n",
+        )?
+        write_file_str(
+            std.path.join(wt_a, "mycli.py"),
+            "def configure(parser):\n    parser.add_argument('--fast-verify', action='store_true')\n",
+        )?
+        commit_all(wt_a, "update installer invocation and drop --strict-verify")?
+
+        // Lane B still runs `uv run --directory --locked` AND passes `--strict-verify` to mycli
+        write_file_str(
+            std.path.join(wt_b, "runner.py"),
+            "import mycli\nimport installer\n\ndef run():\n    a = ['uv', 'run', '--directory', '.', '--locked']\n    b = ['mycli', '--strict-verify']\n    return (a, b)\n",
+        )?
+
+        let report = run_scan(repo, "main", true)?
+        let caught_real_flag = false
+        let false_invocation_flag = false
+        for al in report.alerts {
+            if al.kind == "FLAG_BREAK" && al.change_a.contains("--strict-verify") {
+                caught_real_flag = true
+            }
+            if al.kind == "FLAG_BREAK" && (al.change_a.contains("--directory") || al.change_a.contains("--locked")) {
+                false_invocation_flag = true
+            }
+        }
+        assert(caught_real_flag)
+        assert(!false_invocation_flag)
+    }
+}
+
+test "precision_rc5_export_break_ignores_unimported_local_class_catches_imported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_rc5_export_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let wt_a = tmp.join("wt-a")?
+        let wt_b = tmp.join("wt-b")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "hooks"))?
+
+        init_test_repo(repo)?
+        write_file_str(
+            std.path.join(repo, "hooks/guard_a.py"),
+            "class Deadline(Exception):\n    pass\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "hooks/guard_b.py"),
+            "class Deadline(Exception):\n    pass\n\ndef check():\n    return 0\n",
+        )?
+        write_file_str(
+            std.path.join(repo, "hooks/guard_c.py"),
+            "from guard_a import Deadline\n\ndef check():\n    return 0\n",
+        )?
+        commit_all(repo, "initial")?
+
+        add_worktree(repo, wt_a, "lane/remove-deadline")?
+        add_worktree(repo, wt_b, "lane/other-hooks")?
+
+        // Lane A removes Deadline from guard_a.py
+        write_file_str(
+            std.path.join(wt_a, "hooks/guard_a.py"),
+            "class TimeoutErr(Exception):\n    pass\n",
+        )?
+        commit_all(wt_a, "remove Deadline in guard_a")?
+
+        // Lane B raises its own local Deadline in guard_b.py (NO import of guard_a!)
+        // and raises imported Deadline in guard_c.py (imports guard_a!)
+        write_file_str(
+            std.path.join(wt_b, "hooks/guard_b.py"),
+            "class Deadline(Exception):\n    pass\n\ndef check():\n    raise Deadline()\n",
+        )?
+        write_file_str(
+            std.path.join(wt_b, "hooks/guard_c.py"),
+            "from guard_a import Deadline\n\ndef check():\n    raise Deadline()\n",
+        )?
+
+        let report = run_scan(repo, "main", true)?
+        let hit_imported = false
+        let hit_local = false
+        for al in report.alerts {
+            if al.kind == "EXPORT_BREAK" && al.file_b == "hooks/guard_c.py" {
+                hit_imported = true
+            }
+            if al.file_b == "hooks/guard_b.py" {
+                hit_local = true
+            }
+        }
+        assert(hit_imported)
+        assert(!hit_local)
     }
 }

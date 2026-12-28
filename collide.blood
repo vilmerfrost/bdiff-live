@@ -29,6 +29,7 @@ pub struct ScanStats {
     pub total_worktrees: u64,
     pub active_worktrees: u64,
     pub clean_skipped: u64,
+    pub stale_skipped: u64,
     pub prunable_skipped: u64,
     pub secret_files_skipped: u64,
     pub lockfiles_skipped: u64,
@@ -168,56 +169,324 @@ priv fn stem_of_path(path: str) -> str {
     path[start..end].clone()
 }
 
-priv fn top_dir_of_path(path: str) -> str {
+priv fn path_basename_local(path: str) -> str {
+    let start: u64 = 0u64
     for i in 0..path.len() {
         if path.byte(i) == 47u8 {
-            return path[0..i].clone()
+            start = i + 1u64
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn has_whole_word(text: str, word: str) -> bool {
+    let wn = word.len()
+    let tn = text.len()
+    if wn == 0u64 || wn > tn {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + wn <= tn {
+        match try text[pos..tn].find(word) {
+            .Ok(rel) => {
+                let idx = pos + rel
+                let left_ok = idx == 0u64 || !is_ident_char(text.byte(idx - 1u64))
+                let right_idx = idx + wn
+                let right_ok = right_idx >= tn || !is_ident_char(text.byte(right_idx))
+                if left_ok && right_ok {
+                    return true
+                }
+                pos = idx + 1u64
+            },
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn has_whole_word_ci(text: str, word: str) -> bool {
+    has_whole_word(to_ascii_lower(text), to_ascii_lower(word))
+}
+
+priv fn extract_blood_namespace_from_text(content: str) -> str {
+    let lines = content.lines()
+    let max_l = std.num.min(lines.len(), 32u64)
+    for li in 0..max_l {
+        let trimmed = lines[li].trim()
+        if trimmed.starts_with("namespace ") {
+            let rest = trimmed[10..trimmed.len()].trim()
+            let end_i: u64 = 0u64
+            while end_i < rest.len() {
+                let b = rest.byte(end_i)
+                if is_ident_char(b) || b == 46u8 {
+                    end_i = end_i + 1u64
+                } else {
+                    break
+                }
+            }
+            if end_i > 0u64 {
+                return rest[0..end_i].clone()
+            }
         }
     }
     ""
 }
 
-priv fn files_are_coupled_text(ch: ContractChange, fb_path: str, fb_content: Option<str>, is_flag: bool) -> bool {
-    let dir_a = dir_of_path(ch.file)
-    let dir_b = dir_of_path(fb_path)
-    // Same directory (including repo root) -> check cheap rules before scanning content
-    if dir_a == dir_b {
-        if is_flag {
-            return !is_generic_flag(ch.name)
-        }
-        if !is_generic_symbol(ch.name) {
-            return true
-        }
-        if !ch.owner.is_empty() {
-            if fb_content is .Some(cb) {
-                return cb.contains(ch.owner)
-            }
-        }
-        return false
-    }
-    // Same top-level package dir AND non-generic specific symbol/flag (O(1) path check BEFORE full-text scan!)
-    let top_a = top_dir_of_path(ch.file)
-    let top_b = top_dir_of_path(fb_path)
-    if !top_a.is_empty() && top_a == top_b {
-        if is_flag {
-            if !is_generic_flag(ch.name) {
-                return true
-            }
-        } else if ch.name.len() >= 6u64 && !is_generic_symbol(ch.name) {
-            return true
-        }
-    }
-    // Only scan File B text if path heuristics didn't already match
-    let stem_a = stem_of_path(ch.file)
-    if fb_content is .Some(cb) {
-        if stem_a.len() >= 3u64 && cb.contains(stem_a) {
-            return true
-        }
-        if ch.owner.len() >= 3u64 && !is_generic_symbol(ch.owner) && cb.contains(ch.owner) {
+priv fn looks_like_python_script(content: str) -> bool {
+    if content.starts_with("#!") {
+        let first_nl = content.find("\n") ?? std.num.min(content.len(), 120u64)
+        let first_line = to_ascii_lower(content[0..first_nl].clone())
+        if first_line.contains("python") {
             return true
         }
     }
     false
+}
+
+priv fn python_imports_module(content: str, fa_stem: str) -> bool {
+    if fa_stem.is_empty() {
+        return false
+    }
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("from ") {
+            if (try trimmed.find(" import ")) is .Ok(imp_pos) {
+                let mod_part = trimmed[5..imp_pos].trim()
+                let names_part = trimmed[(imp_pos + 8u64)..trimmed.len()].trim()
+                // `from billing import ...` or `from pkg.billing import ...` or `from .billing import ...`
+                if has_whole_word(mod_part, fa_stem) {
+                    return true
+                }
+                // `from . import billing` or `from pkg import billing`
+                if has_whole_word(names_part, fa_stem) {
+                    return true
+                }
+            }
+        } else if trimmed.starts_with("import ") {
+            let rest = trimmed[7..trimmed.len()].trim()
+            if has_whole_word(rest, fa_stem) {
+                return true
+            }
+        } else if trimmed.contains("import_module(") && has_whole_word(trimmed, fa_stem) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ts_imports_module(content: str, fa_stem: str) -> bool {
+    if fa_stem.is_empty() {
+        return false
+    }
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("import ")
+            || trimmed.starts_with("export ")
+            || trimmed.contains("require(")
+            || trimmed.contains("import(")
+        {
+            if trimmed.contains("/$fa_stem'")
+                || trimmed.contains("/$fa_stem\"")
+                || trimmed.contains("'$fa_stem'")
+                || trimmed.contains("\"$fa_stem\"")
+                || trimmed.contains("/$fa_stem.js'")
+                || trimmed.contains("/$fa_stem.js\"")
+                || trimmed.contains("/$fa_stem.ts'")
+                || trimmed.contains("/$fa_stem.ts\"")
+                || trimmed.contains("/$fa_stem.mjs'")
+                || trimmed.contains("/$fa_stem.mjs\"")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn file_defines_local_type(content: str, lang: Lang, type_name: str) -> bool {
+    if type_name.is_empty() {
+        return false
+    }
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        match lang {
+            .Python => {
+                if trimmed.starts_with("class $type_name") {
+                    let rest = trimmed[(6u64 + type_name.len())..trimmed.len()]
+                    if rest.is_empty() || !is_ident_char(rest.byte(0)) {
+                        return true
+                    }
+                }
+            },
+            .Blood => {
+                let h = if trimmed.starts_with("pub ") {
+                    trimmed[4..trimmed.len()].trim()
+                } else if trimmed.starts_with("priv ") {
+                    trimmed[5..trimmed.len()].trim()
+                } else {
+                    trimmed.clone()
+                }
+                if h.starts_with("struct $type_name")
+                    || h.starts_with("enum $type_name")
+                    || h.starts_with("trait $type_name")
+                    || h.starts_with("type $type_name")
+                {
+                    return true
+                }
+            },
+            .TypeScript => {
+                let h = if trimmed.starts_with("export ") {
+                    trimmed[7..trimmed.len()].trim()
+                } else {
+                    trimmed.clone()
+                }
+                if h.starts_with("class $type_name")
+                    || h.starts_with("interface $type_name")
+                    || h.starts_with("type $type_name")
+                    || h.starts_with("enum $type_name")
+                {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn has_qualified_owner_ref(content: str, owner: str, name: str) -> bool {
+    if owner.len() < 4u64 || is_generic_symbol(owner) || name.is_empty() {
+        return false
+    }
+    let needle = "$owner.$name"
+    has_whole_word(content, needle)
+}
+
+// Strict module/import/namespace/table coupling check (eliminates bare method, bare .field, and local class FP spam!).
+priv fn files_are_coupled_real(
+    ch: ContractChange,
+    fb_path: str,
+    cb: str,
+    is_flag: bool,
+) -> bool {
+    let fa_lang = detect_lang(ch.file)
+    let raw_fb_lang = detect_lang(fb_path)
+    let fb_lang = if (raw_fb_lang is .Other) && looks_like_python_script(cb) {
+        Lang.Python
+    } else {
+        raw_fb_lang
+    }
+    let fa_stem = stem_of_path(ch.file)
+    let fa_base = path_basename_local(ch.file)
+
+    // 1. Blood <-> Blood: require matching package namespace (or explicit `<ns>.` usage)
+    if (fa_lang is .Blood) && (fb_lang is .Blood) {
+        if !ch.module_ns.is_empty() {
+            let fb_ns = extract_blood_namespace_from_text(cb)
+            if fb_ns == ch.module_ns {
+                return true
+            }
+            if has_whole_word(cb, ch.module_ns) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 2. SQL schema producer (.sql): require consumer to reference the SQL table name (whole word)
+    if fa_lang is .Sql {
+        if ch.owner.len() >= 2u64 && has_whole_word_ci(cb, ch.owner) {
+            return true
+        }
+        return false
+    }
+
+    // 3. JSON / TOML / TSV config producer: require filename or non-generic whole-word stem reference
+    if (fa_lang is .Json) || (fa_lang is .Toml) || (fa_lang is .Tsv) {
+        if !fa_base.is_empty() && cb.contains(fa_base) {
+            return true
+        }
+        if fa_stem.len() >= 5u64 && !is_generic_symbol(fa_stem) && has_whole_word(cb, fa_stem) {
+            return true
+        }
+        return false
+    }
+
+    // 4. Python consumer
+    if fb_lang is .Python {
+        if fa_lang is .Python {
+            if python_imports_module(cb, fa_stem) {
+                return true
+            }
+            // For CLI flags defined in a Python script invoked by another script, allow explicit script-name reference
+            if is_flag && !is_generic_flag(ch.name) {
+                if (!fa_base.is_empty() && cb.contains(fa_base))
+                    || (fa_stem.len() >= 4u64 && !is_generic_symbol(fa_stem) && has_whole_word(cb, fa_stem))
+                {
+                    return true
+                }
+            }
+            // For methods/fields with a specific non-generic owner class, allow ONLY exact `ClassName.member`
+            // qualification when consumer does NOT define its own local `class ClassName`!
+            if !ch.owner.is_empty()
+                && !file_defines_local_type(cb, Lang.Python, ch.owner)
+                && has_qualified_owner_ref(cb, ch.owner, ch.name)
+            {
+                return true
+            }
+            return false
+        }
+        // Python invoking an external CLI script/binary for flags
+        if is_flag && !is_generic_flag(ch.name) {
+            if (!fa_base.is_empty() && cb.contains(fa_base))
+                || (fa_stem.len() >= 4u64 && !is_generic_symbol(fa_stem) && has_whole_word(cb, fa_stem))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 5. TypeScript / JavaScript consumer
+    if fb_lang is .TypeScript {
+        if fa_lang is .TypeScript {
+            if ts_imports_module(cb, fa_stem) {
+                return true
+            }
+            if !ch.owner.is_empty()
+                && !file_defines_local_type(cb, Lang.TypeScript, ch.owner)
+                && has_qualified_owner_ref(cb, ch.owner, ch.name)
+            {
+                return true
+            }
+            return false
+        }
+        if is_flag && !is_generic_flag(ch.name) {
+            if (!fa_base.is_empty() && cb.contains(fa_base))
+                || (fa_stem.len() >= 4u64 && !is_generic_symbol(fa_stem) && has_whole_word(cb, fa_stem))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 6. Shell / TOML / other scripts: only couple for CLI flags when the script explicitly invokes the defining tool!
+    if is_flag && !is_generic_flag(ch.name) {
+        if (!fa_base.is_empty() && cb.contains(fa_base))
+            || (fa_stem.len() >= 4u64 && !is_generic_symbol(fa_stem) && has_whole_word(cb, fa_stem))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn files_are_coupled_text(ch: ContractChange, fb_path: str, fb_content: Option<str>, is_flag: bool) -> bool {
+    match fb_content {
+        .Some(cb) => files_are_coupled_real(ch, fb_path, cb, is_flag),
+        .None => false,
+    }
 }
 
 priv fn files_are_coupled_cached(
@@ -230,65 +499,21 @@ priv fn files_are_coupled_cached(
     is_flag: bool,
     mut coupled_cache: Map<str, bool>,
 ) -> bool {
-    let dir_a = dir_of_path(ch.file)
-    let dir_b = dir_of_path(fb_path)
-    if dir_a == dir_b {
-        if is_flag {
-            return !is_generic_flag(ch.name)
-        }
-        if !is_generic_symbol(ch.name) {
-            return true
-        }
-        if ch.owner.is_empty() {
-            return false
-        }
-    } else {
-        let top_a = top_dir_of_path(ch.file)
-        let top_b = top_dir_of_path(fb_path)
-        if !top_a.is_empty() && top_a == top_b {
-            if is_flag {
-                if !is_generic_flag(ch.name) {
-                    return true
-                }
-            } else if ch.name.len() >= 6u64 && !is_generic_symbol(ch.name) {
-                return true
-            }
-        }
-    }
-
-    let ckey = "${ch.file}:${ch.owner}:$did"
+    let flag_tag = if is_flag { "1" } else { "0" }
+    let ckey = "${ch.file}:${ch.owner}:${ch.name}:${ch.module_ns}:$flag_tag:$did"
     if coupled_cache.lookup(ckey) is .Some(ans) {
         return ans
     }
 
-    let ans = if dir_a == dir_b {
-        // Only reached when generic symbol + non-empty owner
-        if fb_inline is .Some(cb) {
-            cb.contains(ch.owner)
-        } else if !fb_sha.is_empty() {
-            match blobs.get_view(fb_sha) {
-                .Some(cb) => cb.contains(ch.owner),
-                .None => false,
-            }
-        } else {
-            false
+    let ans = if fb_inline is .Some(cb) {
+        files_are_coupled_real(ch, fb_path, cb, is_flag)
+    } else if !fb_sha.is_empty() {
+        match blobs.get_view(fb_sha) {
+            .Some(cb) => files_are_coupled_real(ch, fb_path, cb.to_owned(), is_flag),
+            .None => false,
         }
     } else {
-        let stem_a = stem_of_path(ch.file)
-        let check_stem = stem_a.len() >= 3u64
-        let check_owner = ch.owner.len() >= 3u64 && !is_generic_symbol(ch.owner)
-        if !check_stem && !check_owner {
-            false
-        } else if fb_inline is .Some(cb) {
-            (check_stem && cb.contains(stem_a)) || (check_owner && cb.contains(ch.owner))
-        } else if !fb_sha.is_empty() {
-            match blobs.get_view(fb_sha) {
-                .Some(cb) => (check_stem && cb.contains(stem_a)) || (check_owner && cb.contains(ch.owner)),
-                .None => false,
-            }
-        } else {
-            false
-        }
+        false
     }
     coupled_cache.insert(move ckey, ans)
     ans
@@ -296,6 +521,21 @@ priv fn files_are_coupled_cached(
 
 priv fn files_are_coupled(ch: ContractChange, fb: ChangedFile, is_flag: bool) -> bool {
     files_are_coupled_text(ch, fb.path, fb.current_content, is_flag)
+}
+
+priv fn line_in_own_hunks(line_1based: u64, hunks: Vec<EditHunk>) -> bool {
+    if hunks.is_empty() {
+        return false
+    }
+    let idx = if line_1based > 0u64 { line_1based - 1u64 } else { 0u64 }
+    for h in hunks {
+        let start = if h.new_start > 1u64 { h.new_start - 1u64 } else { 0u64 }
+        let end = h.new_end + 1u64
+        if idx >= start && idx <= end {
+            return true
+        }
+    }
+    false
 }
 
 // Strip inline line comment (respecting string literals) based on file language
@@ -1485,7 +1725,39 @@ pub fn analyze_precomputed_collisions_with_blobs(
                             clean_auto_merges = clean_auto_merges + 1u64
                         },
                         .TextConflict => {
+                            // When the two worktrees have different merge-bases, filter out phantom conflicts
+                            // caused purely by intervening `main` commits that neither lane actually touched!
+                            let filter_by_own = active[wi].merge_base != active[wj].merge_base
+                            let own_a_hunks: Vec<EditHunk> = []
+                            let own_b_hunks: Vec<EditHunk> = []
+                            let have_own_a = false
+                            let have_own_b = false
+                            if filter_by_own {
+                                let ba_opt = resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
+                                let bb_opt = resolve_blob_content(blobs, active[wj].files[fj].base_sha, active[wj].files[fj].base_content)
+                                if (ba_opt is .Some(ba_txt)) && (cur_a is .Some(ca_txt)) {
+                                    let bl = ba_txt.lines()
+                                    let pd_a = compute_base_diff(bl, hash_lines(bl), ca_txt)
+                                    own_a_hunks = move pd_a.hunks
+                                    have_own_a = true
+                                }
+                                if (bb_opt is .Some(bb_txt)) && (cur_b is .Some(cb_txt)) {
+                                    let bl = bb_txt.lines()
+                                    let pd_b = compute_base_diff(bl, hash_lines(bl), cb_txt)
+                                    own_b_hunks = move pd_b.hunks
+                                    have_own_b = true
+                                }
+                            }
+                            let any_real_conflict = false
                             for span in mres.conflicts {
+                                if filter_by_own && have_own_a && have_own_b {
+                                    if !line_in_own_hunks(span.line_a, own_a_hunks)
+                                        || !line_in_own_hunks(span.line_b, own_b_hunks)
+                                    {
+                                        continue
+                                    }
+                                }
+                                any_real_conflict = true
                                 let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
                                 if !seen_alert_keys.contains(dedup) {
                                     seen_alert_keys.insert(move dedup)
@@ -1505,6 +1777,9 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                         summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
                                     })
                                 }
+                            }
+                            if !any_real_conflict {
+                                clean_auto_merges = clean_auto_merges + 1u64
                             }
                         },
                     }
@@ -2232,6 +2507,7 @@ pub fn analyze_collisions(
             total_worktrees: disc.total_worktrees,
             active_worktrees: n_active,
             clean_skipped: disc.clean_skipped,
+            stale_skipped: disc.stale_skipped,
             prunable_skipped: disc.prunable_skipped,
             secret_files_skipped: disc.secret_files_skipped,
             lockfiles_skipped: disc.lockfiles_skipped,
