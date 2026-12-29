@@ -24,6 +24,8 @@ pub enum FileSkipKind {
 }
 
 pub struct ScanOptions {
+    // Implicit claims also exclude commits already in the claimant's checkout.
+    pub claim_target: str = "",
     pub remote_paths: Vec<str> = [],
     pub max_file_bytes: u64,
     pub include_lockfiles: bool,
@@ -54,6 +56,7 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
         brs.push(b.clone())
     }
     ScanOptions {
+        claim_target: opts.claim_target.clone(),
         remote_paths: opts.remote_paths.clone(),
         max_file_bytes: opts.max_file_bytes,
         include_lockfiles: opts.include_lockfiles,
@@ -1083,8 +1086,11 @@ pub fn discover_worktrees_with_options(
         git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix)", "refs/heads"]),
     ]
+    if !opts.claim_target.is_empty() && opts.claim_target != requested_base {
+        wave1_cmds.push(git_cmd(repo_path, ["for-each-ref", "--merged=${opts.claim_target}", "--format=%(objectname)", "refs/heads"]))
+    }
     let wave1_outs = try {
-        std.sys.run_batch(wave1_cmds, 4u64)?
+        std.sys.run_batch(wave1_cmds, GIT_BATCH_WIDTH)?
     } catch {
         e => fail ScanError.GitFailed { message: "initial git batch failed: $e" }
     }
@@ -1127,6 +1133,15 @@ pub fn discover_worktrees_with_options(
                     }
                 }
             }
+        }
+    }
+
+    // A proposed branch may not exist yet. In that case only the base applies.
+    // A landed peer still goes through status and diffs dirty files against its own tip.
+    if wave1_outs.len() > 4 && exit_is_ok(wave1_outs[4].status) {
+        for line in wave1_outs[4].stdout.lines() {
+            let sha = line.trim()
+            if !sha.is_empty() { merged_shas.insert(move sha) }
         }
     }
 
@@ -1282,6 +1297,9 @@ pub fn discover_worktrees_with_options(
                 commits_ahead: is_ahead,
             })
 
+            if !exit_is_ok(wave2_outs[i].status) {
+                fail ScanError.GitFailed { message: "cannot check worktree status for ${candidates[i].path}" }
+            }
             let status_out = wave2_outs[i].stdout
             let dirty = parse_status_porcelain(status_out)
             expand_untracked_dirs(candidates[i].path, status_out, mut dirty)

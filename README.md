@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
 </picture>
 
-## Version 1.5.0
+## Version 1.5.1
 
 Use `bdiff-live claim-check --files AGENTS.md` before splitting work. `claim-check`, `scan` and `export-active` use the current directory unless you set `--repo`. Scan totals include active, stale, clean, branch-filtered and unavailable worktrees. Unavailable includes bare, prunable and missing checkouts.
 
@@ -45,6 +45,10 @@ It reads Python, Blood, TypeScript, JavaScript, SQL, TOML, JSON and TSV. Files t
 
 ## Before an agent edits a file
 
+`claim-check` skips clean peers whose tips have landed in the base or the claiming branch (`--branch`, otherwise `HEAD`). An explicit `--base` selects the sole comparison target. Staged, unstaged and untracked changes still count, even in old worktrees. Each peer gets one file warning per claimed path. Distinct contract changes stay visible.
+
+`watch` refreshes its snapshot when the base moves. Claims use a live scan for lockfiles, generated files and targets the cache cannot verify. Use `--repo` to identify the checkout for that scan.
+
 ```console
 $ bdiff-live claim-check --repo . --files main.blood
 bdiff-live heads-up: [FILE_OVERLAP] main already modifies claimed main.blood
@@ -84,7 +88,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (11/11).
+The release gate is `./bdiff-live torture-check --all` (12/12).
 
 ## Build
 

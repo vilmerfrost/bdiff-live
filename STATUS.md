@@ -1,8 +1,8 @@
 # bdiff-live Status
 
-- **Version:** `1.5.0`
+- **Version:** `1.5.1`
 - **Toolchain:** Blood `0.0.26`
-- **Status** — `export-active`, remote scans and claims, migration collisions and manifest key checks are covered by the `11/11` torture gate.
+- **Status** — The `12/12` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys and landed peers.
 
 ## Milestones
 
@@ -33,7 +33,7 @@
   - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 20 unit, real multi-worktree git integration, and Round 1–2 adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, strict read-only verification, and all 8 torture suites.
 
-## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `11/11 PASS`
+## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `12/12 PASS`
 
 | Suite | Result | Verified Invariants |
 |---|---|---|
@@ -48,6 +48,7 @@
 | `torture_9_lockfile_contention_30_worktrees` | PASS | 30 worktrees (mix of committed & dirty) all modifying a `536 KB` `package-lock.json` finish in **`83–119 ms`** (`<200 ms`) with `29` linear-topology `LOCKFILE_CONTENTION` alerts, `0` Myers `TEXT_CONFLICT` diffs, `0` hangs |
 | `torture_10_cross_host` | PASS | Two repositories exchange active manifests in both directions. Each scan reports four shared paths, one signature break, two migration collisions and three manifest keys. |
 | `torture_11_sql_ddl_forms` | PASS | Two lanes collide through `CREATE UNLOGGED TABLE`, `CREATE TEMPORARY TABLE IF NOT EXISTS`, a `DROP TABLE` list and DDL behind `'C:\'`. |
+| `torture_12_landed_claims` | PASS | Live and cached claims skip landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
 - **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree -r --no-commit-id` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.

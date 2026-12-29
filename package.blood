@@ -1,6 +1,6 @@
 Package {
     name: "bdiff_live"
-    version: "1.5.0"
+    version: "1.5.1"
     entry: "bdiff_live.main"
     ffi: Ffi {}
     deps: [

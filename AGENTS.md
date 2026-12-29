@@ -25,7 +25,8 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`bdiff-live`)
 - Check `export-active --json` and repeated `--merge-remote` in `scan` and `claim-check`. Keep exports below 50 KB and free of source text and fenced paths. Check #10 covers both directions, SQL targets and manifest keys. Check #11 covers the SQL DDL forms and string literals that could hide a statement.
-- Run `./bdiff-live torture-check --all --json` (`11/11` torture checks) after worktree, contract, merge3, watch, or MCP edits.
+- Run `./bdiff-live torture-check --all --json` (`12/12` torture checks) after worktree, contract, merge3, watch, or MCP edits.
+- Check #12 covers landed peers, stale watch snapshots and repeated warnings. Keep dirty changes relative to the peer tip. Claims check all ages and group file warnings by peer and path. An explicit `--base` overrides the implicit claimant target.
 - Send `<= 32 KB`, then drain `stdout` before writing the next batch when feeding `git cat-file --batch` to avoid `64 KB` pipe deadlocks on macOS and Linux. Preserve `~20 ms` live `--repo` (`0.12 ms` cached `--alerts-dir`) `claim-check` latency.
 - Kill switch: `BDIFF_OFF=1` or its alias `BDIFF_LIVE_OFF=1` stops `claim-check` (exit `0`; empty stdout in text mode, valid JSON with `"disabled":true` under `--json`) and MCP only. It does NOT stop `scan`.
 - A clean text `claim-check` keeps stdout empty and prints one verdict line on stderr. It never calls a secret path clear.

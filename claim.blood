@@ -121,6 +121,10 @@ pub fn format_claim_heads_up_line(h: ClaimHeadsUp) -> str {
     }
 }
 
+priv fn claim_pair(lane: str, file: str) -> str {
+    "${lane.len()}:$lane$file"
+}
+
 priv fn push_heads_up(
     mut matches: Vec<ClaimHeadsUp>,
     mut seen: Set<str>,
@@ -129,12 +133,16 @@ priv fn push_heads_up(
     if is_secret_fenced_path(item.other_file) || is_secret_fenced_path(item.claimed_file) {
         return
     }
-    let key = "${item.kind}|${item.other_lane}|${item.other_file}|${item.claimed_file}|${item.change}"
-    if seen.contains(key) {
-        return
+    // Pair alerts and direct claims can describe the same file with different
+    // change text. Keep one location per peer, but retain distinct contract changes.
+    let pair = claim_pair(item.other_lane, item.claimed_file)
+    let key = "${item.kind}:${pair.len()}:$pair"
+    if item.kind != "FILE_OVERLAP" && item.kind != "TEXT_CONFLICT" {
+        key.push(claim_pair(item.other_file, item.change))
     }
-    seen.insert(move key)
+    if !seen.insert(move key) { return }
     item.line = format_claim_heads_up_line(item)
+    if !seen.insert(item.line.clone()) { return }
     matches.push(move item)
 }
 
@@ -193,7 +201,7 @@ priv fn collect_alert_matches(
 
         if claimed_set.contains(a.file_b) && !a_self {
             if a.kind == "TEXT_CONFLICT" {
-                text_conflict_pairs.insert("${a.lane_a}|${a.file_b}")
+                text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_b))
             }
             push_heads_up(
                 mut matches,
@@ -215,7 +223,7 @@ priv fn collect_alert_matches(
             )
         } else if claimed_set.contains(a.file_a) && !b_self {
             if a.kind == "TEXT_CONFLICT" {
-                text_conflict_pairs.insert("${a.lane_b}|${a.file_a}")
+                text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_a))
             }
             push_heads_up(
                 mut matches,
@@ -310,6 +318,30 @@ priv fn any_path_is_absolute(raw_files: Vec<str>) -> bool {
     false
 }
 
+// Fast proof for ordinary loose local refs. Let Git resolve packed refs, linked
+// worktrees and revision expressions via the live path when proof is unavailable.
+priv fn loose_tip(repo: str, name: str) -> str needs { std.sys.Fs } {
+    let git_dir = std.path.join(repo, ".git")
+    let branch = strip_branch_prefix(name)
+    if name == "HEAD" {
+        let head = (read_disk_text_safe_bounded(std.path.join(git_dir, "HEAD"), 1024) ?? "").trim()
+        if !head.starts_with("ref: refs/heads/") { return head }
+        branch = head[16..head.len()].clone()
+    }
+    if branch.is_empty() || branch.starts_with("/") || branch.contains("..") || is_secret_fenced_path(branch) {
+        return ""
+    }
+    (read_disk_text_safe_bounded(std.path.join(git_dir, "refs/heads/$branch"), 128) ?? "").trim()
+}
+
+priv fn cache_base_current(opts: ClaimCheckOptions, branch: str, repo: str, cache: ClaimCacheFile) -> bool needs { std.sys.Fs } {
+    if cache.base_sha.is_empty() || (opts.base_explicit && cache.base != opts.base_ref) { return false }
+    if loose_tip(repo, cache.base) != cache.base_sha { return false }
+    if opts.base_explicit { return true }
+    let target = if branch.is_empty() { "HEAD" } else { branch.clone() }
+    target == cache.base || loose_tip(repo, target) == cache.base_sha
+}
+
 // Thread-safe, zero-subprocess alerts-cache reader (`needs { Fs, Clock }` only — safe inside `fork` workers!).
 pub fn run_claim_check_cached_fs(
     opts: ClaimCheckOptions,
@@ -350,6 +382,16 @@ pub fn run_claim_check_cached_fs(
     } else {
         ""
     }
+    // Both files must describe the same base. A merge can move it without
+    // touching any watched path. Re-scan before returning a stale warning.
+    if cache_opt is .Some(cc) {
+        if !cache_base_current(opts, norm_branch, cache_repo, cc) { return .None }
+        if sum_opt is .Some(sm) {
+            if sm.base != cc.base || sm.base_sha != cc.base_sha { return .None }
+        }
+    } else {
+        return .None
+    }
     let canon_repo = if need_canon && !cache_repo.is_empty() {
         std.sys.Fs.resolve(cache_repo) ?? cache_repo.clone()
     } else {
@@ -361,6 +403,10 @@ pub fn run_claim_check_cached_fs(
         cache_repo,
         canon_repo,
     )
+    // Watch skips these during parsing, but live discovery records their paths.
+    for path in clean_files {
+        if is_lockfile_path(path) || is_generated_or_minified_path(path) { return .None }
+    }
 
     let matches: Vec<ClaimHeadsUp> = []
     let seen: Set<str> = Set.new()
@@ -406,7 +452,7 @@ pub fn run_claim_check_cached_fs(
                         continue
                     }
                     if claimed_set.contains(cf) {
-                        let pair_key = "${ls.lane}|$cf"
+                        let pair_key = claim_pair(ls.lane, cf)
                         if !text_conflict_pairs.contains(pair_key) {
                             push_heads_up(
                                 mut matches,
@@ -569,7 +615,14 @@ pub fn run_claim_check(
     }
 
     let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
-    let disc = match (try discover_worktrees(repo, base_ref, opts.base_explicit)) {
+    // Age is a scan filter. An old index does not prove a claimed path is clean.
+    let scan = default_scan_options()
+    scan.include_stale = true
+    scan.max_age_days = 0
+    if !opts.base_explicit && norm_branch != base_ref {
+        scan.claim_target = if norm_branch.is_empty() { "HEAD" } else { "refs/heads/$norm_branch" }
+    }
+    let disc = match (try discover_worktrees_with_options(repo, base_ref, opts.base_explicit, scan)) {
         .Ok(d) => move d,
         .Err(e) => return claim_check_failed(move norm_branch, move e),
     }
@@ -651,7 +704,7 @@ pub fn run_claim_check(
     for ls in other_lane_snaps {
         for cf in ls.changed_files {
             if claimed_set.contains(cf) {
-                let pair_key = "${ls.lane}|$cf"
+                let pair_key = claim_pair(ls.lane, cf)
                 if !text_conflict_pairs.contains(pair_key) {
                     push_heads_up(
                         mut matches,

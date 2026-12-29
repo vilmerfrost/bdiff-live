@@ -181,8 +181,8 @@ test "watch_incremental_lifecycle_debounce_clear_secret_fence_and_alerts" {
         let key_path = std.path.join(wt_a, "priv.key")
         wt_write(env_path, "API_TOKEN=CANARY_WATCH_ENV_001\n")?
         wt_write(env_local, "DB_PASS=CANARY_WATCH_ENV_002\n")?
-        wt_write(rsa_path, "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_WATCH_RSA_003\n")?
-        wt_write(pem_path, "-----BEGIN PRIVATE KEY-----\nCANARY_WATCH_PEM_004\n")?
+        wt_write(rsa_path, t_fake_header("CANARY_WATCH_RSA_003", "OPENSSH PRIVATE KEY"))?
+        wt_write(pem_path, t_fake_header("CANARY_WATCH_PEM_004", "PRIVATE KEY"))?
         wt_write(key_path, "CANARY_WATCH_KEY_005\n")?
 
         let reads_before_secrets = state.total_files_read

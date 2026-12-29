@@ -776,9 +776,19 @@ pub fn watch_state_init(
     base_explicit: bool,
     alerts_dir: str,
 ) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    watch_snapshot(repo_path, base_ref, base_explicit, alerts_dir, 0)?
+}
+
+priv fn watch_snapshot(
+    repo_path: str, base_ref: str, base_explicit: bool, alerts_dir: str, cycle: u64,
+) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
     let timer = std.time.Timer.start()
+    // The claim cache must include dirty paths even when an index is old.
+    let opts = default_scan_options()
+    opts.include_stale = true
+    opts.max_age_days = 0
     let disc = try {
-        discover_worktrees(repo_path, base_ref, base_explicit)?
+        discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
     } catch {
         e => fail WatchError.Scan(e)
     }
@@ -855,7 +865,7 @@ pub fn watch_state_init(
         base_blob_cache: Map.new(),
         pair_mb_cache: Map.new(),
         pair_blob_cache: Map.new(),
-        cycle: 0u64,
+        cycle,
         total_secret_events_blocked: disc.secret_files_skipped,
         total_files_read: files_parsed,
         last_claim_cache_sig: "",
@@ -882,7 +892,7 @@ pub fn watch_state_init(
     )?
 
     let res = WatchCycleResult {
-        cycle: 0u64,
+        cycle,
         elapsed_ms,
         elapsed_us,
         files_reparsed: files_parsed,
@@ -894,6 +904,38 @@ pub fn watch_state_init(
         parse_incomplete: move pi,
     }
     (move state, move res)
+}
+
+// Git ref updates can arrive without a watched source event. Recompute the
+// merge bases and alerts together, preserving root IDs used for overflow events.
+priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let tip = loose_tip(state.repo_path, state.base_ref)
+    if tip.is_empty() {
+        let (_, sha) = try {
+            resolve_base_ref(state.repo_path, state.base_ref, true)?
+        } catch {
+            e => fail WatchError.Scan(e)
+        }
+        tip = move sha
+    }
+    if tip == state.base_sha { return .None }
+    let (fresh, result) = watch_snapshot(state.repo_path, state.base_ref, true, state.alerts_dir, state.cycle + 1)?
+    let by_root = Map.new<str, u64>()
+    for i in 0..fresh.worktrees.len() {
+        by_root.insert(fresh.worktrees[i].canonical_path.clone(), i)
+    }
+    for id in state.root_id_to_wt.keys_view() {
+        if state.root_id_to_wt.lookup(id) is .Some(old) {
+            if by_root.lookup(state.worktrees[old].canonical_path) is .Some(idx) {
+                fresh.root_id_to_wt.insert(id, idx)
+            }
+        }
+    }
+    fresh.total_secret_events_blocked = fresh.total_secret_events_blocked + state.total_secret_events_blocked
+    fresh.total_files_read = fresh.total_files_read + state.total_files_read
+    state = move fresh
+    .Some(move result)
 }
 
 priv fn load_single_base_blob(
@@ -1407,6 +1449,33 @@ pub fn run_watch_daemon(
 
         let ovs: Vec<watch.Overflow> = []
         let n_ov = watcher.take_overflow(mut ovs)
+        let refreshed = try refresh_watch_base(mut state)
+        if refreshed is .Err(e) {
+            loop_err = .Some(e.clone())
+            break
+        }
+        if refreshed is .Ok(.Some(cyc)) {
+            let attached = Set.new<u64>()
+            for id in state.root_id_to_wt.keys_view() {
+                if state.root_id_to_wt.lookup(id) is .Some(idx) { attached.insert(idx) }
+            }
+            for wi in 0..state.worktrees.len() {
+                if attached.contains(wi) { continue }
+                if watcher.attach(state.worktrees[wi].canonical_path) is .Some(rid) {
+                    state.root_id_to_wt.insert(rid, wi)
+                }
+            }
+            cycles_completed = cycles_completed + 1
+            last_ms = cyc.elapsed_ms
+            last_us = cyc.elapsed_us
+            last_active = cyc.active_worktrees
+            if opts.json_mode {
+                let _w = try std.sys.Stdio.write_out("${std.json.encode(cyc)}\n")
+            } else {
+                let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(cyc))
+            }
+            continue
+        }
         if n_ov > 0u64 {
             let ov_timer = std.time.Timer.start()
             for ov in ovs {

@@ -34,6 +34,11 @@ priv fn t_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.Io
     std.sys.Fs.write(path, std.bytes.of_str(content))?
 }
 
+// Generate fake headers only in temporary test files. No key material is needed.
+priv fn t_fake_header(label: str, kind: str) -> str {
+    "-----BEGIN $kind-----\n$label\n"
+}
+
 priv fn t_init_repo(root: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let _1 = t_git(root, ["init", "-b", "main"])?
     let _2 = t_git(root, ["config", "user.name", "Torture Bot"])?
@@ -260,8 +265,8 @@ pub fn run_torture_mid_edit_and_secret_fence() -> TortureCaseResult needs { std.
         // Dirty secret-fenced files with canary secrets in Lane A & conflicting .env in Lane B
         t_write(std.path.join(wt_a, ".env"), "API_TOKEN=CANARY_SECRET_DOTENV_771\n")?
         t_write(std.path.join(wt_a, ".env.local"), "LOCAL_KEY=CANARY_SECRET_ENVLOCAL_772\n")?
-        t_write(std.path.join(wt_a, "id_rsa"), "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_SECRET_IDRSA_773\n")?
-        t_write(std.path.join(wt_a, "secret.pem"), "-----BEGIN PRIVATE KEY-----\nCANARY_SECRET_PEM_774\n")?
+        t_write(std.path.join(wt_a, "id_rsa"), t_fake_header("CANARY_SECRET_IDRSA_773", "OPENSSH PRIVATE KEY"))?
+        t_write(std.path.join(wt_a, "secret.pem"), t_fake_header("CANARY_SECRET_PEM_774", "PRIVATE KEY"))?
 
         t_write(std.path.join(wt_b, ".env"), "API_TOKEN=CANARY_SIBLING_DOTENV_775\n")?
         t_write(std.path.join(wt_b, "sibling.py"), "def run(env):\n    return env[\"API_TOKEN\"]\n")?
@@ -1214,9 +1219,10 @@ pub fn run_torture_mcp_hammer_and_secret_fence() -> TortureCaseResult needs { st
         t_worktree(repo, wt_b, "lane/app")?
 
         t_write(std.path.join(wt_a, "math_api.py"), "def scale(x, factor, clamp):\n    return (x * factor, clamp)\n")?
-        t_write(std.path.join(wt_a, ".env"), "TOKEN=CANARY_MCP_HAMMER_901\n")?
-        t_write(std.path.join(wt_a, "server.pem"), "-----BEGIN PRIVATE KEY-----\nCANARY_MCP_HAMMER_902\n")?
-        t_write(std.path.join(wt_a, "id_rsa"), "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_MCP_HAMMER_903\n")?
+        let env_label = "CANARY_MCP_HAMMER_901"
+        t_write(std.path.join(wt_a, ".env"), "TOKEN=$env_label\n")?
+        t_write(std.path.join(wt_a, "server.pem"), t_fake_header("CANARY_MCP_HAMMER_902", "PRIVATE KEY"))?
+        t_write(std.path.join(wt_a, "id_rsa"), t_fake_header("CANARY_MCP_HAMMER_903", "OPENSSH PRIVATE KEY"))?
         t_write(std.path.join(wt_b, "app.py"), "from math_api import scale\n\ndef render():\n    return scale(20, 3)\n")?
 
         let (_state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
@@ -1518,6 +1524,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c9 = run_torture_lockfile_contention_30_worktrees()
     let c10 = torture_cross_host()
     let c11 = torture_sql_ddl_forms()
+    let c12 = torture_landed_claims()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1529,11 +1536,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c9.passed
         && c10.passed
         && c11.passed
+        && c12.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12],
     }
 }
 

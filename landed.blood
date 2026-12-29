@@ -1,0 +1,110 @@
+namespace bdiff_live
+
+priv fn single_peer(result: ClaimCheckResult, peer: str) -> bool {
+    result.error.is_empty() && result.matches.len() == 1 && result.matches[0].other_lane == peer
+        && format_claim_check_text(result) == "${result.matches[0].line}\n"
+}
+
+priv fn clear_claim(result: ClaimCheckResult) -> bool {
+    result.error.is_empty() && result.matches.is_empty() && format_claim_check_text(result).is_empty()
+}
+
+// Keep a pre-merge watch snapshot on disk while the target and then main advance.
+priv fn torture_landed_claims() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "setup"
+    let result: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_landed_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let target = tmp.join("target")?
+        let cache = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        t_worktree(repo, target, "target")?
+        t_write(std.path.join(peer, "shared.txt"), "committed\n")?
+        t_commit(peer, "work")?
+        let (state, _cycle) = watch_state_init(repo, "main", true, cache)?
+        let claim = ClaimCheckOptions { repo_path: repo.clone(), branch: "target", files: ["./shared.txt,shared.txt"],
+            base_ref: "main", base_explicit: false, alerts_dir: cache.clone(), json_mode: true }
+        let before = run_claim_check(claim)
+        let ok = before.source == "alerts_cache" && single_peer(before, "peer")
+        detail = "unmerged=$ok"
+
+        let _merge = t_git(target, ["merge", "--no-ff", "-m", "land on target", "peer"])?
+        let landed = clear_claim(run_claim_check(claim))
+        claim.alerts_dir = ""
+        claim.repo_path = target.clone()
+        claim.branch = ""
+        let head = clear_claim(run_claim_check(claim))
+        claim.branch = "target"
+        claim.base_explicit = true
+        let explicit = single_peer(run_claim_check(claim), "peer")
+        let _ff = t_git(repo, ["merge", "--ff-only", "target"])?
+        claim.repo_path = repo.clone()
+        claim.alerts_dir = cache.clone()
+        let fresh = clear_claim(run_claim_check(claim))
+        let clean_scan = run_scan(repo, "HEAD", true)?.stats.active_worktrees == 0
+        let refreshed = refresh_watch_base(mut state)?.is_some()
+        let cached = run_claim_check(claim)
+        let watch_ok = refreshed && cached.source == "alerts_cache" && clear_claim(cached)
+        claim.alerts_dir = ""
+        detail.push(" target=$landed HEAD=$head explicit=$explicit cache=$fresh scan=$clean_scan")
+        detail.push(" watch=$watch_ok")
+        ok = ok && landed && head && explicit && fresh && clean_scan && watch_ok
+
+        t_write(std.path.join(peer, "unrelated.txt"), "unrelated\n")?
+        let unrelated = clear_claim(run_claim_check(claim))
+        t_write(std.path.join(peer, "shared.txt"), "dirty\n")?
+        let dirty = single_peer(run_claim_check(claim), "peer")
+        let _stage = t_git(peer, ["add", "shared.txt"])?
+        let staged = single_peer(run_claim_check(claim), "peer")
+        t_commit(peer, "post-merge work")?
+        let ahead = single_peer(run_claim_check(claim), "peer")
+        detail.push(" unrelated=$unrelated dirty=$dirty staged=$staged ahead=$ahead")
+
+        // Generated files emit a pair alert and a direct overlap with different descriptions.
+        t_write(std.path.join(peer, "bundle.min.js"), "a=1\n")?
+        t_write(std.path.join(target, "bundle.min.js"), "a=2\n")?
+        claim.alerts_dir = cache.clone()
+        claim.files = ["bundle.min.js", "./bundle.min.js"]
+        let unique = single_peer(run_claim_check(claim), "peer")
+        detail.push(" unique=$unique")
+        ok && unrelated && dirty && staged && ahead && unique
+    }
+    TortureCaseResult { id: "torture_12_landed_claims", name: "Landed peers and unique claims",
+        passed: result ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "landed_claims_keep_dirty_and_unmerged_work" {
+    provide { std.sys.Host } {
+        let result = torture_landed_claims()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}
+
+test "landed_claims_deduplicate_by_peer_and_preserve_distinct_contracts" {
+    let seen = Set.new<str>()
+    let matches = Vec.new<ClaimHeadsUp>()
+    let h = ClaimHeadsUp { kind: "FILE_OVERLAP", detector: "claim_overlap", severity: "warning",
+        other_lane: "peer", other_file: "shared.txt", other_line: 1, claimed_file: "shared.txt",
+        claimed_line: 1, change: "direct", reference: "", summary: "", line: "" }
+    push_heads_up(mut matches, mut seen, h.clone())
+    h.change = "pair"
+    push_heads_up(mut matches, mut seen, h.clone())
+    assert matches.len() == 1
+    h.other_lane = "second"
+    push_heads_up(mut matches, mut seen, h.clone())
+    assert matches.len() == 2
+    h.kind = "SEMANTIC_BREAK"
+    for symbol in ["first", "first", "second"] {
+        h.change = symbol.clone()
+        push_heads_up(mut matches, mut seen, h.clone())
+    }
+    assert matches.len() == 4
+}

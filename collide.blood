@@ -1194,15 +1194,10 @@ pub fn analyze_precomputed_collisions_with_blobs(
 
     let alerts: Vec<CollisionAlert> = []
     let seen_alert_keys: Set<str> = Set.new()
-    let shared_file_pairs: u64 = 0
-    let clean_auto_merges: u64 = 0
-    let text_conflicts: u64 = 0
-    let lockfile_contentions: u64 = 0
-    let file_overlaps: u64 = 0
-    let signature_breaks: u64 = 0
-    let flag_export_breaks: u64 = 0
-    let schema_breaks: u64 = 0
-    let manifest_contentions: u64 = 0
+    let counts = CollisionCounts {
+        shared_file_pairs: 0, clean_auto_merges: 0, text_conflicts: 0, lockfile_contentions: 0,
+        file_overlaps: 0, signature_breaks: 0, flag_export_breaks: 0, schema_breaks: 0, manifest_contentions: 0,
+    }
 
     // Pre-batch pair merge-bases ONLY for uncached non-skipped shared-file pairs whose merge_bases differ
     // (capped at MAX_PAIR_MB_SPAWNS so huge diverged repos never spawn thousands of git merge-base calls)
@@ -1376,8 +1371,8 @@ pub fn analyze_precomputed_collisions_with_blobs(
             if var_members.len() < 2u64 && !any_dirty {
                 // Every worktree holds the exact same committed blob SHA -> zero contention!
                 let pair_cnt = (n_owners * (n_owners - 1u64)) / 2u64
-                shared_file_pairs = shared_file_pairs + pair_cnt
-                clean_auto_merges = clean_auto_merges + pair_cnt
+                counts.shared_file_pairs = counts.shared_file_pairs + pair_cnt
+                counts.clean_auto_merges = counts.clean_auto_merges + pair_cnt
                 continue
             }
             let p0 = owner_buckets[bi][0]
@@ -1399,13 +1394,13 @@ pub fn analyze_precomputed_collisions_with_blobs(
                     continue
                 }
                 let lane_b = active[wk].lane_name.clone()
-                shared_file_pairs = shared_file_pairs + 1u64
+                counts.shared_file_pairs = counts.shared_file_pairs + 1u64
                 match dom_skip {
                     .Lockfile => {
                         let dedup = "lockfile:$lane_a:$sp:$lane_b"
                         if !seen_alert_keys.contains(dedup) {
                             seen_alert_keys.insert(move dedup)
-                            lockfile_contentions = lockfile_contentions + 1u64
+                            counts.lockfile_contentions = counts.lockfile_contentions + 1u64
                             emitted = emitted + 1u64
                             alerts.push(CollisionAlert {
                                 kind: "LOCKFILE_CONTENTION",
@@ -1432,7 +1427,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                         let dedup = "overlap:$lane_a:$sp:$lane_b"
                         if !seen_alert_keys.contains(dedup) {
                             seen_alert_keys.insert(move dedup)
-                            file_overlaps = file_overlaps + 1u64
+                            counts.file_overlaps = counts.file_overlaps + 1u64
                             emitted = emitted + 1u64
                             alerts.push(CollisionAlert {
                                 kind: "FILE_OVERLAP",
@@ -1460,124 +1455,210 @@ pub fn analyze_precomputed_collisions_with_blobs(
         let n_vars = var_members.len()
         if n_vars < 2u64 {
             let pair_cnt = (n_owners * (n_owners - 1u64)) / 2u64
-            shared_file_pairs = shared_file_pairs + pair_cnt
-            clean_auto_merges = clean_auto_merges + pair_cnt
+            counts.shared_file_pairs = counts.shared_file_pairs + pair_cnt
+            counts.clean_auto_merges = counts.clean_auto_merges + pair_cnt
             continue
         }
 
-        // Check if all variant representatives share the same merge_base
-        let first_rep = var_members[0][0]
-        let shared_mb = active[first_rep.0].merge_base.clone()
-        let all_same_mb = for vi in 1..n_vars {
-            let rep = var_members[vi][0]
-            if active[rep.0].merge_base != shared_mb {
-                break false
-            }
-        } else {
-            true
-        }
+        compare_file_variants(sp, n_owners, var_members, active, lane_contracts, blobs, opts,
+            pair_mb_cache, pair_blob_cache, mut total_merge3_pairs, mut seen_alert_keys, mut alerts, mut counts)
+    }
+    compare_contracts(targets, active, lane_contracts, incomplete_file_keys, blobs, opts,
+        mut seen_alert_keys, mut alerts, mut counts)
+    (move alerts, move counts)
+}
 
-        let eff_max_pairs_per_file = if n_active > 32u64 {
-            std.num.min(opts.max_merge3_pairs_per_file, 8u64)
-        } else {
-            opts.max_merge3_pairs_per_file
+priv fn compare_file_variants(
+    sp: str, n_owners: u64, var_members: Vec<Vec<(u64, u64)>>,
+    active: Vec<WorktreeInfo>, lane_contracts: Vec<LaneContracts>, blobs: Map<str, str>, opts: ScanOptions,
+    pair_mb_cache: Map<str, str>, pair_blob_cache: Map<str, str>, mut total_merge3_pairs: u64,
+    mut seen_alert_keys: Set<str>, mut alerts: Vec<CollisionAlert>, mut counts: CollisionCounts,
+) {
+    let n_active = active.len()
+    let n_vars = var_members.len()
+    // Check if all variant representatives share the same merge_base
+    let first_rep = var_members[0][0]
+    let shared_mb = active[first_rep.0].merge_base.clone()
+    let all_same_mb = for vi in 1..n_vars {
+        let rep = var_members[vi][0]
+        if active[rep.0].merge_base != shared_mb {
+            break false
         }
-        let eff_max_total_pairs = if n_active > 32u64 {
-            std.num.min(opts.max_total_merge3_pairs, 512u64)
-        } else {
-            opts.max_total_merge3_pairs
+    } else {
+        true
+    }
+
+    let eff_max_pairs_per_file = if n_active > 32u64 {
+        std.num.min(opts.max_merge3_pairs_per_file, 8u64)
+    } else {
+        opts.max_merge3_pairs_per_file
+    }
+    let eff_max_total_pairs = if n_active > 32u64 {
+        std.num.min(opts.max_total_merge3_pairs, 512u64)
+    } else {
+        opts.max_total_merge3_pairs
+    }
+    let max_vars = if n_active > 32u64 { 3u64 } else { MAX_PRECOMPUTED_VARIANTS_PER_FILE }
+    let n_diff_vars = std.num.min(n_vars, max_vars)
+    let file_pairs_checked: u64 = 0u64
+    let file_budget_hit = total_merge3_pairs >= eff_max_total_pairs
+
+    if !file_budget_hit && all_same_mb {
+        let common_base = resolve_blob_content(
+            blobs,
+            active[first_rep.0].files[first_rep.1].base_sha,
+            active[first_rep.0].files[first_rep.1].base_content,
+        )
+        let base_was_missing = !active[first_rep.0].files[first_rep.1].base_sha.is_empty() && common_base.is_none()
+        if base_was_missing {
+            file_budget_hit = true
         }
-        let max_vars = if n_active > 32u64 { 3u64 } else { MAX_PRECOMPUTED_VARIANTS_PER_FILE }
-        let n_diff_vars = std.num.min(n_vars, max_vars)
-        let file_pairs_checked: u64 = 0u64
-        let file_budget_hit = total_merge3_pairs >= eff_max_total_pairs
+        match move common_base {
+            .Some(base_text) => {
+                let base_lines = base_text.lines()
+                let hbase = hash_lines(base_lines)
 
-        if !file_budget_hit && all_same_mb {
-            let common_base = resolve_blob_content(
-                blobs,
-                active[first_rep.0].files[first_rep.1].base_sha,
-                active[first_rep.0].files[first_rep.1].base_content,
-            )
-            let base_was_missing = !active[first_rep.0].files[first_rep.1].base_sha.is_empty() && common_base.is_none()
-            if base_was_missing {
-                file_budget_hit = true
-            }
-            match move common_base {
-                .Some(base_text) => {
-                    let base_lines = base_text.lines()
-                    let hbase = hash_lines(base_lines)
-
-                    // Precompute Myers hunks ONCE per distinct variant (O(V) instead of O(V^2)!)
-                    let var_texts: Vec<Option<str>> = Vec.with_capacity(n_diff_vars)
-                    let var_diffs: Vec<Option<PrecomputedDiff>> = Vec.with_capacity(n_diff_vars)
-                    let var_avail: Vec<bool> = Vec.with_capacity(n_diff_vars)
-                    for vi in 0..n_diff_vars {
-                        let rep = var_members[vi][0]
-                        let is_del = active[rep.0].files[rep.1].kind is .Deleted
-                        let t_opt = resolve_blob_content(
-                            blobs,
-                            active[rep.0].files[rep.1].current_sha,
-                            active[rep.0].files[rep.1].current_content,
-                        )
-                        match t_opt {
-                            .Some(txt) => {
-                                var_avail.push(true)
-                                if txt == base_text {
-                                    var_texts.push(.Some(move txt))
-                                    var_diffs.push(.None)
-                                } else {
-                                    let pd = compute_base_diff(base_lines, hbase, txt)
-                                    var_texts.push(.Some(move txt))
-                                    var_diffs.push(.Some(move pd))
-                                }
-                            },
-                            .None => {
-                                var_avail.push(is_del)
-                                if !is_del {
-                                    file_budget_hit = true
-                                }
-                                var_texts.push(.None)
+                // Precompute Myers hunks ONCE per distinct variant (O(V) instead of O(V^2)!)
+                let var_texts: Vec<Option<str>> = Vec.with_capacity(n_diff_vars)
+                let var_diffs: Vec<Option<PrecomputedDiff>> = Vec.with_capacity(n_diff_vars)
+                let var_avail: Vec<bool> = Vec.with_capacity(n_diff_vars)
+                for vi in 0..n_diff_vars {
+                    let rep = var_members[vi][0]
+                    let is_del = active[rep.0].files[rep.1].kind is .Deleted
+                    let t_opt = resolve_blob_content(
+                        blobs,
+                        active[rep.0].files[rep.1].current_sha,
+                        active[rep.0].files[rep.1].current_content,
+                    )
+                    match t_opt {
+                        .Some(txt) => {
+                            var_avail.push(true)
+                            if txt == base_text {
+                                var_texts.push(.Some(move txt))
                                 var_diffs.push(.None)
+                            } else {
+                                let pd = compute_base_diff(base_lines, hbase, txt)
+                                var_texts.push(.Some(move txt))
+                                var_diffs.push(.Some(move pd))
+                            }
+                        },
+                        .None => {
+                            var_avail.push(is_del)
+                            if !is_del {
+                                file_budget_hit = true
+                            }
+                            var_texts.push(.None)
+                            var_diffs.push(.None)
+                        },
+                    }
+                }
+
+                for va in 0..n_diff_vars {
+                    if !var_avail[va] { continue }
+                    for vb in (va + 1u64)..n_diff_vars {
+                        if !var_avail[vb] { continue }
+                        if file_pairs_checked >= eff_max_pairs_per_file
+                            || total_merge3_pairs >= eff_max_total_pairs
+                        {
+                            file_budget_hit = true
+                            break
+                        }
+                        file_pairs_checked = file_pairs_checked + 1u64
+                        total_merge3_pairs = total_merge3_pairs + 1u64
+                        counts.shared_file_pairs = counts.shared_file_pairs + 1u64
+
+                        let rep_a = var_members[va][0]
+                        let rep_b = var_members[vb][0]
+                        let mres = match (var_diffs[va], var_diffs[vb]) {
+                            (.Some(da), .Some(db)) => merge3_from_precomputed(da, db),
+                            _ => merge3_check(.Some(base_text.clone()), var_texts[va], var_texts[vb]),
+                        }
+
+                        let lane_a = active[rep_a.0].lane_name.clone()
+                        let lane_b = active[rep_b.0].lane_name.clone()
+                        let suf_a = variant_lane_suffix(var_members[va].len())
+                        let suf_b = variant_lane_suffix(var_members[vb].len())
+
+                        match mres.kind {
+                            .CleanAutoMerge => {
+                                counts.clean_auto_merges = counts.clean_auto_merges + 1u64
+                            },
+                            .TextConflict => {
+                                for span in mres.conflicts {
+                                    let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
+                                    if !seen_alert_keys.contains(dedup) {
+                                        seen_alert_keys.insert(move dedup)
+                                        counts.text_conflicts = counts.text_conflicts + 1u64
+                                        alerts.push(CollisionAlert {
+                                            kind: "TEXT_CONFLICT",
+                                            detector: "merge3",
+                                            severity: "error",
+                                            lane_a: lane_a.clone(),
+                                            file_a: sp.clone(),
+                                            line_a: span.line_a,
+                                            change_a: span.reason.clone(),
+                                            lane_b: lane_b.clone(),
+                                            file_b: sp.clone(),
+                                            line_b: span.line_b,
+                                            reference_b: "conflicting edit in $sp:${span.line_b}",
+                                            summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
+                                        })
+                                    }
+                                }
                             },
                         }
                     }
-
+                }
+            },
+            .None => {
+                if !base_was_missing {
+                    // Add/add conflict (file did not exist at merge-base)
                     for va in 0..n_diff_vars {
-                        if !var_avail[va] { continue }
+                        if file_budget_hit { break }
                         for vb in (va + 1u64)..n_diff_vars {
-                            if !var_avail[vb] { continue }
-                            if file_pairs_checked >= eff_max_pairs_per_file
-                                || total_merge3_pairs >= eff_max_total_pairs
+                            if file_pairs_checked >= opts.max_merge3_pairs_per_file
+                                || total_merge3_pairs >= opts.max_total_merge3_pairs
                             {
                                 file_budget_hit = true
                                 break
                             }
-                            file_pairs_checked = file_pairs_checked + 1u64
-                            total_merge3_pairs = total_merge3_pairs + 1u64
-                            shared_file_pairs = shared_file_pairs + 1u64
-
                             let rep_a = var_members[va][0]
                             let rep_b = var_members[vb][0]
-                            let mres = match (var_diffs[va], var_diffs[vb]) {
-                                (.Some(da), .Some(db)) => merge3_from_precomputed(da, db),
-                                _ => merge3_check(.Some(base_text.clone()), var_texts[va], var_texts[vb]),
+                            let cur_a = resolve_blob_content(
+                                blobs,
+                                active[rep_a.0].files[rep_a.1].current_sha,
+                                active[rep_a.0].files[rep_a.1].current_content,
+                            )
+                            let cur_b = resolve_blob_content(
+                                blobs,
+                                active[rep_b.0].files[rep_b.1].current_sha,
+                                active[rep_b.0].files[rep_b.1].current_content,
+                            )
+                            if (!(active[rep_a.0].files[rep_a.1].kind is .Deleted) && cur_a.is_none())
+                                || (!(active[rep_b.0].files[rep_b.1].kind is .Deleted) && cur_b.is_none())
+                            {
+                                file_budget_hit = true
+                                continue
                             }
+                            file_pairs_checked = file_pairs_checked + 1u64
+                            total_merge3_pairs = total_merge3_pairs + 1u64
+                            counts.shared_file_pairs = counts.shared_file_pairs + 1u64
 
+                            let mres = merge3_check(.None, cur_a, cur_b)
                             let lane_a = active[rep_a.0].lane_name.clone()
                             let lane_b = active[rep_b.0].lane_name.clone()
                             let suf_a = variant_lane_suffix(var_members[va].len())
                             let suf_b = variant_lane_suffix(var_members[vb].len())
-
                             match mres.kind {
                                 .CleanAutoMerge => {
-                                    clean_auto_merges = clean_auto_merges + 1u64
+                                    counts.clean_auto_merges = counts.clean_auto_merges + 1u64
                                 },
                                 .TextConflict => {
                                     for span in mres.conflicts {
                                         let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
                                         if !seen_alert_keys.contains(dedup) {
                                             seen_alert_keys.insert(move dedup)
-                                            text_conflicts = text_conflicts + 1u64
+                                            counts.text_conflicts = counts.text_conflicts + 1u64
                                             alerts.push(CollisionAlert {
                                                 kind: "TEXT_CONFLICT",
                                                 detector: "merge3",
@@ -1598,268 +1679,197 @@ pub fn analyze_precomputed_collisions_with_blobs(
                             }
                         }
                     }
-                },
-                .None => {
-                    if !base_was_missing {
-                        // Add/add conflict (file did not exist at merge-base)
-                        for va in 0..n_diff_vars {
-                            if file_budget_hit { break }
-                            for vb in (va + 1u64)..n_diff_vars {
-                                if file_pairs_checked >= opts.max_merge3_pairs_per_file
-                                    || total_merge3_pairs >= opts.max_total_merge3_pairs
+                }
+            },
+        }
+    } else if !file_budget_hit {
+        // Variants have differing merge-bases: resolve exact pair merge-base per distinct variant pair
+        for va in 0..n_diff_vars {
+            if file_budget_hit { break }
+            for vb in (va + 1u64)..n_diff_vars {
+                if file_pairs_checked >= opts.max_merge3_pairs_per_file
+                    || total_merge3_pairs >= opts.max_total_merge3_pairs
+                {
+                    file_budget_hit = true
+                    break
+                }
+                file_pairs_checked = file_pairs_checked + 1u64
+                total_merge3_pairs = total_merge3_pairs + 1u64
+                counts.shared_file_pairs = counts.shared_file_pairs + 1u64
+
+                let rep_a = var_members[va][0]
+                let rep_b = var_members[vb][0]
+                let wi = rep_a.0
+                let fi = rep_a.1
+                let wj = rep_b.0
+                let fj = rep_b.1
+                let lane_a = active[wi].lane_name.clone()
+                let lane_b = active[wj].lane_name.clone()
+                let suf_a = variant_lane_suffix(var_members[va].len())
+                let suf_b = variant_lane_suffix(var_members[vb].len())
+
+                let common_base: Option<str> = if active[wi].merge_base == active[wj].merge_base {
+                    resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
+                } else {
+                    let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
+                    match pair_mb_cache.get_view(pk) {
+                        .Some(pmb) => {
+                            let bspec = "${pmb.to_owned()}:$sp"
+                            match pair_blob_cache.get_view(bspec) {
+                                .Some(txt) => .Some(txt.to_owned()),
+                                .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
+                            }
+                        },
+                        .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
+                    }
+                }
+
+                let cur_a = resolve_blob_content(blobs, active[wi].files[fi].current_sha, active[wi].files[fi].current_content)
+                let cur_b = resolve_blob_content(blobs, active[wj].files[fj].current_sha, active[wj].files[fj].current_content)
+                if (!(active[wi].files[fi].kind is .Deleted) && cur_a.is_none())
+                    || (!(active[wj].files[fj].kind is .Deleted) && cur_b.is_none())
+                {
+                    file_budget_hit = true
+                    continue
+                }
+
+                let mres = merge3_check(common_base, cur_a, cur_b)
+                match mres.kind {
+                    .CleanAutoMerge => {
+                        counts.clean_auto_merges = counts.clean_auto_merges + 1u64
+                    },
+                    .TextConflict => {
+                        // When the two worktrees have different merge-bases, filter out phantom conflicts
+                        // caused purely by intervening `main` commits that neither lane actually touched!
+                        let filter_by_own = active[wi].merge_base != active[wj].merge_base
+                        let own_a_hunks: Vec<EditHunk> = []
+                        let own_b_hunks: Vec<EditHunk> = []
+                        let have_own_a = false
+                        let have_own_b = false
+                        if filter_by_own {
+                            let ba_opt = resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
+                            let bb_opt = resolve_blob_content(blobs, active[wj].files[fj].base_sha, active[wj].files[fj].base_content)
+                            if (ba_opt is .Some(ba_txt)) && (cur_a is .Some(ca_txt)) {
+                                let bl = ba_txt.lines()
+                                let pd_a = compute_base_diff(bl, hash_lines(bl), ca_txt)
+                                own_a_hunks = move pd_a.hunks
+                                have_own_a = true
+                            }
+                            if (bb_opt is .Some(bb_txt)) && (cur_b is .Some(cb_txt)) {
+                                let bl = bb_txt.lines()
+                                let pd_b = compute_base_diff(bl, hash_lines(bl), cb_txt)
+                                own_b_hunks = move pd_b.hunks
+                                have_own_b = true
+                            }
+                        }
+                        let any_real_conflict = false
+                        for span in mres.conflicts {
+                            if filter_by_own && have_own_a && have_own_b {
+                                if !line_in_own_hunks(span.line_a, own_a_hunks)
+                                    || !line_in_own_hunks(span.line_b, own_b_hunks)
                                 {
-                                    file_budget_hit = true
-                                    break
-                                }
-                                let rep_a = var_members[va][0]
-                                let rep_b = var_members[vb][0]
-                                let cur_a = resolve_blob_content(
-                                    blobs,
-                                    active[rep_a.0].files[rep_a.1].current_sha,
-                                    active[rep_a.0].files[rep_a.1].current_content,
-                                )
-                                let cur_b = resolve_blob_content(
-                                    blobs,
-                                    active[rep_b.0].files[rep_b.1].current_sha,
-                                    active[rep_b.0].files[rep_b.1].current_content,
-                                )
-                                if (!(active[rep_a.0].files[rep_a.1].kind is .Deleted) && cur_a.is_none())
-                                    || (!(active[rep_b.0].files[rep_b.1].kind is .Deleted) && cur_b.is_none())
-                                {
-                                    file_budget_hit = true
                                     continue
                                 }
-                                file_pairs_checked = file_pairs_checked + 1u64
-                                total_merge3_pairs = total_merge3_pairs + 1u64
-                                shared_file_pairs = shared_file_pairs + 1u64
-
-                                let mres = merge3_check(.None, cur_a, cur_b)
-                                let lane_a = active[rep_a.0].lane_name.clone()
-                                let lane_b = active[rep_b.0].lane_name.clone()
-                                let suf_a = variant_lane_suffix(var_members[va].len())
-                                let suf_b = variant_lane_suffix(var_members[vb].len())
-                                match mres.kind {
-                                    .CleanAutoMerge => {
-                                        clean_auto_merges = clean_auto_merges + 1u64
-                                    },
-                                    .TextConflict => {
-                                        for span in mres.conflicts {
-                                            let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
-                                            if !seen_alert_keys.contains(dedup) {
-                                                seen_alert_keys.insert(move dedup)
-                                                text_conflicts = text_conflicts + 1u64
-                                                alerts.push(CollisionAlert {
-                                                    kind: "TEXT_CONFLICT",
-                                                    detector: "merge3",
-                                                    severity: "error",
-                                                    lane_a: lane_a.clone(),
-                                                    file_a: sp.clone(),
-                                                    line_a: span.line_a,
-                                                    change_a: span.reason.clone(),
-                                                    lane_b: lane_b.clone(),
-                                                    file_b: sp.clone(),
-                                                    line_b: span.line_b,
-                                                    reference_b: "conflicting edit in $sp:${span.line_b}",
-                                                    summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
-                                                })
-                                            }
-                                        }
-                                    },
-                                }
+                            }
+                            any_real_conflict = true
+                            let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
+                            if !seen_alert_keys.contains(dedup) {
+                                seen_alert_keys.insert(move dedup)
+                                counts.text_conflicts = counts.text_conflicts + 1u64
+                                alerts.push(CollisionAlert {
+                                    kind: "TEXT_CONFLICT",
+                                    detector: "merge3",
+                                    severity: "error",
+                                    lane_a: lane_a.clone(),
+                                    file_a: sp.clone(),
+                                    line_a: span.line_a,
+                                    change_a: span.reason.clone(),
+                                    lane_b: lane_b.clone(),
+                                    file_b: sp.clone(),
+                                    line_b: span.line_b,
+                                    reference_b: "conflicting edit in $sp:${span.line_b}",
+                                    summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
+                                })
                             }
                         }
-                    }
-                },
-            }
-        } else if !file_budget_hit {
-            // Variants have differing merge-bases: resolve exact pair merge-base per distinct variant pair
-            for va in 0..n_diff_vars {
-                if file_budget_hit { break }
-                for vb in (va + 1u64)..n_diff_vars {
-                    if file_pairs_checked >= opts.max_merge3_pairs_per_file
-                        || total_merge3_pairs >= opts.max_total_merge3_pairs
-                    {
-                        file_budget_hit = true
-                        break
-                    }
-                    file_pairs_checked = file_pairs_checked + 1u64
-                    total_merge3_pairs = total_merge3_pairs + 1u64
-                    shared_file_pairs = shared_file_pairs + 1u64
-
-                    let rep_a = var_members[va][0]
-                    let rep_b = var_members[vb][0]
-                    let wi = rep_a.0
-                    let fi = rep_a.1
-                    let wj = rep_b.0
-                    let fj = rep_b.1
-                    let lane_a = active[wi].lane_name.clone()
-                    let lane_b = active[wj].lane_name.clone()
-                    let suf_a = variant_lane_suffix(var_members[va].len())
-                    let suf_b = variant_lane_suffix(var_members[vb].len())
-
-                    let common_base: Option<str> = if active[wi].merge_base == active[wj].merge_base {
-                        resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
-                    } else {
-                        let pk = "${active[wi].head_sha}:${active[wj].head_sha}"
-                        match pair_mb_cache.get_view(pk) {
-                            .Some(pmb) => {
-                                let bspec = "${pmb.to_owned()}:$sp"
-                                match pair_blob_cache.get_view(bspec) {
-                                    .Some(txt) => .Some(txt.to_owned()),
-                                    .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
-                                }
-                            },
-                            .None => resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content),
+                        if !any_real_conflict {
+                            counts.clean_auto_merges = counts.clean_auto_merges + 1u64
                         }
-                    }
-
-                    let cur_a = resolve_blob_content(blobs, active[wi].files[fi].current_sha, active[wi].files[fi].current_content)
-                    let cur_b = resolve_blob_content(blobs, active[wj].files[fj].current_sha, active[wj].files[fj].current_content)
-                    if (!(active[wi].files[fi].kind is .Deleted) && cur_a.is_none())
-                        || (!(active[wj].files[fj].kind is .Deleted) && cur_b.is_none())
-                    {
-                        file_budget_hit = true
-                        continue
-                    }
-
-                    let mres = merge3_check(common_base, cur_a, cur_b)
-                    match mres.kind {
-                        .CleanAutoMerge => {
-                            clean_auto_merges = clean_auto_merges + 1u64
-                        },
-                        .TextConflict => {
-                            // When the two worktrees have different merge-bases, filter out phantom conflicts
-                            // caused purely by intervening `main` commits that neither lane actually touched!
-                            let filter_by_own = active[wi].merge_base != active[wj].merge_base
-                            let own_a_hunks: Vec<EditHunk> = []
-                            let own_b_hunks: Vec<EditHunk> = []
-                            let have_own_a = false
-                            let have_own_b = false
-                            if filter_by_own {
-                                let ba_opt = resolve_blob_content(blobs, active[wi].files[fi].base_sha, active[wi].files[fi].base_content)
-                                let bb_opt = resolve_blob_content(blobs, active[wj].files[fj].base_sha, active[wj].files[fj].base_content)
-                                if (ba_opt is .Some(ba_txt)) && (cur_a is .Some(ca_txt)) {
-                                    let bl = ba_txt.lines()
-                                    let pd_a = compute_base_diff(bl, hash_lines(bl), ca_txt)
-                                    own_a_hunks = move pd_a.hunks
-                                    have_own_a = true
-                                }
-                                if (bb_opt is .Some(bb_txt)) && (cur_b is .Some(cb_txt)) {
-                                    let bl = bb_txt.lines()
-                                    let pd_b = compute_base_diff(bl, hash_lines(bl), cb_txt)
-                                    own_b_hunks = move pd_b.hunks
-                                    have_own_b = true
-                                }
-                            }
-                            let any_real_conflict = false
-                            for span in mres.conflicts {
-                                if filter_by_own && have_own_a && have_own_b {
-                                    if !line_in_own_hunks(span.line_a, own_a_hunks)
-                                        || !line_in_own_hunks(span.line_b, own_b_hunks)
-                                    {
-                                        continue
-                                    }
-                                }
-                                any_real_conflict = true
-                                let dedup = "merge3:$lane_a:$sp:${span.line_a}:$lane_b:$sp:${span.line_b}"
-                                if !seen_alert_keys.contains(dedup) {
-                                    seen_alert_keys.insert(move dedup)
-                                    text_conflicts = text_conflicts + 1u64
-                                    alerts.push(CollisionAlert {
-                                        kind: "TEXT_CONFLICT",
-                                        detector: "merge3",
-                                        severity: "error",
-                                        lane_a: lane_a.clone(),
-                                        file_a: sp.clone(),
-                                        line_a: span.line_a,
-                                        change_a: span.reason.clone(),
-                                        lane_b: lane_b.clone(),
-                                        file_b: sp.clone(),
-                                        line_b: span.line_b,
-                                        reference_b: "conflicting edit in $sp:${span.line_b}",
-                                        summary: "3-way merge conflict on $sp: $lane_a$suf_a:${span.line_a} vs $lane_b$suf_b:${span.line_b} (${span.reason})",
-                                    })
-                                }
-                            }
-                            if !any_real_conflict {
-                                clean_auto_merges = clean_auto_merges + 1u64
-                            }
-                        },
-                    }
+                    },
                 }
             }
         }
+    }
 
-        if file_budget_hit || n_vars > max_vars {
-            let rep0 = var_members[0][0]
-            let rep_last = var_members[n_vars - 1u64][0]
-            let lane_a = active[rep0.0].lane_name.clone()
-            let lane_b = active[rep_last.0].lane_name.clone()
-            let dedup = "overlap-cap:$sp"
-            if !seen_alert_keys.contains(dedup) {
-                seen_alert_keys.insert(move dedup)
-                file_overlaps = file_overlaps + 1u64
-                alerts.push(CollisionAlert {
-                    kind: "FILE_OVERLAP",
-                    detector: "file_overlap",
-                    severity: "warning",
-                    lane_a: move lane_a,
-                    file_a: sp.clone(),
-                    line_a: 1u64,
-                    change_a: "high contention across $n_owners worktrees ($n_vars distinct versions; pairwise merge3 bounded)",
-                    lane_b: move lane_b,
-                    file_b: sp.clone(),
-                    line_b: 1u64,
-                    reference_b: "concurrent edits in $sp",
-                    summary: "Bounded merge3 overlap on $sp across $n_owners worktrees ($n_vars distinct versions)",
-                })
-            }
+    if file_budget_hit || n_vars > max_vars {
+        let rep0 = var_members[0][0]
+        let rep_last = var_members[n_vars - 1u64][0]
+        let lane_a = active[rep0.0].lane_name.clone()
+        let lane_b = active[rep_last.0].lane_name.clone()
+        let dedup = "overlap-cap:$sp"
+        if !seen_alert_keys.contains(dedup) {
+            seen_alert_keys.insert(move dedup)
+            counts.file_overlaps = counts.file_overlaps + 1u64
+            alerts.push(CollisionAlert {
+                kind: "FILE_OVERLAP",
+                detector: "file_overlap",
+                severity: "warning",
+                lane_a: move lane_a,
+                file_a: sp.clone(),
+                line_a: 1u64,
+                change_a: "high contention across $n_owners worktrees ($n_vars distinct versions; pairwise merge3 bounded)",
+                lane_b: move lane_b,
+                file_b: sp.clone(),
+                line_b: 1u64,
+                reference_b: "concurrent edits in $sp",
+                summary: "Bounded merge3 overlap on $sp across $n_owners worktrees ($n_vars distinct versions)",
+            })
         }
+    }
 
-        // Detector 5: Shared manifest/config key contention (variant-deduplicated & bounded)
-        if is_manifest_file(sp) {
-            let m_pairs: u64 = 0u64
-            for va in 0..n_diff_vars {
+    // Detector 5: Shared manifest/config key contention (variant-deduplicated & bounded)
+    if is_manifest_file(sp) {
+        let m_pairs: u64 = 0u64
+        for va in 0..n_diff_vars {
+            if m_pairs >= opts.max_merge3_pairs_per_file { break }
+            for vb in (va + 1u64)..n_diff_vars {
                 if m_pairs >= opts.max_merge3_pairs_per_file { break }
-                for vb in (va + 1u64)..n_diff_vars {
-                    if m_pairs >= opts.max_merge3_pairs_per_file { break }
-                    m_pairs = m_pairs + 1u64
-                    let wi = var_members[va][0].0
-                    let wj = var_members[vb][0].0
-                    let lane_a = active[wi].lane_name.clone()
-                    let lane_b = active[wj].lane_name.clone()
-                    if lane_contracts[wi].manifest_by_file.get_view(sp) is .Some(ma_v) {
-                        if lane_contracts[wj].manifest_by_file.get_view(sp) is .Some(mb_v) {
-                            let mb_map: Map<str, ManifestKeyChange> = Map.new()
-                            for item in mb_v.view_of() {
-                                mb_map.insert(item.key.clone(), item.clone())
-                            }
-                            for ca in ma_v.view_of() {
-                                if mb_map.get_view(ca.key) is .Some(cb) {
-                                    if ca.after != cb.after {
-                                        let dedup = "manifest:$lane_a:$sp:${ca.key}:$lane_b"
-                                        if !seen_alert_keys.contains(dedup) {
-                                            seen_alert_keys.insert(move dedup)
-                                            manifest_contentions = manifest_contentions + 1u64
-                                            let a_before = truncate_str(ca.before, 60u64)
-                                            let a_after = truncate_str(ca.after, 80u64)
-                                            let b_before = truncate_str(cb.before, 60u64)
-                                            let b_after = truncate_str(cb.after, 80u64)
-                                            alerts.push(CollisionAlert {
-                                                kind: "MANIFEST_CONTENTION",
-                                                detector: "manifest",
-                                                severity: "warning",
-                                                lane_a: lane_a.clone(),
-                                                file_a: sp.clone(),
-                                                line_a: ca.line,
-                                                change_a: "key '${ca.key}': $a_before -> $a_after",
-                                                lane_b: lane_b.clone(),
-                                                file_b: sp.clone(),
-                                                line_b: cb.line,
-                                                reference_b: "key '${cb.key}': $b_before -> $b_after",
-                                                summary: "Manifest contention in $sp on key '${ca.key}': $lane_a ($a_after) vs $lane_b ($b_after)",
-                                            })
-                                        }
+                m_pairs = m_pairs + 1u64
+                let wi = var_members[va][0].0
+                let wj = var_members[vb][0].0
+                let lane_a = active[wi].lane_name.clone()
+                let lane_b = active[wj].lane_name.clone()
+                if lane_contracts[wi].manifest_by_file.get_view(sp) is .Some(ma_v) {
+                    if lane_contracts[wj].manifest_by_file.get_view(sp) is .Some(mb_v) {
+                        let mb_map: Map<str, ManifestKeyChange> = Map.new()
+                        for item in mb_v.view_of() {
+                            mb_map.insert(item.key.clone(), item.clone())
+                        }
+                        for ca in ma_v.view_of() {
+                            if mb_map.get_view(ca.key) is .Some(cb) {
+                                if ca.after != cb.after {
+                                    let dedup = "manifest:$lane_a:$sp:${ca.key}:$lane_b"
+                                    if !seen_alert_keys.contains(dedup) {
+                                        seen_alert_keys.insert(move dedup)
+                                        counts.manifest_contentions = counts.manifest_contentions + 1u64
+                                        let a_before = truncate_str(ca.before, 60u64)
+                                        let a_after = truncate_str(ca.after, 80u64)
+                                        let b_before = truncate_str(cb.before, 60u64)
+                                        let b_after = truncate_str(cb.after, 80u64)
+                                        alerts.push(CollisionAlert {
+                                            kind: "MANIFEST_CONTENTION",
+                                            detector: "manifest",
+                                            severity: "warning",
+                                            lane_a: lane_a.clone(),
+                                            file_a: sp.clone(),
+                                            line_a: ca.line,
+                                            change_a: "key '${ca.key}': $a_before -> $a_after",
+                                            lane_b: lane_b.clone(),
+                                            file_b: sp.clone(),
+                                            line_b: cb.line,
+                                            reference_b: "key '${cb.key}': $b_before -> $b_after",
+                                            summary: "Manifest contention in $sp on key '${ca.key}': $lane_a ($a_after) vs $lane_b ($b_after)",
+                                        })
                                     }
                                 }
                             }
@@ -1869,7 +1879,14 @@ pub fn analyze_precomputed_collisions_with_blobs(
             }
         }
     }
+}
 
+priv fn compare_contracts(
+    targets: TargetSets, active: Vec<WorktreeInfo>, lane_contracts: Vec<LaneContracts>,
+    incomplete_file_keys: Set<str>, blobs: Map<str, str>, opts: ScanOptions,
+    mut seen_alert_keys: Set<str>, mut alerts: Vec<CollisionAlert>, mut counts: CollisionCounts,
+) {
+    let n_active = active.len()
     // Detectors 2, 3, 4: Deduplicated single-pass O(unique_files * L) indexed cross-lane semantic break detection!
     let has_any_targets = !targets.funcs.is_empty()
         || !targets.flags.is_empty()
@@ -2037,7 +2054,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                     let dedup = "sig:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                     if seen_alert_keys.contains(dedup) { continue }
                                     seen_alert_keys.insert(move dedup)
-                                    signature_breaks = signature_breaks + 1u64
+                                    counts.signature_breaks = counts.signature_breaks + 1u64
                                     cur_prod_count = cur_prod_count + 1u64
                                     total_sem_emitted = total_sem_emitted + 1u64
                                     doc_emitted = doc_emitted + 1u64
@@ -2106,7 +2123,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                     let dedup = "flag:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                     if seen_alert_keys.contains(dedup) { continue }
                                     seen_alert_keys.insert(move dedup)
-                                    flag_export_breaks = flag_export_breaks + 1u64
+                                    counts.flag_export_breaks = counts.flag_export_breaks + 1u64
                                     cur_prod_count = cur_prod_count + 1u64
                                     total_sem_emitted = total_sem_emitted + 1u64
                                     doc_emitted = doc_emitted + 1u64
@@ -2174,7 +2191,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                     let dedup = "export:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                     if seen_alert_keys.contains(dedup) { continue }
                                     seen_alert_keys.insert(move dedup)
-                                    flag_export_breaks = flag_export_breaks + 1u64
+                                    counts.flag_export_breaks = counts.flag_export_breaks + 1u64
                                     cur_prod_count = cur_prod_count + 1u64
                                     total_sem_emitted = total_sem_emitted + 1u64
                                     doc_emitted = doc_emitted + 1u64
@@ -2256,7 +2273,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                     let dedup = "schema:$lane_a:${ch.file}:${ch.name}:$lane_b:$fb_path"
                                     if seen_alert_keys.contains(dedup) { continue }
                                     seen_alert_keys.insert(move dedup)
-                                    schema_breaks = schema_breaks + 1u64
+                                    counts.schema_breaks = counts.schema_breaks + 1u64
                                     cur_prod_count = cur_prod_count + 1u64
                                     total_sem_emitted = total_sem_emitted + 1u64
                                     doc_emitted = doc_emitted + 1u64
@@ -2290,21 +2307,6 @@ pub fn analyze_precomputed_collisions_with_blobs(
             }
         }
     }
-
-    (
-        move alerts,
-        CollisionCounts {
-            shared_file_pairs,
-            clean_auto_merges,
-            text_conflicts,
-            lockfile_contentions,
-            file_overlaps,
-            signature_breaks,
-            flag_export_breaks,
-            schema_breaks,
-            manifest_contentions,
-        },
-    )
 }
 
 pub fn analyze_collisions(
