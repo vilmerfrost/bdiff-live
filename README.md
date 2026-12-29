@@ -95,6 +95,10 @@ blood build --release -o bdiff-live    # makes ./bdiff-live, about 2.3 MB
 
 Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. A scan that finds breaks still exits with 0, so scripts should read `alerts` in the JSON.
 
+## Local usage log
+
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, paths or output, and nothing leaves the machine. `watch` and `mcp` add their line when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it.
+
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
 ## License

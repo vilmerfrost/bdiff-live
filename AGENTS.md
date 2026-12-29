@@ -31,6 +31,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - A clean text `claim-check` keeps stdout empty and prints one verdict line on stderr. It never calls a secret path clear.
 - `claim-check` exits `0` even with conflicts, but exits `2` with a reason (`error` in `--json`, `isError` over MCP) when the specified repository is missing or git cannot scan it. Never turn "could not check" into "0 conflicts".
 - `scan` skips worktrees idle for 7 days and merged ones idle for a day. `--active-only` states that default (and undoes an earlier `--include-stale`); `--include-stale` checks everything and `--max-age DAYS` changes the limit.
+- Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bdiff_live` checks the release binary.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
 Build with `blood build --release -o bdiff-live` before the release test run. The `cli_contract_bdiff_live` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.
