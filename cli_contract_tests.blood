@@ -20,6 +20,7 @@ test "cli_contract_bdiff_live" {
             assert help.contains("splitting work between parallel agents") && help.contains("claim-check --files AGENTS.md")
             for sub in "scan claim-check export-active train-order alerts mcp watch torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
+                assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
             let bad: Vec<(Vec<str>, str)> = [
                 (["claim-check", "--unknown"], "--unknown"),
@@ -35,6 +36,15 @@ test "cli_contract_bdiff_live" {
             assert cli_probe(["scan"], 0u8)?.contains(" total = ")
             assert cli_probe(["export-active"], 0u8)?.contains("worktrees")
             assert cli_probe(["claim-check", "--files", "AGENTS.md", "--json"], 0u8)?.contains("matches")
+            // A clean text check keeps stdout empty for hooks and reports on stderr.
+            let clear = std.sys.Process.run_status(std.sys.Command {
+                program: "./bdiff-live", args: ["claim-check", "--files", "no-such-file.md,.env"], cwd: "",
+                stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000u64,
+            })?
+            assert clear.stdout.is_empty()
+            let note = std.text.from_utf8_lossy(clear.stderr)
+            assert note.contains("clear, no other lane touches no-such-file.md (1 secret paths not checked)")
+            assert !note.contains(".env")
         }
     }
 }

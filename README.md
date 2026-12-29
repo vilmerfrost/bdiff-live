@@ -50,7 +50,7 @@ $ bdiff-live claim-check --repo . --files main.blood
 bdiff-live heads-up: [FILE_OVERLAP] main already modifies claimed main.blood
 ```
 
-This took about 20 ms on a small repository, or about 0.12 ms with `--alerts-dir` and a running `watch`. A warning still exits with 0, because the check never blocks an edit. If the specified repository is missing or git can't scan it, `claim-check` prints the reason and exits with 2, since "could not check" is not the same as "no conflicts".
+This took about 20 ms on a small repository, or about 0.12 ms with `--alerts-dir` and a running `watch`. A warning still exits with 0, because the check never blocks an edit. Without a match, stdout stays empty for hooks and one `clear` line goes to stderr. If the specified repository is missing or git can't scan it, `claim-check` prints the reason and exits with 2, since "could not check" is not the same as "no conflicts".
 
 `BDIFF_OFF=1` or `BDIFF_LIVE_OFF=1` turns `claim-check` and `mcp` off. `claim-check --json` then prints valid JSON with `"disabled": true` and exits with 0. `scan` still runs.
 

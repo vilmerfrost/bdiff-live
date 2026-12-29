@@ -495,6 +495,15 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         let txt = format_claim_check_text(res)
         if !txt.is_empty() {
             write_stdout_str(txt)
+        } else if !unchecked && !res.disabled {
+            // Keep stdout empty for hooks, but let a person see that the check ran.
+            // Never call a fenced path clear, because it was not checked.
+            let skipped = if res.secret_files_skipped > 0 { " (${res.secret_files_skipped} secret paths not checked)" } else { "" }
+            if res.files.is_empty() {
+                std.sys.Stdio.eprintln("bdiff-live claim-check: nothing checked$skipped")
+            } else {
+                std.sys.Stdio.eprintln("bdiff-live claim-check: clear, no other lane touches ${std.text.join(res.files, ", ")}$skipped")
+            }
         }
     }
     if unchecked { 2u8 } else { 0u8 }
