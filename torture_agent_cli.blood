@@ -39,7 +39,9 @@ priv fn torture_agent_cli() -> TortureCaseResult
                 && result.matches[0].line.contains("committed, line 3, in ") && result.matches[0].other_line == 3
             let usage = provide { std.sys.Stdio.Capture } {
                 let code = run_alerts_cli(["alerts", "--bogus"])
-                code == 2 && std.sys.Stdio.Capture.stderr_text()?.contains("Try bdiff-live alerts --help")
+                let missing = run_alerts_cli(["alerts", "--repo"])
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                code == 2 && missing == 2 && err.contains("missing value for --repo") && err.contains("Try bdiff-live alerts --help")
             }
             let broken = tmp.join("broken")?
             t_worktree(repo, broken, "broken")?

@@ -308,7 +308,14 @@ test "slice2_claim_check_unscannable_repo_is_an_error_not_zero_conflicts" {
             provide { std.sys.Env.Overlay(move patch) } {
                 assert(run_claim_check_cli(["claim-check", "--repo", missing, "--files", "a.py"]) == 0u8)
             }
-            assert(run_claim_check_cli(["claim-check", "--files", "AGENTS.md"]) == 0u8)
+            let repo = tmp.join("repo")?
+            std.sys.Fs.make_dir_all(repo)?
+            t_init_repo(repo)?
+            t_write(std.path.join(repo, "AGENTS.md"), "base\n")?
+            t_commit(repo, "base")?
+            provide { AuditCwd(move repo) } {
+                assert(run_claim_check_cli(["claim-check", "--files", "AGENTS.md"]) == 0u8)
+            }
             assert(run_claim_check_cli(["claim-check", "--files"]) == 2u8)
             assert(run_claim_check_cli(["claim-check", "--unknown"]) == 2u8)
         }

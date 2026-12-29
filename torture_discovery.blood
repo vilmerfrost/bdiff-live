@@ -5,6 +5,15 @@ namespace bdiff_live
 @derive(std.Json)
 priv struct AuditReply { result: McpToolCallResult }
 
+// Resolve the default repo inside the fixture without changing the process cwd.
+priv layer AuditCwd(move repo: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { return std.sys.Fs.resolve(repo)? }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
 priv fn audit_mcp_claim(args: str) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_claim_check\",\"arguments\":$args}}"
     let reply = handle_mcp_message(request, "") ?? "{}"
@@ -67,8 +76,10 @@ priv fn torture_peer_discovery() -> TortureCaseResult needs { std.sys.Process, s
             if err || !body.contains("FILE_OVERLAP") { aliases = false }
         }
         let (empty, missing) = audit_mcp_claim("{\"paths\":[]}")?
-        let (defaulted, default_error) = audit_mcp_claim("{\"path\":\"AGENTS.md\"}")?
-        aliases = aliases && missing && empty.contains("files") && !default_error && defaulted.contains("matches")
+        provide { AuditCwd(a.clone()) } {
+            let (defaulted, default_error) = audit_mcp_claim("{\"path\":\"asset.png\"}")?
+            aliases = aliases && missing && empty.contains("files") && !default_error && defaulted.contains("FILE_OVERLAP")
+        }
         // A corrupt index must leave the readable peer's warning visible.
         t_worktree(repo, bad, "unreadable")?
         t_worktree(repo, gone, "gone")?
@@ -93,6 +104,39 @@ test "audit_peer_discovery" {
         let result = torture_peer_discovery()
         if !result.passed { std.sys.Stdio.eprintln(result.detail) }
         assert result.passed
+    }
+}
+
+test "audit_denied_peer_is_a_probe_error" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_denied_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let repo = tmp.join("root")?
+        let peer = tmp.join("denied")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "denied")?
+        let reason = "cannot check worktree status for ${std.sys.Fs.resolve(peer)?}"
+        let _deny = t_run_cmd(repo, "chmod", ["000", peer.clone()])?
+        defer { let _restore: Option<str> = try t_run_cmd(repo, "chmod", ["755", peer.clone()]) }
+        // Privileged runners may still be able to traverse a mode-000 directory.
+        if (try std.sys.Fs.lstat(std.path.join(peer, ".git"))) is .Err(err) {
+            assert err.kind is .Denied
+            for sub in ["scan", "claim-check", "export-active"] {
+                let args: Vec<str> = [sub.clone(), "--repo", repo.clone(), "--json"]
+                if sub == "claim-check" { args.push("--files"); args.push("shared.txt") }
+                provide { std.sys.Stdio.Capture } {
+                    assert run_cli(args) == 2u8
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains(reason)
+                }
+            }
+            provide { AuditCwd(repo.clone()) } {
+                let (body, failed) = audit_mcp_claim("{\"path\":\"shared.txt\"}")?
+                assert failed && body.contains(reason)
+            }
+        }
     }
 }
 

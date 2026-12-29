@@ -315,6 +315,10 @@ priv fn run_alerts_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
             json_mode = true
             i = i + 1u64
         } else if arg == "--repo" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bdiff-live alerts: missing value for --repo")
+                return usage_error(args)
+            }
             repo_path = args[i + 1].clone()
             i = i + 2
         } else if arg.starts_with("--repo=") {

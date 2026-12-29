@@ -1154,7 +1154,10 @@ pub fn discover_worktrees_with_options(
 
     let idle_merged = Set.new<str>()
     for wt in move raw_wts {
-        if wt.is_bare || wt.is_prunable || !(std.sys.Fs.exists(wt.path) ?? false) {
+        // Git can label a peer prunable when it cannot traverse the directory.
+        // Let status report access errors even if the last known commit is stale.
+        let marker = try std.sys.Fs.lstat(std.path.join(wt.path, ".git"))
+        if wt.is_bare || marker is .Err(std.sys.IoError { kind: .NotFound, .. }) {
             prunable_skipped = prunable_skipped + 1u64
             continue
         }
@@ -1167,7 +1170,7 @@ pub fn discover_worktrees_with_options(
         let check_age = age_limit_secs > 0i64 && (branch_allow.is_empty() || opts.max_age_days > 0u64)
         let is_merged_behind = merged_shas.contains(wt.head_sha) && !wt.head_sha.is_empty() && wt.head_sha != base_sha
         let skip_idle_merged = !opts.include_stale && branch_allow.is_empty() && is_merged_behind
-        if opts.claim_paths.is_empty() && (check_age || skip_idle_merged) {
+        if opts.claim_paths.is_empty() && (check_age || skip_idle_merged) && marker is .Ok(_) && !wt.is_prunable {
             let last_act = worktree_last_activity_secs(wt, commit_dates)
             if check_age && last_act > 0i64 && now_secs > last_act && (now_secs - last_act) > age_limit_secs {
                 stale_skipped = stale_skipped + 1u64
@@ -1308,7 +1311,8 @@ pub fn discover_worktrees_with_options(
 
             if !exit_is_ok(wave2_outs[i].status) {
                 let peer = candidates[i].path
-                if !(std.sys.Fs.exists(std.path.join(peer, ".git")) ?? true) {
+                // Only a missing marker proves the checkout is gone. Denied access is a probe error.
+                if (try std.sys.Fs.lstat(std.path.join(peer, ".git"))) is .Err(std.sys.IoError { kind: .NotFound, .. }) {
                     prunable_skipped = prunable_skipped + 1
                 } else {
                     if !probe_error.is_empty() { probe_error.push(", ") }

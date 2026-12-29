@@ -7,7 +7,9 @@
 
 Use `bdiff-live claim-check --files AGENTS.md` before splitting work. `claim-check`, `scan` and `export-active` use the current directory unless you set `--repo`. Scan totals include active, stale, clean, branch-filtered and unavailable worktrees. Unavailable includes bare, prunable and missing checkouts.
 
-Use `bdiff-live COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with the relevant help command.
+If Git cannot read a peer, `scan`, `claim-check` and `export-active` exit 2 and identify the peer. A missing `.git` marker counts as unavailable. Permission errors do not.
+
+Use `bdiff-live COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs such as `alerts --repo` without a path exit 2 with the relevant help command.
 
 bdiff-live compares the git worktrees of one repository and reports the changes that will break each other, before anyone merges. It is a single native [Blood](https://blood-lang.org) binary and only reads your worktrees.
 
@@ -101,7 +103,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (17/17).
+The release gate is `./bdiff-live torture-check --all` (17/17). It creates its own Git fixtures and can run from outside a repository.
 
 ## Build
 
