@@ -1,8 +1,8 @@
 # bdiff-live Status
 
-- **Version:** `1.5.1`
+- **Version:** `1.5.2`
 - **Toolchain:** Blood `0.0.26`
-- **Status** — The `12/12` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys and landed peers.
+- **Status** — The `13/13` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims across 64 peers.
 
 ## Milestones
 
@@ -25,15 +25,15 @@
   - `collide.blood` — `O(W * F * L)` bucket-indexed 5-detector pairwise collision engine (`merge3`, `signature`, `flag_export`, `schema`, `manifest`) with coupling filters, `parse_incomplete` reporting, and `@derive(std.Json)` report schema.
   - `torture.blood` — self-contained `bdiff-live torture-check [--all] [--json]` harness running all 8 adversarial & concurrency stress torture suites in isolated temporary git worktree repos.
   - `watch.blood` — persistent `pkg/watch` (FSEvents/inotify) live watcher daemon (`WatchState`), incremental single-worktree/single-file contract cache with zero-fork clean-base fast path, syntax-clean `parse_incomplete` debounce (zero false `SEMANTIC_BREAK` spam), double-layered secret-path fence (ignore rules + pre-read guard), atomic external `--alerts-dir` writer (`index.json`, `summary.json`, `claim_cache.json`, per-lane `lanes/*.json`, append-only `events.jsonl`), and sub-millisecond `bdiff-live alerts` reader.
-  - `claim.blood` — sub-2ms non-blocking file-claim heads-up (`bdiff-live claim-check`), reading `watch`'s live alert & contract cache (or falling back to quick read-only scan), proactively catching cross-lane signature/arity/flag/schema breaks on claimed files & imports plus file overlaps/text conflicts, strict secret fencing, and instant 0-byte `BDIFF_OFF=1` exit 0.
+  - `claim.blood` and `claim_scope.blood` check dirty peers and recent unmerged tips. Live claims select named paths and explicit source references before loading peer content. Use `--all` for clean tips older than 14 days and `--verbose` for more than 5 warnings per peer or 20 total.
   - `train_order.blood` — merge-train ordering & preflight advisor (`bdiff-live train-order`) emitting `bmerge plan --bdiff-json`-compatible JSON (`worktrees`, directed producer->consumer `ordering_hints`, `pre_flight_text_conflicts`, `safe_batch_candidates`, `recommended_order`, `ordering_cycles`) via stable Kahn topological sort with deterministic cycle breaking.
   - `mcp.blood` — thin offline stdio JSON-RPC 2.0 MCP server (`bdiff-live mcp`) exposing `bdiff_scan`, `bdiff_alerts`, `bdiff_claim_check`, and `bdiff_train_order` with both newline-delimited JSON and `Content-Length` framing, `BDIFF_OFF=1` kill switch, and strict secret fencing.
   - `watch_tests.blood` — 4 live watch & alerts integration tests (incremental arity break `<20 ms`, half-saved broken syntax `parse_incomplete` without false `SEMANTIC_BREAK`, clean alert clearing, secret-fence 0-reads/0-leaks, external `--alerts-dir` read-only guard, live kernel FSEvents delivery, and `<2 ms` `bdiff-live alerts` queries).
-  - `slice2_tests.blood` — 3 Slice 2 integration & unit test suites proving sub-2ms `claim-check` (cross-lane arity/flag breaks, file overlaps, clean claims, secret fencing, fallback scan, `BDIFF_OFF=1`), `train-order` (`bmerge --bdiff-json` schema compatibility, producer-before-consumer ordering, pre-flight text conflict flagging, conflict-free safe batches, 3-node + self-loop cycle handling), and end-to-end `mcp` JSON-RPC 2.0 round-trips (newline + `Content-Length` framing, all 4 tools, secret fencing, `BDIFF_OFF=1`).
+  - `slice2_tests.blood` — 3 Slice 2 integration & unit test suites covering cached and live `claim-check` (cross-lane arity/flag breaks, file overlaps, clean claims, secret fencing, fallback scan, `BDIFF_OFF=1`), `train-order` (`bmerge --bdiff-json` schema compatibility, producer-before-consumer ordering, pre-flight text conflict flagging, conflict-free safe batches, 3-node + self-loop cycle handling), and end-to-end `mcp` JSON-RPC 2.0 round-trips (newline + `Content-Length` framing, all 4 tools, secret fencing, `BDIFF_OFF=1`).
   - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 20 unit, real multi-worktree git integration, and Round 1–2 adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, strict read-only verification, and all 8 torture suites.
 
-## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `12/12 PASS`
+## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `13/13 PASS`
 
 | Suite | Result | Verified Invariants |
 |---|---|---|
@@ -49,6 +49,7 @@
 | `torture_10_cross_host` | PASS | Two repositories exchange active manifests in both directions. Each scan reports four shared paths, one signature break, two migration collisions and three manifest keys. |
 | `torture_11_sql_ddl_forms` | PASS | Two lanes collide through `CREATE UNLOGGED TABLE`, `CREATE TEMPORARY TABLE IF NOT EXISTS`, a `DROP TABLE` list and DDL behind `'C:\'`. |
 | `torture_12_landed_claims` | PASS | Live and cached claims skip landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. |
+| `torture_13_claim_scale` | PASS | 64 peers, 31 historical skips, 25 active warnings, 20 shown by default, 56 with both overrides. Unrelated paths stay out of analysis. The check measures live latency and suite RSS. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
 - **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree -r --no-commit-id` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.

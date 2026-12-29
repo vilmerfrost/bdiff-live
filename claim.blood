@@ -1,6 +1,8 @@
 namespace bdiff_live
 
 pub struct ClaimCheckOptions {
+    pub all: bool = false,
+    pub verbose: bool = false,
     pub remote_paths: Vec<str> = [],
     pub alerts_dir: str,
     pub files: Vec<str>,
@@ -37,9 +39,36 @@ pub struct ClaimCheckResult {
     pub secret_files_skipped: u64,
     pub elapsed_us: u64,
     pub matches: Vec<ClaimHeadsUp>,
+    pub historical_skipped: u64 = 0,
+    pub total_warnings: u64 = 0,
+    pub shown_warnings: u64 = 0,
+    pub truncated: bool = false,
+    @std.Json(omit_empty)
+    pub hint: str = "",
     /// Why nothing was checked. Non-empty means `matches` says nothing about conflicts.
     @std.Json(omit_empty)
     pub error: str = "",
+}
+
+// Apply display limits after deduplication. Never change which findings count.
+priv fn finish_claim(move result: ClaimCheckResult, verbose: bool) -> ClaimCheckResult {
+    result.total_warnings = result.matches.len()
+    if !verbose && result.total_warnings > 5 {
+        let counts = Map.new<str, u64>()
+        let shown = Vec.new<ClaimHeadsUp>()
+        for item in result.matches {
+            let count = counts.lookup(item.other_lane) ?? 0u64
+            if count >= 5 { continue }
+            counts.insert(item.other_lane.clone(), count + 1)
+            shown.push(item.clone())
+            if shown.len() == 20 { break }
+        }
+        result.matches = move shown
+    }
+    result.shown_warnings = result.matches.len()
+    result.truncated = result.shown_warnings < result.total_warnings
+    if result.truncated { result.hint = "pass --verbose for all ${result.total_warnings} warnings" }
+    result
 }
 
 priv fn is_truthy_env(var_name: str) -> bool needs { std.sys.Env } {
@@ -186,13 +215,26 @@ priv fn sanitize_claimed_files(
 
 priv fn collect_alert_matches(
     alerts: Vec<CollisionAlert>,
+    excluded: Set<str>,
     claimed_set: Set<str>,
     norm_branch: str,
     mut matches: Vec<ClaimHeadsUp>,
     mut seen: Set<str>,
     mut text_conflict_pairs: Set<str>,
 ) {
+    // A fallback FILE_OVERLAP from a different pair can precede a text conflict.
+    // Give the more specific warning priority regardless of comparison order.
     for a in alerts {
+        if a.kind != "TEXT_CONFLICT" || excluded.contains(a.lane_a) || excluded.contains(a.lane_b) { continue }
+        if is_secret_fenced_path(a.file_a) || is_secret_fenced_path(a.file_b) { continue }
+        if claimed_set.contains(a.file_b) && !is_same_lane(a.lane_a, "", norm_branch) {
+            text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_b))
+        } else if claimed_set.contains(a.file_a) && !is_same_lane(a.lane_b, "", norm_branch) {
+            text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_a))
+        }
+    }
+    for a in alerts {
+        if excluded.contains(a.lane_a) || excluded.contains(a.lane_b) { continue }
         if is_secret_fenced_path(a.file_a) || is_secret_fenced_path(a.file_b) {
             continue
         }
@@ -200,9 +242,7 @@ priv fn collect_alert_matches(
         let b_self = is_same_lane(a.lane_b, "", norm_branch)
 
         if claimed_set.contains(a.file_b) && !a_self {
-            if a.kind == "TEXT_CONFLICT" {
-                text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_b))
-            }
+            if a.kind == "FILE_OVERLAP" && text_conflict_pairs.contains(claim_pair(a.lane_a, a.file_b)) { continue }
             push_heads_up(
                 mut matches,
                 mut seen,
@@ -222,9 +262,7 @@ priv fn collect_alert_matches(
                 },
             )
         } else if claimed_set.contains(a.file_a) && !b_self {
-            if a.kind == "TEXT_CONFLICT" {
-                text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_a))
-            }
+            if a.kind == "FILE_OVERLAP" && text_conflict_pairs.contains(claim_pair(a.lane_b, a.file_a)) { continue }
             push_heads_up(
                 mut matches,
                 mut seen,
@@ -335,7 +373,7 @@ priv fn loose_tip(repo: str, name: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn cache_base_current(opts: ClaimCheckOptions, branch: str, repo: str, cache: ClaimCacheFile) -> bool needs { std.sys.Fs } {
-    if cache.base_sha.is_empty() || (opts.base_explicit && cache.base != opts.base_ref) { return false }
+    if cache.version != version() || cache.base_sha.is_empty() || (opts.base_explicit && cache.base != opts.base_ref) { return false }
     if loose_tip(repo, cache.base) != cache.base_sha { return false }
     if opts.base_explicit { return true }
     let target = if branch.is_empty() { "HEAD" } else { branch.clone() }
@@ -412,10 +450,22 @@ pub fn run_claim_check_cached_fs(
     let seen: Set<str> = Set.new()
     let text_conflict_pairs: Set<str> = Set.new()
 
+    let excluded = Set.new<str>()
+    if !opts.all && !clean_files.is_empty() {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+        if cache_opt is .Some(cc) {
+            for lane in cc.lanes {
+                if !is_same_lane(lane.lane, lane.branch, norm_branch) && historical_tip(lane.clean_tip_secs, now) {
+                    excluded.insert(lane.lane.clone())
+                }
+            }
+        }
+    }
     if !clean_files.is_empty() {
         if sum_opt is .Some(summary) {
             collect_alert_matches(
                 summary.alerts,
+                excluded,
                 claimed_set,
                 norm_branch,
                 mut matches,
@@ -427,7 +477,7 @@ pub fn run_claim_check_cached_fs(
         if cache_opt is .Some(claim_cache) {
             // Check if any OTHER active lane has breaking contract changes before reading any disk files
             let any_other_contract_changes = for ls in claim_cache.lanes {
-                if !is_same_lane(ls.lane, ls.branch, norm_branch) && !ls.contract_changes.is_empty() {
+                if !excluded.contains(ls.lane) && !is_same_lane(ls.lane, ls.branch, norm_branch) && !ls.contract_changes.is_empty() {
                     break true
                 }
             } else {
@@ -443,7 +493,7 @@ pub fn run_claim_check_cached_fs(
             }
 
             for ls in claim_cache.lanes {
-                if is_same_lane(ls.lane, ls.branch, norm_branch) {
+                if excluded.contains(ls.lane) || is_same_lane(ls.lane, ls.branch, norm_branch) {
                     continue
                 }
                 // Direct file overlap in another active lane
@@ -509,7 +559,8 @@ pub fn run_claim_check_cached_fs(
         }
     }
 
-    .Some(ClaimCheckResult {
+    .Some(finish_claim(ClaimCheckResult {
+        historical_skipped: excluded.len(),
         version: version(),
         disabled: false,
         source: "alerts_cache",
@@ -518,7 +569,7 @@ pub fn run_claim_check_cached_fs(
         secret_files_skipped: secret_skipped,
         elapsed_us: timer.elapsed_ns() / 1000u64,
         matches: move matches,
-    })
+    }, opts.verbose))
 }
 
 priv fn claim_check_failed(move branch: str, move err: ScanError) -> ClaimCheckResult {
@@ -543,11 +594,11 @@ priv fn claim_check_failed(move branch: str, move err: ScanError) -> ClaimCheckR
     }
 }
 
-// Sub-2ms non-blocking file-claim heads-up:
+// File claims use a validated watch cache or a scoped live scan.
 //   - Honors BDIFF_OFF=1 (instant 0-work disabled result)
 //   - Strict secret fencing before any stat/read/git call
 //   - Reads watch's live alert + contract cache when --alerts-dir is present
-//   - Falls back to a quick read-only scan only when --alerts-dir is absent or uninitialized
+//   - Probe Git directly for remote merges or when the cache cannot answer
 //   - Sets `error` when the given repo is missing or cannot be scanned: "could not check" must
 //     never read as "0 conflicts"
 pub fn run_claim_check(
@@ -588,7 +639,7 @@ pub fn run_claim_check(
 
     let timer = std.time.Timer.start()
 
-    // Path B: Fallback quick read-only scan when --alerts-dir is omitted or uninitialized
+    // Path B: scope live discovery to the claimed paths and their explicit references.
     let repo = opts.repo_path.clone()
     let canon_repo = if !repo.is_empty() {
         std.sys.Fs.resolve(repo) ?? repo.clone()
@@ -615,10 +666,11 @@ pub fn run_claim_check(
     }
 
     let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
-    // Age is a scan filter. An old index does not prove a claimed path is clean.
+    // Probe status before applying claim recency. An old index can hide a new edit.
     let scan = default_scan_options()
-    scan.include_stale = true
-    scan.max_age_days = 0
+    scan.claim_paths = clean_files.clone()
+    scan.claim_branch = norm_branch.clone()
+    scan.include_stale = opts.all
     if !opts.base_explicit && norm_branch != base_ref {
         scan.claim_target = if norm_branch.is_empty() { "HEAD" } else { "refs/heads/$norm_branch" }
     }
@@ -652,7 +704,7 @@ pub fn run_claim_check(
                 continue
             }
             c_files.push(f.path.clone())
-            if !(f.skip_kind is .None) {
+            if !(f.skip_kind is .None) || !is_contract_relevant_path(f.path) {
                 continue
             }
             let cur_c = resolve_blob_content(disc.blobs, f.current_sha, f.current_content)
@@ -691,6 +743,7 @@ pub fn run_claim_check(
 
     collect_alert_matches(
         report.alerts,
+        Set.new<str>(),
         claimed_set,
         norm_branch,
         mut matches,
@@ -757,16 +810,17 @@ pub fn run_claim_check(
         }
     }
 
-    ClaimCheckResult {
+    finish_claim(ClaimCheckResult {
         version: version(),
         disabled: false,
         source: "live_scan",
+        historical_skipped: disc.stale_skipped,
         branch: move norm_branch,
         files: move clean_files,
         secret_files_skipped: secret_skipped,
         elapsed_us: timer.elapsed_ns() / 1000u64,
         matches: move matches,
-    }
+    }, opts.verbose)
 }
 
 pub fn format_claim_check_text(res: ClaimCheckResult) -> str {
@@ -776,6 +830,11 @@ pub fn format_claim_check_text(res: ClaimCheckResult) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64)
     for m in res.matches {
         out.push_str(m.line)
+        out.push_byte(10u8)
+    }
+    if res.truncated || res.historical_skipped > 0 {
+        out.push_str("bdiff-live: shown_warnings=${res.shown_warnings} total_warnings=${res.total_warnings} truncated=${res.truncated} historical_skipped=${res.historical_skipped}")
+        if res.truncated { out.push_str("  ${res.hint}") }
         out.push_byte(10u8)
     }
     out.to_str() ?? ""

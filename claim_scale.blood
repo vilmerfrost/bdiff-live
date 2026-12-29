@@ -1,0 +1,144 @@
+namespace bdiff_live
+
+priv fn claim_has_lane(result: ClaimCheckResult, name: str) -> bool {
+    for h in result.matches {
+        if h.other_lane == name { return true }
+    }
+    false
+}
+
+// 64 peers. A fresh checkout of an old commit has a new index even when idle.
+// Keep one such checkout dirty and one recent committed change clean.
+priv fn torture_claim_scale() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_claim_scale_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "base\n")?
+        t_commit(repo, "base")?
+        let old = tmp.join("old")?
+        t_worktree(repo, old, "old")?
+        t_write(std.path.join(old, "shared.txt"), "history\n")?
+        let cmd = git_cmd(old, ["commit", "-am", "historical change"])
+        cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? ""}", "GIT_COMMITTER_DATE=2001-01-01T00:00:00Z"])
+        let _commit = std.sys.Process.run(cmd)?
+        for i in 0..31 {
+            let path = tmp.join("archive$i")?
+            let _wt = t_git(repo, ["worktree", "add", "-b", "archive$i", path.clone(), "old"])?
+            if i == 0 { t_write(std.path.join(path, "shared.txt"), "dirty on old tip\n")? }
+        }
+        let noise = ""
+        for _ in 0..2048 { noise.push("irrelevant text that must never enter the blob map\n") }
+        for i in 0..32 {
+            let path = tmp.join("peer$i")?
+            t_worktree(repo, path, "peer$i")?
+            if i < 24 {
+                t_write(std.path.join(path, "shared.txt"), "active $i\n")?
+                if i == 0 { t_commit(path, "recent")? }
+            } else {
+                for j in 0..8 { t_write(std.path.join(path, "noise-$i-$j.txt"), "$i $j\n$noise")? }
+            }
+        }
+
+        let opts = ClaimCheckOptions { repo_path: repo.clone(), branch: "main", files: ["shared.txt"],
+            base_ref: "main", base_explicit: true, alerts_dir: "", json_mode: true }
+        let limited = run_claim_check(opts)
+        let json = format_claim_check_json(limited)
+        let bounded = limited.error.is_empty() && limited.historical_skipped == 31 && limited.total_warnings == 25
+            && limited.shown_warnings == 20 && limited.matches.len() == 20 && limited.truncated
+            && json.len() < 20000 && format_claim_check_text(limited).contains("pass --verbose for all 25 warnings")
+        opts.verbose = true
+        let live = run_claim_check(opts)
+        let active = live.matches.len() == 25 && !live.truncated && claim_has_lane(live, "archive0")
+            && claim_has_lane(live, "peer0") && !claim_has_lane(live, "old")
+        opts.all = true
+        let full = run_claim_check(opts)
+        let restored = full.matches.len() == 56 && full.historical_skipped == 0 && claim_has_lane(full, "old")
+        let scan = default_scan_options()
+        scan.claim_paths = opts.files.clone()
+        let disc = discover_worktrees_with_options(repo, "main", true, scan)?
+        let pruned = disc.active.len() == 25
+        for wt in disc.active {
+            if wt.files.len() != 1 || wt.files[0].path != "shared.txt" { pruned = false }
+        }
+        let rss = t_current_rss_kb(repo) ?? 0u64
+        detail = "64 peers, skipped=${limited.historical_skipped}, shown=${limited.shown_warnings}/${limited.total_warnings}, all=${full.matches.len()}, pruned=$pruned, json=${json.len()} bytes, live=${limited.elapsed_us} us, suite RSS=$rss KiB"
+        bounded && active && restored && pruned && limited.elapsed_us < 5000000 && rss > 0 && rss < 153600
+    }
+    TortureCaseResult { id: "torture_13_claim_scale", name: "Active claims across 64 peers",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "claim_detached_tip_without_a_branch_keeps_dirty_and_recent_work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_detached_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "base\n")?
+        t_commit(repo, "base")?
+        let _wt = t_git(repo, ["worktree", "add", "--detach", peer.clone(), "main"])?
+        t_write(std.path.join(peer, "shared.txt"), "old\n")?
+        let cmd = git_cmd(peer, ["commit", "-am", "old detached tip"])
+        cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? ""}", "GIT_COMMITTER_DATE=2001-01-01T00:00:00Z"])
+        let _old = std.sys.Process.run(cmd)?
+        let opts = ClaimCheckOptions { repo_path: repo.clone(), branch: "main", files: ["shared.txt"],
+            base_ref: "main", base_explicit: true, alerts_dir: "", json_mode: true }
+        let quiet = run_claim_check(opts)
+        assert quiet.error.is_empty() && quiet.historical_skipped == 1 && quiet.matches.is_empty()
+        opts.all = true
+        assert run_claim_check(opts).total_warnings == 1
+        opts.all = false
+        t_write(std.path.join(peer, "shared.txt"), "new\n")?
+        assert run_claim_check(opts).total_warnings == 1
+        t_commit(peer, "recent detached tip")?
+        assert run_claim_check(opts).total_warnings == 1
+    }
+}
+
+test "claim_age_boundary_and_cached_limits" {
+    assert !historical_tip(1, 1209601) && historical_tip(1, 1209602) && !historical_tip(0, 1209602)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_claim_cache_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let cache = tmp.join("cache")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "base.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        let files = Vec.new<str>()
+        for i in 0..8 {
+            files.push("path $i.txt")
+            t_write(std.path.join(peer, "path $i.txt"), "untracked\n")?
+        }
+        let opts = ClaimCheckOptions { repo_path: repo.clone(), branch: "main", files,
+            base_ref: "main", base_explicit: true, alerts_dir: cache.clone(), json_mode: true }
+        let live = run_claim_check(opts)
+        assert live.total_warnings == 8 && live.shown_warnings == 5 && live.truncated
+        let (_state, _cycle) = watch_state_init(repo, "main", true, cache)?
+        // Simulate a clean tip aging out without re-running watch.
+        let path = std.path.join(cache, "claim_cache.json")
+        let snap = std.json.decode<ClaimCacheFile>(std.sys.Fs.read_text(path)?)?
+        assert snap.lanes.len() == 1 && snap.lanes[0].changed_files.len() == 8
+        assert snap.lanes[0].clean_tip_secs == 0
+        snap.lanes[0].clean_tip_secs = 1
+        t_write(path, std.json.encode(snap))?
+        let quiet = run_claim_check(opts)
+        assert quiet.source == "alerts_cache" && quiet.historical_skipped == 1 && quiet.matches.is_empty()
+        opts.all = true
+        let shown = run_claim_check(opts)
+        assert shown.total_warnings == 8 && shown.shown_warnings == 5 && shown.truncated
+        opts.verbose = true
+        let full = run_claim_check(opts)
+        assert full.matches.len() == 8 && full.hint.is_empty() && !full.truncated
+    }
+}

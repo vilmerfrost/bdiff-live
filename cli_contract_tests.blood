@@ -25,8 +25,10 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bdiff_live" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bdiff-live")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bdiff-live 1.5.1"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bdiff-live 1.5.2"
             let help = cli_probe(["--help"], 0u8)?
+            assert help.contains("--verbose") && help.contains("14 days")
+            assert cli_probe(["claim-check", "--files", "AGENTS.md", "--all", "--verbose", "--json"], 0u8)?.contains("total_warnings")
             assert help.contains("splitting work between parallel agents") && help.contains("claim-check --files AGENTS.md")
             for sub in "scan claim-check export-active train-order alerts mcp watch torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
@@ -37,6 +39,8 @@ test "cli_contract_bdiff_live" {
                 (["claim-check", "--files"], "--files"),
                 (["claim-check", "--files", "--json"], "--files"),
                 (["claim-check", "--json", "--json"], "--json"),
+                (["claim-check", "--verbose", "--verbose"], "--verbose"),
+                (["claim-check", "--all", "--all"], "--all"),
                 (["claim-check"], "--files"),
             ]
             for (args, name) in bad {

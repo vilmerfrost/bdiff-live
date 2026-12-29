@@ -1,0 +1,60 @@
+namespace bdiff_live
+
+// A missing date cannot prove inactivity. Status must independently prove a clean tree.
+priv fn historical_tip(tip_secs: i64, now: i64) -> bool {
+    tip_secs > 0 && now > tip_secs && now - tip_secs > 14 * 86400
+}
+
+priv struct ClaimScope {
+    paths: Set<str> = Set.new(),
+    consumers: Vec<(str, str)> = [],
+}
+
+priv fn make_claim_scope(repo: str, candidates: Vec<RawWorktree>, opts: ScanOptions) -> ClaimScope needs { std.sys.Fs } {
+    let scope = ClaimScope {}
+    if opts.claim_paths.is_empty() { return scope }
+    let primary = repo.clone()
+    let names = Set.new<str>()
+    for wt in candidates {
+        let lane = make_lane_name(wt, names)
+        if is_same_lane(lane, wt.branch, opts.claim_branch) {
+            primary = wt.path.clone()
+            break
+        }
+        names.insert(move lane)
+    }
+    let sources = Vec.new<str>()
+    for path in opts.claim_paths {
+        scope.paths.insert(path.clone())
+        if is_contract_relevant_path(path) { sources.push(path.clone()) }
+    }
+    scope.consumers = load_claimed_contents(sources, primary, repo)
+    scope
+}
+
+// Plain file claims let Git prune entire subtrees. Source claims can also overlap
+// via imports. Test those paths against the claimant before reading any peer blob.
+priv fn append_claim_paths(mut args: Vec<str>, scope: ClaimScope) {
+    if scope.paths.is_empty() || !scope.consumers.is_empty() { return }
+    args.push("--")
+    for path in scope.paths.items_view() { args.push(":(top,literal)$path") }
+}
+
+priv fn claim_path_matches(scope: ClaimScope, path: str) -> bool {
+    if scope.paths.is_empty() || scope.paths.contains(path) { return true }
+    if scope.consumers.is_empty() || !is_contract_relevant_path(path) { return false }
+    let stem = stem_of_path(path)
+    if stem.is_empty() { return false }
+    let name = path_basename(path)
+    let producer = detect_lang(path)
+    for (consumer, body) in scope.consumers {
+        if body.contains(name) { return true }
+        if !body.contains(stem) { continue }
+        let lang = detect_lang(consumer)
+        if producer == .Python && (lang == .Python || looks_like_python_script(body)) && python_imports_module(body, stem) { return true }
+        if producer == .TypeScript && lang == .TypeScript && ts_imports_module(body, stem) { return true }
+        if (producer == .Json || producer == .Toml || producer == .Tsv || body.contains("--"))
+            && stem.len() >= 4 && !is_generic_symbol(stem) && has_whole_word(body, stem) { return true }
+    }
+    false
+}

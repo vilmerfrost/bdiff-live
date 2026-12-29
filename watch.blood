@@ -58,6 +58,8 @@ pub struct LaneAlertFile {
 
 @derive(std.Json)
 pub struct LaneClaimSnapshot {
+    // Zero for dirty peers or unknown dates. The reader applies the rolling age window.
+    pub clean_tip_secs: i64 = 0,
     pub lane: str,
     pub branch: str,
     pub worktree: str,
@@ -164,6 +166,7 @@ pub struct CachedFile {
 }
 
 pub struct CachedWorktree {
+    pub tip_secs: i64 = 0,
     pub path: str,
     pub canonical_path: str,
     pub branch: str,
@@ -579,6 +582,7 @@ priv fn persist_watch_alerts(
         }
         let c_files: Vec<str> = []
         let c_changes: Vec<ContractChange> = []
+        let clean_tip_secs = state.worktrees[wi].tip_secs
         let fkeys = state.worktrees[wi].files.keys_view()
         for fk in fkeys {
             if is_secret_fenced_path(fk) {
@@ -586,6 +590,7 @@ priv fn persist_watch_alerts(
             }
             if state.worktrees[wi].files.get_view(fk) is .Some(cf) {
                 c_files.push(cf.path.clone())
+                if cf.is_dirty { clean_tip_secs = 0 }
                 claim_sig_buf.push_str(state.worktrees[wi].lane_name)
                 claim_sig_buf.push_byte(58u8)
                 claim_sig_buf.push_str(cf.path)
@@ -608,7 +613,9 @@ priv fn persist_watch_alerts(
             }
         }
         if !c_files.is_empty() || !c_changes.is_empty() {
+            claim_sig_buf.push_str("tip=$clean_tip_secs\n")
             claim_lanes.push(LaneClaimSnapshot {
+                clean_tip_secs,
                 lane: state.worktrees[wi].lane_name.clone(),
                 branch: state.worktrees[wi].branch.clone(),
                 worktree: state.worktrees[wi].path.clone(),
@@ -827,6 +834,7 @@ priv fn watch_snapshot(
         }
         let alert_rel = sanitize_lane_slug(kw.lane_name, kw.canonical_path)
         cached_wts.push(CachedWorktree {
+            tip_secs: kw.tip_secs,
             path: kw.path.clone(),
             canonical_path: kw.canonical_path.clone(),
             branch: kw.branch.clone(),

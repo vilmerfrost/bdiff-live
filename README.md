@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
 </picture>
 
-## Version 1.5.1
+## Version 1.5.2
 
 Use `bdiff-live claim-check --files AGENTS.md` before splitting work. `claim-check`, `scan` and `export-active` use the current directory unless you set `--repo`. Scan totals include active, stale, clean, branch-filtered and unavailable worktrees. Unavailable includes bare, prunable and missing checkouts.
 
@@ -45,9 +45,15 @@ It reads Python, Blood, TypeScript, JavaScript, SQL, TOML, JSON and TSV. Files t
 
 ## Before an agent edits a file
 
-`claim-check` skips clean peers whose tips have landed in the base or the claiming branch (`--branch`, otherwise `HEAD`). An explicit `--base` selects the sole comparison target. Staged, unstaged and untracked changes still count, even in old worktrees. Each peer gets one file warning per claimed path. Distinct contract changes stay visible.
+By default, `claim-check` checks dirty worktrees and clean peers with unmerged commits from the last 14 days. The window uses the tip’s commit time. A fresh checkout of an old tip stays quiet. Staged, unstaged and untracked changes count at any age. A missing timestamp keeps the peer in scope.
 
-`watch` refreshes its snapshot when the base moves. Claims use a live scan for lockfiles, generated files and targets the cache cannot verify. Use `--repo` to identify the checkout for that scan.
+Use `--all` to include older tips. Commits already in the base or the claiming branch (`--branch`, otherwise `HEAD`) stay excluded. An explicit `--base` selects the sole comparison target. Dirty changes on a landed branch are compared with its own tip.
+
+Each peer gets one file warning per claimed path. Distinct contract changes count separately. Text and JSON show up to 5 warnings per peer and 20 overall. JSON includes `historical_skipped`, `total_warnings`, `shown_warnings` and `truncated`. When the list is truncated, the hint explains how to see the rest. Use `--verbose` to remove both display limits, or combine `--all --verbose` for the full history and warning list. The MCP tool accepts the booleans `all` and `verbose`.
+
+Live claims filter Git status and changed paths before reading peer files. They check the named paths and explicit imports or file references in claimed source. Use `scan` for repository-wide checks such as a schema change in a migration whose filename the consumer never mentions.
+
+`watch` refreshes its snapshot when the base moves. Claims use a live scan for lockfiles, generated files and targets or cache versions they cannot verify. Use `--repo` to identify the checkout for that scan.
 
 ```console
 $ bdiff-live claim-check --repo . --files main.blood
@@ -88,7 +94,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (12/12).
+The release gate is `./bdiff-live torture-check --all` (13/13).
 
 ## Build
 
