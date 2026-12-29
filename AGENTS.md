@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
+## Blood `0.0.26` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -28,6 +28,8 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Run `./bdiff-live torture-check --all --json` (`11/11` torture checks) after worktree, contract, merge3, watch, or MCP edits.
 - Send `<= 32 KB`, then drain `stdout` before writing the next batch when feeding `git cat-file --batch` to avoid `64 KB` pipe deadlocks on macOS and Linux. Preserve `~20 ms` live `--repo` (`0.12 ms` cached `--alerts-dir`) `claim-check` latency.
 - Kill switch: `BDIFF_OFF=1` or its alias `BDIFF_LIVE_OFF=1` stops `claim-check` (exit `0`; empty stdout in text mode, valid JSON with `"disabled":true` under `--json`) and MCP only. It does NOT stop `scan`.
-- `claim-check` exits `0` even with conflicts, but exits `2` with a reason (`error` in `--json`, `isError` over MCP) when `--repo` is missing or git cannot scan it. Never turn "could not check" into "0 conflicts".
+- `claim-check` exits `0` even with conflicts, but exits `2` with a reason (`error` in `--json`, `isError` over MCP) when the specified repository is missing or git cannot scan it. Never turn "could not check" into "0 conflicts".
 - `scan` skips worktrees idle for 7 days and merged ones idle for a day. `--active-only` states that default (and undoes an earlier `--include-stale`); `--include-stale` checks everything and `--max-age DAYS` changes the limit.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
+
+Build with `blood build --release -o bdiff-live` before the release test run. The `cli_contract_bdiff_live` test exercises that binary when present.

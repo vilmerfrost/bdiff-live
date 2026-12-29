@@ -1,6 +1,7 @@
 # bdiff-live Status
 
-- **Toolchain:** Blood `0.0.25`
+- **Version:** `1.5.0`
+- **Toolchain:** Blood `0.0.26`
 - **Status** — `export-active`, remote scans and claims, migration collisions and manifest key checks are covered by the `11/11` torture gate.
 
 ## Milestones

@@ -107,6 +107,7 @@ pub struct DiscoveryResult {
     pub clean_skipped: u64,
     pub stale_skipped: u64,
     pub prunable_skipped: u64,
+    pub filtered_skipped: u64 = 0,
     pub secret_files_skipped: u64,
     pub lockfiles_skipped: u64,
     pub oversized_files_skipped: u64,
@@ -1139,6 +1140,7 @@ pub fn discover_worktrees_with_options(
     let raw_wts = parse_worktree_porcelain(wave1_outs[1].stdout)
     let total_worktrees = raw_wts.len()
     let prunable_skipped: u64 = 0
+    let filtered_skipped: u64 = 0
     let stale_skipped: u64 = 0
     let candidates: Vec<RawWorktree> = []
     let branch_allow = parse_branch_allowlist(opts.branches)
@@ -1158,7 +1160,7 @@ pub fn discover_worktrees_with_options(
             continue
         }
         if !worktree_matches_allowlist(wt, branch_allow) {
-            stale_skipped = stale_skipped + 1u64
+            filtered_skipped = filtered_skipped + 1u64
             continue
         }
         // Smart pre-Wave-2 stale filtering (O(1) lstat, zero git status spawn for stale worktrees!)
@@ -1189,6 +1191,7 @@ pub fn discover_worktrees_with_options(
             clean_skipped: 0,
             stale_skipped,
             prunable_skipped,
+            filtered_skipped,
             secret_files_skipped: 0,
             lockfiles_skipped: 0,
             oversized_files_skipped: 0,
@@ -1279,7 +1282,7 @@ pub fn discover_worktrees_with_options(
                 commits_ahead: is_ahead,
             })
 
-            let status_out = wave2_outs[i].stdout.clone()
+            let status_out = wave2_outs[i].stdout
             let dirty = parse_status_porcelain(status_out)
             expand_untracked_dirs(candidates[i].path, status_out, mut dirty)
 
@@ -1294,25 +1297,35 @@ pub fn discover_worktrees_with_options(
         }
     }
 
-    if active_indices.is_empty() {
-        return DiscoveryResult {
-            repo_path: repo_path.clone(),
-            base_ref: move base_ref,
-            base_sha: move base_sha,
-            total_worktrees,
-            clean_skipped,
-            stale_skipped,
-            prunable_skipped,
-            secret_files_skipped: 0,
-            lockfiles_skipped: 0,
-            oversized_files_skipped: 0,
-            options: clone_scan_options(opts),
-            blobs: Map.new(),
-            all_worktrees: move all_worktrees,
-            active: [],
-        }
+    let disc = DiscoveryResult {
+        repo_path: repo_path.clone(),
+        base_ref: move base_ref,
+        base_sha: move base_sha,
+        total_worktrees,
+        clean_skipped,
+        stale_skipped,
+        prunable_skipped,
+        filtered_skipped,
+        secret_files_skipped: 0,
+        lockfiles_skipped: 0,
+        oversized_files_skipped: 0,
+        options: clone_scan_options(opts),
+        blobs: Map.new(),
+        all_worktrees: move all_worktrees,
+        active: [],
     }
+    if !active_indices.is_empty() {
+        gather_changed_files(mut disc, candidates, active_indices, active_ahead, active_mb, active_dirty)?
+    }
+    disc
+}
 
+priv fn gather_changed_files(
+    mut disc: DiscoveryResult, candidates: Vec<RawWorktree>, active_indices: Vec<u64>,
+    active_ahead: Vec<bool>, active_mb: Vec<str>, active_dirty: Vec<Vec<DirtyEntry>>,
+) needs { std.sys.Process, std.sys.Fs } fails { ScanError } {
+    let opts = disc.options
+    let repo_path = disc.repo_path
     // Wave 3 (pure object-DB `git diff-tree` deduplicated by unique `(mb, head)` pair!):
     let dt_by_head: Map<str, Vec<DiffTreeEntry>> = Map.new()
     {
@@ -1591,7 +1604,7 @@ pub fn discover_worktrees_with_options(
         }
 
         if !files.is_empty() {
-            let lane_name = all_worktrees[cidx].lane_name.clone()
+            let lane_name = disc.all_worktrees[cidx].lane_name.clone()
             active_wts.push(WorktreeInfo {
                 path: wt.path.clone(),
                 branch: wt.branch.clone(),
@@ -1603,7 +1616,7 @@ pub fn discover_worktrees_with_options(
                 files: move files,
             })
         } else {
-            clean_skipped = clean_skipped + 1u64
+            disc.clean_skipped = disc.clean_skipped + 1u64
         }
     }
 
@@ -1611,6 +1624,19 @@ pub fn discover_worktrees_with_options(
     // Free `dt_by_head` and `path_first_sha` BEFORE allocating blob strings!
     dt_by_head = Map.new()
     path_first_sha = Map.new()
+    disc.secret_files_skipped = secret_files_skipped
+    disc.lockfiles_skipped = lockfiles_skipped
+    disc.oversized_files_skipped = oversized_files_skipped
+    disc.blobs = move blobs
+    disc.active = move active_wts
+    load_changed_blobs(repo_path, opts, path_multi_variant, mut path_contract_cache,
+        mut disc.active, mut disc.blobs, mut disc.oversized_files_skipped)
+}
+
+priv fn load_changed_blobs(
+    repo_path: str, opts: ScanOptions, path_multi_variant: Set<str>, mut path_contract_cache: Map<str, bool>,
+    mut active_wts: Vec<WorktreeInfo>, mut blobs: Map<str, str>, mut oversized_files_skipped: u64,
+) needs { std.sys.Process } {
     let n_active_total = active_wts.len()
     let huge_diverged = n_active_total > 32u64
     let specs_to_check: Vec<str> = []
@@ -1741,22 +1767,6 @@ pub fn discover_worktrees_with_options(
         }
     }
 
-    DiscoveryResult {
-        repo_path: repo_path.clone(),
-        base_ref: move base_ref,
-        base_sha: move base_sha,
-        total_worktrees,
-        clean_skipped,
-        stale_skipped,
-        prunable_skipped,
-        secret_files_skipped,
-        lockfiles_skipped,
-        oversized_files_skipped,
-        options: clone_scan_options(opts),
-        blobs: move blobs,
-        all_worktrees: move all_worktrees,
-        active: move active_wts,
-    }
 }
 
 pub fn discover_single_worktree_files(

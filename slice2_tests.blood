@@ -303,13 +303,14 @@ test "slice2_claim_check_unscannable_repo_is_an_error_not_zero_conflicts" {
             // 2. A directory that git cannot scan is an error too
             assert(run_claim_check_cli(["claim-check", "--repo", not_git, "--files", "a.py"]) == 2u8)
 
-            // 3. The kill switch still wins. A live claim without a repository must report an error.
+            // 3. The kill switch still wins. Omitting --repo uses the current directory.
             let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
             provide { std.sys.Env.Overlay(move patch) } {
                 assert(run_claim_check_cli(["claim-check", "--repo", missing, "--files", "a.py"]) == 0u8)
             }
-            assert(run_claim_check_cli(["claim-check", "--files", "a.py"]) == 2u8)
-            assert(std.sys.Stdio.Capture.stderr_text()?.contains("--repo is required"))
+            assert(run_claim_check_cli(["claim-check", "--files", "AGENTS.md"]) == 0u8)
+            assert(run_claim_check_cli(["claim-check", "--files"]) == 2u8)
+            assert(run_claim_check_cli(["claim-check", "--unknown"]) == 2u8)
         }
     }
 }

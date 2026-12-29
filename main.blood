@@ -1,7 +1,7 @@
 namespace bdiff_live
 
 // One version source for --version and the hub's in-process binary inventory.
-priv const VERSION_BANNER: str = "bdiff-live 0.1.0"
+priv const VERSION_BANNER: str = "bdiff-live 1.5.0"
 
 pub fn version() -> str {
     VERSION_BANNER["bdiff-live ".len()..VERSION_BANNER.len()].clone()
@@ -29,6 +29,10 @@ pub fn run_scan_with_options(
     report
 }
 
+priv fn worktree_counts(report: ScanReport) -> str {
+    "worktrees: ${report.stats.total_worktrees} total = ${report.stats.active_worktrees} active + ${report.stats.stale_skipped} stale skipped + ${report.stats.clean_skipped} clean skipped + ${report.stats.filtered_skipped} filtered + ${report.stats.prunable_skipped} unavailable | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
+}
+
 pub fn format_text_report(report: ScanReport) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     let short_sha = if report.base_sha.len() >= 7u64 {
@@ -37,9 +41,7 @@ pub fn format_text_report(report: ScanReport) -> str {
         report.base_sha.clone()
     }
     out.push_str("bdiff-live scan  repo=${report.repo}  base=${report.base} ($short_sha)\n")
-    out.push_str(
-        "worktrees: ${report.stats.active_worktrees} active / ${report.stats.total_worktrees} total (${report.stats.clean_skipped} clean skipped) | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
-    )
+    out.push_str(worktree_counts(report))
 
     if !report.parse_incomplete.is_empty() {
         out.push_str("\n")
@@ -68,7 +70,25 @@ pub fn format_json_report(report: ScanReport) -> str {
 }
 
 priv fn usage_text() -> str {
-    "bdiff-live ${version()} - Blood real-time multi-worktree collision radar\n\nUsage:\n  bdiff-live export-active --repo PATH [--base main] [--active-only] [--host NAME] [--json]\n  bdiff-live scan --repo PATH [--merge-remote PATH]... [--base main] [--active-only] [--include-stale] [--max-age DAYS] [--branches b1,b2,...] [--max-file-kb 256] [--include-lockfiles] [--json]\n  bdiff-live watch --repo PATH --alerts-dir PATH [--base main] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N] [--json]\n  bdiff-live alerts --alerts-dir PATH [--worktree PATH | --branch NAME] [--json]\n  bdiff-live claim-check [--merge-remote PATH]... [--alerts-dir PATH] --files f1,f2,... [--branch NAME] [--repo PATH] [--base main] [--json]\n  bdiff-live train-order --repo PATH [--base main] [--branches b1,b2,...] [--alerts-dir PATH] [--json]\n  bdiff-live mcp [--alerts-dir PATH]\n  bdiff-live torture-check [--all] [--json]\n  bdiff-live --version\n  bdiff-live --help\n"
+    r#"Use before splitting work between parallel agents or checking worktree file collisions.
+Use this instead of comparing worktree diffs by hand.
+  bdiff-live claim-check --files AGENTS.md
+  bdiff-live scan --json
+  bdiff-live export-active --host local > active.json
+
+Common      --repo PATH (default .)  --base main  --json  --help  --version
+scan        [--merge-remote PATH]... [--active-only|--include-stale] [--max-age DAYS]
+            [--branches A,B] [--max-file-kb 256] [--include-lockfiles]
+claim-check --files A,B [--merge-remote PATH]... [--alerts-dir PATH] [--branch NAME]
+export-active [--active-only] [--host NAME]
+watch       [--alerts-dir PATH] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N]
+alerts      --alerts-dir PATH [--worktree PATH|--branch NAME]
+train-order [--branches A,B] [--alerts-dir PATH]
+mcp         [--alerts-dir PATH]
+torture-check [--all]
+
+Stale means idle for 7 days by default, or 1 day for merged worktrees.
+"#
 }
 
 priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -387,7 +407,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             i = i + 1u64
         } else if arg == "--alerts-dir" {
             if i + 1u64 >= args.len() {
-                return 0u8
+                return 2u8
             }
             alerts_dir = args[i + 1u64].clone()
             i = i + 2u64
@@ -400,7 +420,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             i = i + 2
         } else if arg == "--files" || arg == "--file" {
             if i + 1u64 >= args.len() {
-                return 0u8
+                return 2u8
             }
             files.push(args[i + 1u64].clone())
             i = i + 2u64
@@ -412,7 +432,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             i = i + 1u64
         } else if arg == "--branch" {
             if i + 1u64 >= args.len() {
-                return 0u8
+                return 2u8
             }
             branch = args[i + 1u64].clone()
             i = i + 2u64
@@ -431,7 +451,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             i = i + 1u64
         } else if arg == "--base" {
             if i + 1u64 >= args.len() {
-                return 0u8
+                return 2u8
             }
             base_ref = args[i + 1u64].clone()
             base_explicit = true
@@ -444,11 +464,16 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             files.push(move arg)
             i = i + 1u64
         } else {
-            // Non-blocking invariant: never block a claim on unknown flag
-            i = i + 1u64
+            std.sys.Stdio.eprintln("claim-check: unknown flag '$arg'")
+            return 2u8
         }
     }
 
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("claim-check needs --files PATH")
+        return 2u8
+    }
+    if repo_path.is_empty() { repo_path = "." }
     let res = run_claim_check(ClaimCheckOptions {
         remote_paths,
         alerts_dir: move alerts_dir,
@@ -627,11 +652,9 @@ priv fn write_text_report_streaming(report: ScanReport) needs { std.sys.Stdio } 
     } else {
         report.base_sha.clone()
     }
-    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let buf = std.bytes.Bytes.with_capacity(512u64)
     buf.push_str("bdiff-live scan  repo=${report.repo}  base=${report.base} ($short_sha)\n")
-    buf.push_str(
-        "worktrees: ${report.stats.active_worktrees} active / ${report.stats.total_worktrees} total (${report.stats.clean_skipped} clean skipped) | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
-    )
+    buf.push_str(worktree_counts(report))
 
     if !report.parse_incomplete.is_empty() {
         buf.push_str("\n")
@@ -729,7 +752,6 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     let json_mode = false
     let scan_opts = default_scan_options()
     let host = ""
-    if exporting { repo_path = "" }
 
     let i: u64 = 1
     while i < args.len() {
@@ -872,7 +894,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     try {
         if exporting {
             if repo_path.is_empty() || scan_opts.include_stale {
-                std.sys.Stdio.eprintln("export-active requires --repo and active worktrees")
+                std.sys.Stdio.eprintln("export-active needs active worktrees and a valid --repo")
                 return 2u8
             }
             if host.is_empty() { host = std.sys.Env.hostname() ?? "host" }
@@ -903,13 +925,43 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     }
 }
 
+priv fn checked_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if args.len() > 1 && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") && args[1] != "--help" {
+        std.sys.Stdio.eprintln("unexpected version argument ${args[1]}")
+        return 2u8
+    }
+    let seen = Set.new<str>()
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { write_stdout_str(usage_text()); return 0u8 }
+        if a.starts_with("--") {
+            let flag = a.split("=")[0]
+            if flag != "--file" && flag != "--files" && flag != "--branches" && flag != "--merge-remote" && !seen.insert(flag.clone()) {
+                std.sys.Stdio.eprintln("repeated flag $flag")
+                return 2u8
+            }
+            if a == "${flag}=" || (a == flag && flag != "--json" && flag != "--all" && flag != "--once"
+                && flag != "--include-stale" && flag != "--active-only" && flag != "--include-lockfiles"
+                && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].trim().is_empty())) {
+                std.sys.Stdio.eprintln("unknown flag or missing value for $flag")
+                return 2u8
+            }
+        }
+        i = i + 1
+    }
+    run_cli(args)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
-        run_cli(args)
+        let code = checked_cli(args)
+        if code == 2u8 { std.sys.Stdio.eprintln("Try bdiff-live claim-check --files AGENTS.md") }
+        code
     }
 }
 
 test "version_nonempty" {
-    assert(version() == "0.1.0")
+    assert(version() == "1.5.0")
 }
