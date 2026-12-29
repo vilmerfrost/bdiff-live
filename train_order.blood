@@ -510,6 +510,12 @@ priv fn try_train_order_from_alerts_dir(
     let idx = idx_opt?
     let sum_opt: Option<WatchSummaryFile> = try std.json.decode<WatchSummaryFile>(sum_txt)
     let sum = sum_opt?
+    let ctx = checkout(if opts.repo_path.is_empty() { sum.repo } else { opts.repo_path })
+    if !watch_current(opts.alerts_dir, ctx, sum) || idx.version != sum.version
+        || idx.base_sha != sum.base_sha || idx.base != sum.base || idx.repo != sum.repo
+        || idx.cycle != sum.cycle || idx.updated_at_ms != sum.updated_at_ms
+        || idx.lanes.len() != sum.total_worktrees || idx.total_alerts != sum.alerts.len()
+        || (opts.base_explicit && opts.base_ref != sum.base) { return .None }
 
     let wt_summaries: Vec<WorktreeSummary> = []
     for ent in idx.lanes {
@@ -548,6 +554,7 @@ pub fn run_train_order(
 
     let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
     let disc = discover_worktrees(opts.repo_path, base_ref, opts.base_explicit)?
+    if !disc.error.is_empty() { fail ScanError.GitFailed { message: disc.error.clone() } }
     let all_wts = disc.all_worktrees.clone()
     let report = analyze_collisions(disc, 0u64)
 
@@ -632,6 +639,6 @@ pub fn format_train_order_text(report: TrainOrderReport) -> str {
 }
 
 pub fn format_train_order_json(report: TrainOrderReport) -> str {
-    let body = std.json.encode_pretty(report)
+    let body = std.json.encode(report)
     "$body\n"
 }

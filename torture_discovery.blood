@@ -1,0 +1,120 @@
+namespace bdiff_live
+
+// Release torture checks and their unit entry points.
+
+@derive(std.Json)
+priv struct AuditReply { result: McpToolCallResult }
+
+priv fn audit_mcp_claim(args: str) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bdiff_claim_check\",\"arguments\":$args}}"
+    let reply = handle_mcp_message(request, "") ?? "{}"
+    let envelope = std.json.decode<AuditReply>(reply)?
+    let result = envelope.result
+    if result.content.is_empty() { return ("", true) }
+    (result.content[0].text.clone(), result.isError)
+}
+
+priv fn torture_peer_discovery() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_discovery_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let bad = tmp.join("unreadable")?
+        let gone = tmp.join("gone")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "asset.png"), "original")?
+        t_write(std.path.join(repo, "shared.txt"), "a\nb\n")?
+        let _add = t_git(repo, ["add", "-A"])?
+        let old = std.time.wall_ns() / 1000000000i64 - 172800i64
+        let cmd = git_cmd(repo, ["commit", "-m", "two days ago"])
+        cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? ""}", "GIT_COMMITTER_DATE=@$old +0000"])
+        let _commit = std.sys.Process.run(cmd)?
+        t_worktree(repo, a, "a")?
+        t_worktree(repo, b, "b")?
+        t_write(std.path.join(repo, "later.txt"), "new tip")?
+        t_commit(repo, "advance")?
+        for wt in [a.clone(), b.clone()] {
+            t_write(std.path.join(wt, "shared.txt"), "a\nedit-${path_basename(wt)}\n")?
+            let index = std.path.join(checkout(wt).dir, "index")
+            let _touch = t_run_cmd(wt, "touch", ["-t", "200101010000", index])?
+        }
+        let idle = has_pair(run_scan(repo, "main", true)?.alerts, "TEXT_CONFLICT", "shared.txt", ("a", "b"))
+        for wt in [a.clone(), b.clone()] {
+            let name = path_basename(wt)
+            t_write(std.path.join(wt, "asset.png"), "image\0$name")?
+            t_commit(wt, "binary and text")?
+            std.sys.Fs.make_dir_all(std.path.join(wt, "newpkg/core"))?
+            for i in 0..40 {
+                t_write(std.path.join(wt, "newpkg/core/mod$i.txt"), "$name\n")?
+            }
+        }
+        let report = run_scan(repo, "main", true)?
+        let binary = has_pair(report.alerts, "FILE_OVERLAP", "asset.png", ("a", "b"))
+            && claim_has_lane(run_claim_check(audit_claim(a, "", "asset.png")), "b")
+        let nested = 0u64
+        for hit in report.alerts {
+            if hit.kind == "TEXT_CONFLICT" && hit.file_a.starts_with("newpkg/core/") { nested = nested + 1 }
+        }
+        let aliases = true
+        for key in ["files", "paths", "path", "file"] {
+            let value = if key.ends_with("s") { "[\"asset.png\"]" } else { "\"asset.png\"" }
+            let (body, err) = audit_mcp_claim("{\"repo\":${std.json.encode(a)},\"$key\":$value}")?
+            if err || !body.contains("FILE_OVERLAP") { aliases = false }
+        }
+        let (empty, missing) = audit_mcp_claim("{\"paths\":[]}")?
+        let (defaulted, default_error) = audit_mcp_claim("{\"path\":\"AGENTS.md\"}")?
+        aliases = aliases && missing && empty.contains("files") && !default_error && defaulted.contains("matches")
+        // A corrupt index must leave the readable peer's warning visible.
+        t_worktree(repo, bad, "unreadable")?
+        t_worktree(repo, gone, "gone")?
+        std.sys.Fs.remove(std.path.join(gone, ".git"))?
+        t_write(std.path.join(checkout(bad).dir, "index"), "broken")?
+        let partial = run_claim_check(audit_claim(a, "", "shared.txt"))
+        let scan = run_scan(repo, "main", true)?
+        let readable = partial.error.contains("unreadable") && claim_has_lane(partial, "b")
+            && scan.error.contains("unreadable") && !scan.error.contains("gone")
+            && scan.stats.prunable_skipped >= 1 && has_pair(scan.alerts, "TEXT_CONFLICT", "shared.txt", ("a", "b"))
+        let compact = format_json_report(scan).trim().lines().len() == 1
+            && format_claim_check_json(partial).trim().lines().len() == 1
+        detail = "idle=$idle binary=$binary nested=$nested/40 aliases=$aliases partial=$readable compact=$compact"
+        idle && binary && nested == 40 && aliases && readable && compact
+    }
+    TortureCaseResult { id: "torture_16_peer_discovery", name: "Dirty merged peers, assets, nested files, partial failures and MCP",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "audit_peer_discovery" {
+    provide { std.sys.Host } {
+        let result = torture_peer_discovery()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}
+
+test "audit_missing_versions_are_unknown_and_deletions_are_real" {
+    let blobs = Map.new<str, str>()
+    let base: Option<str> = .Some("export function computeRate(x: number) { return x }\n")
+    let missing = build_cached_file(mut blobs, "rates.ts", .Modified, false, base, .None)
+    let unseen = build_cached_file(mut blobs, "rates.ts", .Modified, false, .None, base)
+    let deleted = build_cached_file(mut blobs, "rates.ts", .Deleted, false, base, .None)
+    assert missing.contract_changes.is_empty() && unseen.contract_changes.is_empty()
+    assert !unseen.base_loaded && missing.base_loaded && blobs.len() == 1
+    assert !deleted.contract_changes.is_empty()
+    let edit = peer_edit(false, .Modified, .Some("a\nb\nc\nd\ne\n"), .Some("a\nB\nc\nd\nE\n"))
+    assert edit.first == 2 && edit.ranges == "line 2, line 5"
+    assert peer_edit(true, .Modified, .None, .None).first == 0
+}
+
+test "audit_diff_blocks_preserve_hash_like_and_colon_paths" {
+    let blocks = Map.new<str, Vec<DiffTreeEntry>>()
+    let meta = ":100644 100644 111 222 M\0"
+    parse_diff_blocks("abc\0${meta}abc\0${meta}:odd\npath\0def\0${meta}other\0", ClaimScope {}, mut blocks)
+    let first = blocks.get("abc")?
+    assert first.len() == 2 && first[0].path == "abc" && first[1].path == ":odd\npath"
+    assert blocks.get("def")?[0].path == "other"
+}

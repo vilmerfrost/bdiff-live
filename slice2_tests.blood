@@ -276,7 +276,7 @@ test "slice2_claim_check_sub2ms_arity_flag_overlap_clean_secret_fence_and_bdiff_
             assert(r_off2.disabled)
             assert(r_off2.matches.is_empty())
             let j_off = format_claim_check_json(r_off2)
-            assert(j_off.contains("\"disabled\": true"))
+            assert(j_off.contains("\"disabled\":true"))
         }
     }
 }

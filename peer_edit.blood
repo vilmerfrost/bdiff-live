@@ -1,0 +1,53 @@
+namespace bdiff_live
+
+@derive(std.Json)
+pub struct PeerEdit {
+    pub dirty: bool,
+    pub first: u64 = 0,
+    pub ranges: str = "",
+}
+
+priv fn available_text(kind: FileChangeKind, base: Option<str>, current: Option<str>) -> bool {
+    (kind is .Added || base.is_some()) && (kind is .Deleted || current.is_some())
+}
+
+// Hunk endpoints are exclusive. Use peer coordinates for new text and
+// explicitly label deleted lines in base coordinates. Zero means unknown.
+priv fn peer_edit(dirty: bool, kind: FileChangeKind, base: Option<str>, current: Option<str>) -> PeerEdit {
+    let edit = PeerEdit { dirty }
+    if !available_text(kind, base, current) { return edit }
+    let before = match base { .Some(s) => s.lines(), .None => [] }
+    let diff = match current {
+        .Some(s) => compute_base_diff(before, hash_lines(before), s),
+        .None => compute_base_diff(before, hash_lines(before), ""),
+    }
+    for h in diff.hunks {
+        let deleted = h.new_start == h.new_end
+        let first = if deleted { h.base_start + 1 } else { h.new_start + 1 }
+        let last = if deleted { h.base_end } else { h.new_end }
+        if edit.first == 0 { edit.first = first }
+        if !edit.ranges.is_empty() { edit.ranges.push(", ") }
+        if deleted { edit.ranges.push("deleted base ") }
+        if last == first { edit.ranges.push("line $first") } else { edit.ranges.push("lines $first-$last") }
+    }
+    edit
+}
+
+priv fn direct_overlap(ls: LaneClaimSnapshot, idx: u64) -> ClaimHeadsUp {
+    let path = ls.changed_files[idx]
+    let detail = "remote edit"
+    let first = 0u64
+    if idx < ls.edits.len() {
+        let edit = ls.edits[idx]
+        first = edit.first
+        detail = if edit.dirty { "uncommitted" } else { "committed" }
+        if !edit.ranges.is_empty() { detail.push(", ${edit.ranges}") }
+    }
+    if !ls.worktree.is_empty() && !is_secret_fenced_path(ls.worktree) { detail.push(", in ${ls.worktree}") }
+    ClaimHeadsUp {
+        kind: "FILE_OVERLAP", detector: "claim_overlap", severity: "warning",
+        other_lane: ls.lane.clone(), other_file: path.clone(), other_line: first,
+        claimed_file: path.clone(), claimed_line: 0, change: move detail, reference: "claimed file",
+        summary: "Other active lane ${ls.lane} already modifies $path", line: "",
+    }
+}

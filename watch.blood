@@ -64,6 +64,7 @@ pub struct LaneClaimSnapshot {
     pub branch: str,
     pub worktree: str,
     pub changed_files: Vec<str>,
+    pub edits: Vec<PeerEdit> = [],
     pub contract_changes: Vec<ContractChange>,
 }
 
@@ -80,6 +81,10 @@ pub struct ClaimCacheFile {
 
 @derive(std.Json)
 pub struct WatchSummaryFile {
+    pub common: str = "",
+    pub registry_ns: i64 = 0,
+    pub complete: bool = false,
+    pub claim_cycle: u64 = 0,
     pub version: str,
     pub repo: str,
     pub base: str,
@@ -104,12 +109,15 @@ pub struct WatchEventRecord {
     pub files_reparsed: u64,
     pub alert_count: u64,
     pub parse_incomplete_count: u64,
-    pub alerts: Vec<CollisionAlert>,
+    @std.Json(omit_empty)
+    pub alerts: Vec<CollisionAlert> = [],
     pub parse_incomplete: Vec<ParseIncompleteFile>,
 }
 
 @derive(std.Json)
 pub struct WatchCycleResult {
+    @std.Json(omit_empty)
+    pub alerts_dir: str = "",
     pub cycle: u64,
     pub elapsed_ms: u64,
     pub elapsed_us: u64,
@@ -157,9 +165,10 @@ pub struct CachedFile {
     pub path: str,
     pub kind: FileChangeKind,
     pub is_dirty: bool,
-    pub base_content: Option<str>,
+    pub base_sha: str,
     pub base_loaded: bool,
-    pub current_content: Option<str>,
+    pub current_sha: str,
+    pub edit: PeerEdit,
     pub parse_incomplete: Option<str>,
     pub contract_changes: Vec<ContractChange>,
     pub manifest_changes: Vec<ManifestKeyChange>,
@@ -181,6 +190,12 @@ pub struct CachedWorktree {
 
 pub struct WatchState {
     pub repo_path: str,
+    pub common: str,
+    pub registry_ns: i64,
+    pub complete: bool = true,
+    pub claim_cycle: u64 = 0,
+    pub last_event_sig: str = "",
+    pub blobs: Map<str, str>,
     pub canonical_repo_path: str,
     pub base_ref: str,
     pub base_sha: str,
@@ -188,7 +203,7 @@ pub struct WatchState {
     pub base_checkout_idx: Option<u64>,
     pub worktrees: Vec<CachedWorktree>,
     pub root_id_to_wt: Map<u32, u64>,
-    pub base_blob_cache: Map<str, Option<str>>,
+    pub base_blob_cache: Map<str, str>,
     pub pair_mb_cache: Map<str, str>,
     pub pair_blob_cache: Map<str, str>,
     pub cycle: u64,
@@ -378,44 +393,46 @@ priv fn match_event_to_worktree(worktrees: Vec<CachedWorktree>, ev_path: str) ->
     .Some((best_idx, move rel))
 }
 
+priv fn intern_watch_text(mut blobs: Map<str, str>, content: Option<str>) -> str {
+    if content is .Some(txt) {
+        let key = content_hash_key(txt)
+        if !blobs.contains(key) { blobs.insert(key.clone(), txt.clone()) }
+        return key
+    }
+    ""
+}
+
 priv fn build_cached_file(
-    path: str,
-    kind: FileChangeKind,
-    is_dirty: bool,
-    base_content: Option<str>,
-    base_loaded: bool,
-    current_content: Option<str>,
+    mut blobs: Map<str, str>, path: str, kind: FileChangeKind, is_dirty: bool,
+    base_content: Option<str>, current_content: Option<str>,
 ) -> CachedFile {
     let pi_opt: Option<str> = match current_content {
         .Some(cur_txt) => check_parse_incomplete(path, cur_txt),
         .None => .None,
     }
-    if pi_opt.is_some() {
-        return CachedFile {
-            path: path.clone(),
-            kind,
-            is_dirty,
-            base_content: base_content.clone(),
-            base_loaded,
-            current_content: current_content.clone(),
-            parse_incomplete: move pi_opt,
-            contract_changes: [],
-            manifest_changes: [],
-        }
+    let file = CachedFile {
+        path: path.clone(), kind, is_dirty,
+        base_sha: intern_watch_text(mut blobs, base_content),
+        base_loaded: base_content.is_some() || kind is .Added,
+        current_sha: intern_watch_text(mut blobs, current_content),
+        edit: peer_edit(is_dirty, kind, base_content, current_content),
+        parse_incomplete: move pi_opt, contract_changes: [], manifest_changes: [],
     }
+    if file.parse_incomplete.is_none() && available_text(kind, base_content, current_content) {
+        let (changes, manifests) = diff_file_contracts(path, base_content, current_content)
+        file.contract_changes = move changes
+        file.manifest_changes = move manifests
+    }
+    file
+}
 
-    let (c_diffs, m_diffs) = diff_file_contracts(path, base_content, current_content)
-    CachedFile {
-        path: path.clone(),
-        kind,
-        is_dirty,
-        base_content: base_content.clone(),
-        base_loaded,
-        current_content: current_content.clone(),
-        parse_incomplete: .None,
-        contract_changes: move c_diffs,
-        manifest_changes: move m_diffs,
+// Drop obsolete revisions after saves, keeping keys shared by other lanes.
+priv fn prune_watch_blobs(mut state: WatchState, used: Set<str>) {
+    let stale = Vec.new<str>()
+    for key in state.blobs.keys_view() {
+        if !used.contains(key) { stale.push(key.clone()) }
     }
+    for key in stale { let _ = state.blobs.remove(key) }
 }
 
 priv fn write_atomic_str(path: str, content: str) needs { std.sys.Fs } fails { WatchError } {
@@ -461,6 +478,10 @@ priv fn lane_alert_signature(alerts: Vec<CollisionAlert>, incomplete: Vec<ParseI
         buf.push_u64(a.line_b)
         buf.push_byte(124u8)
         buf.push_str(a.change_a)
+        buf.push_str(a.reference_b)
+        buf.push_str(a.summary)
+        buf.push_str(a.detector)
+        buf.push_str(a.severity)
         buf.push_byte(10u8)
     }
     for p in incomplete {
@@ -546,20 +567,6 @@ priv fn persist_watch_alerts(
         })
     }
 
-    let summary = WatchSummaryFile {
-        version: version(),
-        repo: state.repo_path.clone(),
-        base: state.base_ref.clone(),
-        base_sha: state.base_sha.clone(),
-        updated_at_ms: ts_ms,
-        cycle: state.cycle,
-        active_worktrees: active_wt_count,
-        total_worktrees: state.worktrees.len(),
-        alerts: state.last_alerts.clone(),
-        parse_incomplete: state.last_parse_incomplete.clone(),
-    }
-    write_atomic_str(std.path.join(state.alerts_dir, "summary.json"), std.json.encode(summary))?
-
     let idx = AlertsIndexFile {
         version: version(),
         repo: state.repo_path.clone(),
@@ -581,6 +588,7 @@ priv fn persist_watch_alerts(
             continue
         }
         let c_files: Vec<str> = []
+        let edits = Vec.new<PeerEdit>()
         let c_changes: Vec<ContractChange> = []
         let clean_tip_secs = state.worktrees[wi].tip_secs
         let fkeys = state.worktrees[wi].files.keys_view()
@@ -590,6 +598,8 @@ priv fn persist_watch_alerts(
             }
             if state.worktrees[wi].files.get_view(fk) is .Some(cf) {
                 c_files.push(cf.path.clone())
+                edits.push(cf.edit.clone())
+                claim_sig_buf.push_str(std.json.encode(cf.edit))
                 if cf.is_dirty { clean_tip_secs = 0 }
                 claim_sig_buf.push_str(state.worktrees[wi].lane_name)
                 claim_sig_buf.push_byte(58u8)
@@ -620,6 +630,7 @@ priv fn persist_watch_alerts(
                 branch: state.worktrees[wi].branch.clone(),
                 worktree: state.worktrees[wi].path.clone(),
                 changed_files: move c_files,
+                edits: move edits,
                 contract_changes: move c_changes,
             })
         }
@@ -627,6 +638,7 @@ priv fn persist_watch_alerts(
     let claim_sig = hex_u64(std.hash.fnv1a(claim_sig_buf.view_of()))
     if force_write_lanes || claim_sig != state.last_claim_cache_sig {
         state.last_claim_cache_sig = claim_sig
+        state.claim_cycle = state.cycle
         let claim_cache = ClaimCacheFile {
             version: version(),
             repo: state.repo_path.clone(),
@@ -639,6 +651,25 @@ priv fn persist_watch_alerts(
         write_atomic_str(std.path.join(state.alerts_dir, "claim_cache.json"), std.json.encode(claim_cache))?
     }
 
+    let summary = WatchSummaryFile {
+        common: state.common.clone(), registry_ns: state.registry_ns,
+        complete: state.complete, claim_cycle: state.claim_cycle,
+        version: version(),
+        repo: state.repo_path.clone(),
+        base: state.base_ref.clone(),
+        base_sha: state.base_sha.clone(),
+        updated_at_ms: ts_ms,
+        cycle: state.cycle,
+        active_worktrees: active_wt_count,
+        total_worktrees: state.worktrees.len(),
+        alerts: state.last_alerts.clone(),
+        parse_incomplete: state.last_parse_incomplete.clone(),
+    }
+    write_atomic_str(std.path.join(state.alerts_dir, "summary.json"), std.json.encode(summary))?
+
+    let sig = lane_alert_signature(state.last_alerts, [])
+    let changed = sig != state.last_event_sig
+    state.last_event_sig = sig
     let rec = WatchEventRecord {
         event: event_name.clone(),
         cycle: state.cycle,
@@ -650,10 +681,16 @@ priv fn persist_watch_alerts(
         files_reparsed,
         alert_count: state.last_alerts.len(),
         parse_incomplete_count: state.last_parse_incomplete.len(),
-        alerts: state.last_alerts.clone(),
+        alerts: if changed { state.last_alerts.clone() } else { [] },
         parse_incomplete: state.last_parse_incomplete.clone(),
     }
     append_jsonl_line(std.path.join(state.alerts_dir, "events.jsonl"), std.json.encode(rec))?
+    publish_heartbeat(state)?
+}
+
+priv fn publish_heartbeat(state: WatchState) needs { std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let stamp = if state.complete { now_wall_ms() } else { 0u64 }
+    write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "$stamp")?
 }
 
 priv fn recompute_watch_collisions(
@@ -663,6 +700,7 @@ priv fn recompute_watch_collisions(
     let lane_contracts: Vec<LaneContracts> = []
     let parse_incomplete: Vec<ParseIncompleteFile> = []
     let incomplete_keys: Set<str> = Set.new()
+    let used = Set.new<str>()
 
     for wi in 0..state.worktrees.len() {
         if state.worktrees[wi].files.len() == 0u64 {
@@ -680,15 +718,17 @@ priv fn recompute_watch_collisions(
                 if cf.is_dirty {
                     dirty_count = dirty_count + 1u64
                 }
+                used.insert(cf.base_sha.clone())
+                used.insert(cf.current_sha.clone())
                 wt_files.push(ChangedFile {
                     path: cf.path.clone(),
                     kind: cf.kind,
                     is_dirty: cf.is_dirty,
                     skip_kind: FileSkipKind.None,
-                    base_sha: "",
-                    current_sha: "",
-                    base_content: cf.base_content.clone(),
-                    current_content: cf.current_content.clone(),
+                    base_sha: cf.base_sha.clone(),
+                    current_sha: cf.current_sha.clone(),
+                    base_content: .None,
+                    current_content: .None,
                 })
                 if cf.parse_incomplete is .Some(reason) {
                     incomplete_keys.insert("$lane:${cf.path}")
@@ -730,11 +770,17 @@ priv fn recompute_watch_collisions(
     }
 
     let n_active = active_wts.len()
-    let (alerts, _counts) = analyze_precomputed_collisions(
+    for spec in state.base_blob_cache.keys_view() {
+        if state.base_blob_cache.get_view(spec) is .Some(key) { used.insert(key.to_owned()) }
+    }
+    prune_watch_blobs(mut state, used)
+    let (alerts, _counts) = analyze_precomputed_collisions_with_blobs(
         state.repo_path,
         active_wts,
         lane_contracts,
         incomplete_keys,
+        state.blobs,
+        default_scan_options(),
         mut state.pair_mb_cache,
         mut state.pair_blob_cache,
     )
@@ -794,12 +840,18 @@ priv fn watch_snapshot(
     let opts = default_scan_options()
     opts.include_stale = true
     opts.max_age_days = 0
+    opts.watch_snapshot = true
+    let ctx = checkout(repo_path)
+    let registry_ns = registry_mtime(ctx.common)
+    let blobs = Map.new<str, str>()
     let disc = try {
         discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
     } catch {
         e => fail WatchError.Scan(e)
     }
 
+    if !disc.error.is_empty() { fail WatchError.Scan(ScanError.GitFailed { message: disc.error.clone() }) }
+    let complete = true
     let canonical_repo = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
 
     // Index initial active worktrees by lane_name for O(1) attachment onto all_worktrees
@@ -816,18 +868,13 @@ priv fn watch_snapshot(
         if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
             for cf in disc.active[ai].files {
                 if !(cf.skip_kind is .None) {
+                    complete = false
                     continue
                 }
                 let base_c = resolve_blob_content(disc.blobs, cf.base_sha, cf.base_content)
                 let cur_c = resolve_blob_content(disc.blobs, cf.current_sha, cf.current_content)
-                let cfile = build_cached_file(
-                    cf.path,
-                    cf.kind,
-                    cf.is_dirty,
-                    base_c,
-                    true,
-                    cur_c,
-                )
+                if !available_text(cf.kind, base_c, cur_c) { complete = false }
+                let cfile = build_cached_file(mut blobs, cf.path, cf.kind, cf.is_dirty, base_c, cur_c)
                 f_map.insert(cf.path.clone(), move cfile)
                 files_parsed = files_parsed + 1u64
             }
@@ -848,6 +895,8 @@ priv fn watch_snapshot(
         })
     }
 
+    // The content-addressed watch pool now owns the live versions.
+    disc.blobs = Map.new()
     validate_alerts_dir_outside_repo(alerts_dir, canonical_repo, cached_wts)?
 
     let base_checkout_idx: Option<u64> = .None
@@ -862,7 +911,8 @@ priv fn watch_snapshot(
     }
 
     let state = WatchState {
-        repo_path: repo_path.clone(),
+        repo_path: ctx.root.clone(),
+        common: move ctx.common, registry_ns, complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
         base_ref: disc.base_ref.clone(),
         base_sha: disc.base_sha.clone(),
@@ -901,6 +951,7 @@ priv fn watch_snapshot(
 
     let res = WatchCycleResult {
         cycle,
+        alerts_dir: state.alerts_dir.clone(),
         elapsed_ms,
         elapsed_us,
         files_reparsed: files_parsed,
@@ -918,7 +969,7 @@ priv fn watch_snapshot(
 // merge bases and alerts together, preserving root IDs used for overflow events.
 priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
-    let tip = loose_tip(state.repo_path, state.base_ref)
+    let tip = local_tip(checkout(state.repo_path), state.base_ref)
     if tip.is_empty() {
         let (_, sha) = try {
             resolve_base_ref(state.repo_path, state.base_ref, true)?
@@ -927,7 +978,7 @@ priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
         }
         tip = move sha
     }
-    if tip == state.base_sha { return .None }
+    if tip == state.base_sha && registry_mtime(state.common) == state.registry_ns { return .None }
     let (fresh, result) = watch_snapshot(state.repo_path, state.base_ref, true, state.alerts_dir, state.cycle + 1)?
     let by_root = Map.new<str, u64>()
     for i in 0..fresh.worktrees.len() {
@@ -956,7 +1007,7 @@ priv fn load_single_base_blob(
     }
     let spec = "$merge_base:$rel_path"
     if state.base_blob_cache.get_view(spec) is .Some(cached) {
-        return cached.to_owned()
+        return state.blobs.lookup(cached)
     }
 
     // Zero-fork fast path: when merge_base matches the clean base checkout and rel_path
@@ -970,7 +1021,7 @@ priv fn load_single_base_blob(
                 } else {
                     .None
                 }
-                state.base_blob_cache.insert(move spec, res_opt.clone())
+                state.base_blob_cache.insert(move spec, intern_watch_text(mut state.blobs, res_opt))
                 return res_opt
             }
         }
@@ -981,7 +1032,7 @@ priv fn load_single_base_blob(
         .Some(v) => .Some(v.to_owned()),
         .None => .None,
     }
-    state.base_blob_cache.insert(move spec, res_opt.clone())
+    state.base_blob_cache.insert(move spec, intern_watch_text(mut state.blobs, res_opt))
     res_opt
 }
 
@@ -1007,7 +1058,7 @@ priv fn prune_missing_children_in_cache(
             let cached_base: Option<str> = .None
             if state.worktrees[wt_idx].files.get_view(child_rel) is .Some(ex) {
                 have_base = ex.base_loaded
-                cached_base = ex.base_content.clone()
+                cached_base = state.blobs.lookup(ex.base_sha)
             }
             let base_opt: Option<str> = if have_base {
                 move cached_base
@@ -1019,12 +1070,11 @@ priv fn prune_missing_children_in_cache(
                     any_changed = true
                 }
             } else {
-                let updated = build_cached_file(
+                let updated = build_cached_file(mut state.blobs,
                     child_rel,
                     FileChangeKind.Deleted,
                     true,
                     base_opt,
-                    true,
                     .None,
                 )
                 state.worktrees[wt_idx].files.insert(child_rel.clone(), move updated)
@@ -1059,12 +1109,12 @@ priv fn update_single_file_in_cache(
     let cached_deleted = false
     if state.worktrees[wt_idx].files.get_view(rel_path) is .Some(existing) {
         have_cached = existing.base_loaded
-        cached_base = existing.base_content.clone()
-        cached_cur = existing.current_content.clone()
+        cached_base = state.blobs.lookup(existing.base_sha)
+        cached_cur = state.blobs.lookup(existing.current_sha)
         cached_deleted = existing.kind is FileChangeKind.Deleted
     }
 
-    // Use lstat FIRST so broken symlinks, symlink loops, directories, and >512KB blobs
+    // Use lstat FIRST so broken symlinks, symlink loops, directories, and oversized blobs
     // are detected and skipped WITHOUT following symlinks or allocating buffers!
     let lstat_res = try std.sys.Fs.lstat(abs_path)
     match lstat_res {
@@ -1084,19 +1134,18 @@ priv fn update_single_file_in_cache(
             if cached_deleted {
                 return pruned_kids
             }
-            let updated = build_cached_file(
+            let updated = build_cached_file(mut state.blobs,
                 rel_path,
                 FileChangeKind.Deleted,
                 true,
                 base_opt,
-                true,
                 .None,
             )
             state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
             return true
         },
         .Ok(st) => {
-            // Skip symlinks (including broken/loop symlinks), directories, FIFOs, and >512KB files safely
+            // Skip symlinks (including broken/loop symlinks), directories, FIFOs, and oversized files safely
             if !(st.kind is std.sys.FileKind.File) {
                 let pruned = if st.kind is std.sys.FileKind.Dir {
                     prune_missing_children_in_cache(mut state, wt_idx, rel_path)
@@ -1107,8 +1156,8 @@ priv fn update_single_file_in_cache(
                 return removed.is_some() || pruned
             }
             if st.len > MAX_TEXT_FILE_BYTES {
-                let removed = state.worktrees[wt_idx].files.remove(rel_path)
-                return removed.is_some()
+                state.complete = false
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
             }
         },
     }
@@ -1131,18 +1180,18 @@ priv fn update_single_file_in_cache(
             if cached_deleted {
                 return false
             }
-            let updated = build_cached_file(
+            let updated = build_cached_file(mut state.blobs,
                 rel_path,
                 FileChangeKind.Deleted,
                 true,
                 base_opt,
-                true,
                 .None,
             )
             state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
             return true
         }
-        // Hostile file (NUL bytes, invalid UTF-8, >512KB): drop cleanly without ghost alerts!
+        // Keep readers on live discovery when text was unavailable.
+        state.complete = false
         return state.worktrees[wt_idx].files.remove(rel_path).is_some()
     }
 
@@ -1169,12 +1218,11 @@ priv fn update_single_file_in_cache(
         FileChangeKind.Added
     }
 
-    let updated = build_cached_file(
+    let updated = build_cached_file(mut state.blobs,
         rel_path,
         kind,
         true,
         base_opt,
-        true,
         cur_opt,
     )
     state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
@@ -1254,6 +1302,7 @@ pub fn watch_state_apply_events(
         }
     }
 
+    if !state.complete { publish_heartbeat(state)? }
     // If every event in the batch was secret-fenced, ignored, or a no-op duplicate: zero work & zero leaks!
     if files_reparsed == 0u64 {
         let elapsed_ns = timer.elapsed_ns()
@@ -1330,16 +1379,16 @@ priv fn rescan_overflowed_worktree(
     let wt_path = state.worktrees[wt_idx].path.clone()
     let mb = state.worktrees[wt_idx].merge_base.clone()
     let ahead = state.worktrees[wt_idx].commits_ahead
+    state.complete = false
     let (files, secret_skipped) = discover_single_worktree_files(state.repo_path, wt_path, mb, ahead)
     state.total_secret_events_blocked = state.total_secret_events_blocked + secret_skipped
     let new_map: Map<str, CachedFile> = Map.new()
     for cf in move files {
-        let cfile = build_cached_file(
+        let cfile = build_cached_file(mut state.blobs,
             cf.path,
             cf.kind,
             cf.is_dirty,
             cf.base_content,
-            true,
             cf.current_content,
         )
         new_map.insert(cf.path.clone(), move cfile)
@@ -1387,10 +1436,12 @@ pub fn run_watch_daemon(
         let line = std.json.encode(init_res)
         let _w = try std.sys.Stdio.write_out("$line\n")
     } else {
+        let _dir = try std.sys.Stdio.write_out("alerts-dir: ${state.alerts_dir}\n")
         let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(init_res))
     }
 
     if opts.once {
+        write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "0")?
         return WatchRunSummary {
             version: version(),
             repo: state.repo_path.clone(),
@@ -1423,7 +1474,7 @@ pub fn run_watch_daemon(
         let root_path = state.worktrees[wi].canonical_path.clone()
         if watcher.attach(root_path) is .Some(rid) {
             state.root_id_to_wt.insert(rid, wi)
-        }
+        } else { state.complete = false }
     }
 
     let cycles_completed: u64 = 0u64
@@ -1434,6 +1485,10 @@ pub fn run_watch_daemon(
     let loop_err: Option<WatchError> = .None
 
     while true {
+        if (try publish_heartbeat(state)) is .Err(e) {
+            loop_err = .Some(move e)
+            break
+        }
         if opts.max_cycles > 0u64 && cycles_completed >= opts.max_cycles {
             break
         }
@@ -1471,7 +1526,7 @@ pub fn run_watch_daemon(
                 if attached.contains(wi) { continue }
                 if watcher.attach(state.worktrees[wi].canonical_path) is .Some(rid) {
                     state.root_id_to_wt.insert(rid, wi)
-                }
+                } else { state.complete = false }
             }
             cycles_completed = cycles_completed + 1
             last_ms = cyc.elapsed_ms
@@ -1539,6 +1594,7 @@ pub fn run_watch_daemon(
     }
 
     watcher.close()
+    write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "0")?
     if loop_err is .Some(err) {
         fail err
     }
@@ -1720,6 +1776,6 @@ pub fn format_alerts_text(res: AlertsQueryResult) -> str {
 }
 
 pub fn format_alerts_json(res: AlertsQueryResult) -> str {
-    let body = std.json.encode_pretty(res)
+    let body = std.json.encode(res)
     "$body\n"
 }

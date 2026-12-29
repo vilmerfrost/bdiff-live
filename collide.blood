@@ -63,6 +63,8 @@ pub struct WorktreeSummary {
 
 @derive(std.Json)
 pub struct ScanReport {
+    @std.Json(omit_empty)
+    pub error: str = "",
     pub version: str,
     pub repo: str,
     pub base: str,
@@ -1084,7 +1086,6 @@ priv fn index_file_references(
 }
 
 priv const MAX_PAIR_MB_SPAWNS: u64 = 256
-priv const MAX_PRECOMPUTED_VARIANTS_PER_FILE: u64 = 8
 priv const MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE: u64 = 128
 priv const MAX_ALERTS_PER_CONTRACT_CHANGE: u64 = 32
 priv const MAX_TOTAL_SEMANTIC_ALERTS: u64 = 10000
@@ -1330,6 +1331,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
                         dom_skip = FileSkipKind.Oversized
                     }
                 },
+                .Binary => dom_skip = FileSkipKind.Binary,
                 .Generated => {
                     if dom_skip is .None {
                         dom_skip = FileSkipKind.Generated
@@ -1418,8 +1420,10 @@ pub fn analyze_precomputed_collisions_with_blobs(
                             })
                         }
                     },
-                    .Oversized | .Generated => {
-                        let reason_label = if dom_skip is .Oversized {
+                    .Oversized | .Generated | .Binary => {
+                        let reason_label = if dom_skip is .Binary {
+                            "binary file, path comparison only"
+                        } else if dom_skip is .Oversized {
                             "file exceeds ${opts.max_file_bytes / 1024u64} KB diff limit (pass --max-file-kb to raise)"
                         } else {
                             "generated/minified asset skipped from 3-way line diff"
@@ -1435,11 +1439,11 @@ pub fn analyze_precomputed_collisions_with_blobs(
                                 severity: "warning",
                                 lane_a: lane_a.clone(),
                                 file_a: sp.clone(),
-                                line_a: 1u64,
+                                line_a: 0u64,
                                 change_a: "$reason_label ($n_owners worktrees)",
                                 lane_b: lane_b.clone(),
                                 file_b: sp.clone(),
-                                line_b: 1u64,
+                                line_b: 0u64,
                                 reference_b: "concurrent modification in $sp",
                                 summary: "File overlap on $sp: $lane_a vs $lane_b ($reason_label)",
                             })
@@ -1468,6 +1472,35 @@ pub fn analyze_precomputed_collisions_with_blobs(
     (move alerts, move counts)
 }
 
+// For every lane with an unchecked pair, report an actual unchecked partner.
+priv fn report_unchecked_pairs(
+    path: str, variants: Vec<Vec<(u64, u64)>>, active: Vec<WorktreeInfo>, checked: Set<str>,
+    mut alerts: Vec<CollisionAlert>, mut counts: CollisionCounts,
+) {
+    let named = Set.new<u64>()
+    for a in 0..variants.len() {
+        let other: Option<u64> = for b in 0..variants.len() {
+            if a != b && !checked.contains("${std.num.min(a, b)}:${std.num.max(a, b)}") { break .Some(b) }
+        } else { .None }
+        if other is .Some(b) {
+            let peer = variants[b][0].0
+            for owner in variants[a] {
+                if named.contains(owner.0) { continue }
+                named.insert(owner.0)
+                named.insert(peer)
+                counts.file_overlaps = counts.file_overlaps + 1
+                alerts.push(CollisionAlert {
+                    kind: "FILE_OVERLAP", detector: "file_overlap", severity: "warning",
+                    lane_a: active[owner.0].lane_name.clone(), file_a: path.clone(), line_a: 0,
+                    lane_b: active[peer].lane_name.clone(), file_b: path.clone(), line_b: 0,
+                    change_a: "comparison budget exhausted or text unavailable",
+                    reference_b: "concurrent edit in $path", summary: "Unchecked overlap on $path",
+                })
+            }
+        }
+    }
+}
+
 priv fn compare_file_variants(
     sp: str, n_owners: u64, var_members: Vec<Vec<(u64, u64)>>,
     active: Vec<WorktreeInfo>, lane_contracts: Vec<LaneContracts>, blobs: Map<str, str>, opts: ScanOptions,
@@ -1488,18 +1521,14 @@ priv fn compare_file_variants(
         true
     }
 
-    let eff_max_pairs_per_file = if n_active > 32u64 {
-        std.num.min(opts.max_merge3_pairs_per_file, 8u64)
-    } else {
-        opts.max_merge3_pairs_per_file
-    }
+    let checked = Set.new<str>()
+    let eff_max_pairs_per_file = opts.max_merge3_pairs_per_file
     let eff_max_total_pairs = if n_active > 32u64 {
         std.num.min(opts.max_total_merge3_pairs, 512u64)
     } else {
         opts.max_total_merge3_pairs
     }
-    let max_vars = if n_active > 32u64 { 3u64 } else { MAX_PRECOMPUTED_VARIANTS_PER_FILE }
-    let n_diff_vars = std.num.min(n_vars, max_vars)
+    let n_diff_vars = n_vars
     let file_pairs_checked: u64 = 0u64
     let file_budget_hit = total_merge3_pairs >= eff_max_total_pairs
 
@@ -1563,6 +1592,7 @@ priv fn compare_file_variants(
                             file_budget_hit = true
                             break
                         }
+                        checked.insert("$va:$vb")
                         file_pairs_checked = file_pairs_checked + 1u64
                         total_merge3_pairs = total_merge3_pairs + 1u64
                         counts.shared_file_pairs = counts.shared_file_pairs + 1u64
@@ -1617,7 +1647,7 @@ priv fn compare_file_variants(
                         if file_budget_hit { break }
                         for vb in (va + 1u64)..n_diff_vars {
                             if file_pairs_checked >= opts.max_merge3_pairs_per_file
-                                || total_merge3_pairs >= opts.max_total_merge3_pairs
+                                || total_merge3_pairs >= eff_max_total_pairs
                             {
                                 file_budget_hit = true
                                 break
@@ -1640,6 +1670,7 @@ priv fn compare_file_variants(
                                 file_budget_hit = true
                                 continue
                             }
+                            checked.insert("$va:$vb")
                             file_pairs_checked = file_pairs_checked + 1u64
                             total_merge3_pairs = total_merge3_pairs + 1u64
                             counts.shared_file_pairs = counts.shared_file_pairs + 1u64
@@ -1688,7 +1719,7 @@ priv fn compare_file_variants(
             if file_budget_hit { break }
             for vb in (va + 1u64)..n_diff_vars {
                 if file_pairs_checked >= opts.max_merge3_pairs_per_file
-                    || total_merge3_pairs >= opts.max_total_merge3_pairs
+                    || total_merge3_pairs >= eff_max_total_pairs
                 {
                     file_budget_hit = true
                     break
@@ -1733,6 +1764,7 @@ priv fn compare_file_variants(
                     continue
                 }
 
+                checked.insert("$va:$vb")
                 let mres = merge3_check(common_base, cur_a, cur_b)
                 match mres.kind {
                     .CleanAutoMerge => {
@@ -1801,30 +1833,8 @@ priv fn compare_file_variants(
         }
     }
 
-    if file_budget_hit || n_vars > max_vars {
-        let rep0 = var_members[0][0]
-        let rep_last = var_members[n_vars - 1u64][0]
-        let lane_a = active[rep0.0].lane_name.clone()
-        let lane_b = active[rep_last.0].lane_name.clone()
-        let dedup = "overlap-cap:$sp"
-        if !seen_alert_keys.contains(dedup) {
-            seen_alert_keys.insert(move dedup)
-            counts.file_overlaps = counts.file_overlaps + 1u64
-            alerts.push(CollisionAlert {
-                kind: "FILE_OVERLAP",
-                detector: "file_overlap",
-                severity: "warning",
-                lane_a: move lane_a,
-                file_a: sp.clone(),
-                line_a: 1u64,
-                change_a: "high contention across $n_owners worktrees ($n_vars distinct versions; pairwise merge3 bounded)",
-                lane_b: move lane_b,
-                file_b: sp.clone(),
-                line_b: 1u64,
-                reference_b: "concurrent edits in $sp",
-                summary: "Bounded merge3 overlap on $sp across $n_owners worktrees ($n_vars distinct versions)",
-            })
-        }
+    if file_budget_hit {
+        report_unchecked_pairs(sp, var_members, active, checked, mut alerts, mut counts)
     }
 
     // Detector 5: Shared manifest/config key contention (variant-deduplicated & bounded)
@@ -1907,7 +1917,6 @@ priv fn compare_contracts(
 
         // Deduplicate identical `(path, current_sha)` documents across worktrees so we scan each ONCE!
         let doc_key_to_id: Map<str, u64> = Map.new()
-        let doc_path_variants: Map<str, u64> = Map.new()
         let idx_path_ok_cache: Map<str, bool> = Map.new()
         let doc_rep: Vec<(u64, u64)> = []
         let doc_owners: Vec<Vec<(u64, u64)>> = []
@@ -1938,19 +1947,12 @@ priv fn compare_contracts(
                 if incomplete_file_keys.contains("$lane_j:$fpath") {
                     continue
                 }
-                let dkey = cf_variant_key(active[wj].files[fj], wj, fj)
+                let dkey = "${fpath.len()}:$fpath:${cf_variant_key(active[wj].files[fj], wj, fj)}"
                 match doc_key_to_id.get_view(dkey) {
                     .Some(did) => {
                         doc_owners[did].push((wj, fj))
                     },
                     .None => {
-                        let pcnt = match doc_path_variants.lookup(fpath) {
-                            .Some(c) => c,
-                            .None => 0u64,
-                        }
-                        if pcnt >= 6u64 {
-                            continue
-                        }
                         if resolve_blob_content(
                             blobs,
                             active[wj].files[fj].current_sha,
@@ -1959,7 +1961,6 @@ priv fn compare_contracts(
                             if txt.len() <= opts.max_file_bytes {
                                 let did = doc_rep.len()
                                 doc_key_to_id.insert(move dkey, did)
-                                doc_path_variants.insert(fpath.clone(), pcnt + 1u64)
                                 doc_rep.push((wj, fj))
                                 doc_owners.push([(wj, fj)])
                                 index_file_references(
@@ -2503,6 +2504,7 @@ pub fn analyze_collisions(
     let parse_incomplete_files = parse_incomplete.len()
 
     let report = ScanReport {
+        error: disc.error.clone(),
         version: version(),
         repo: disc.repo_path.clone(),
         base: disc.base_ref.clone(),

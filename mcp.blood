@@ -44,10 +44,10 @@ priv fn mcp_tool_result_json(text: str, is_error: bool) -> str {
 }
 
 priv fn mcp_tools_list_json() -> str {
-    let scan_tool = "{\"name\":\"bdiff_scan\",\"description\":\"Strictly read-only multi-worktree collision scan detecting 3-way text conflicts, function signature/arity breaks, CLI flag/export removals, schema/JSON/SQL breaks, and shared manifest contentions. Strictly secret-fenced.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target git repository (read-only)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}},\"required\":[\"repo\"]}}"
-    let alerts_tool = "{\"name\":\"bdiff_alerts\",\"description\":\"Sub-millisecond reader for live watcher alerts written by bdiff-live watch. Zero git/repo reads.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory (optional if --alerts-dir configured on server)\"},\"worktree\":{\"type\":\"string\",\"description\":\"Optional worktree path filter\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional branch or lane name filter\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
-    let claim_tool = "{\"name\":\"bdiff_claim_check\",\"description\":\"File claims include dirty worktrees and unmerged tips from the last 14 days. Checks whether another active lane has a breaking signature/flag/schema change affecting the claimed files or their imports, or already has a text conflict/edit on those files. Secret-fenced and honors BDIFF_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\",\"description\":\"Include older tips\"},\"verbose\":{\"type\":\"boolean\",\"description\":\"Show every warning\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Claimed file paths (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory from bdiff-live watch (optional if server default is set)\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional claiming branch or lane name (excluded from self-alerts)\"},\"repo\":{\"type\":\"string\",\"description\":\"Optional target repo path (used to check claimed file imports or fallback scan)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref for fallback scan (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"json\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}},\"required\":[\"files\"]}}"
-    let train_tool = "{\"name\":\"bdiff_train_order\",\"description\":\"Merge-train ordering & preflight advisor. Emits bmerge plan --bdiff-json-compatible JSON with worktrees, directed producer->consumer ordering_hints, pre_flight_text_conflicts, safe_batch_candidates, and cycle-safe recommended_order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target git repository (read-only; optional if alerts_dir is populated)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"branches\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional candidate branches to order (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"Optional live alerts directory cache\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
+    let scan_tool = "{\"name\":\"bdiff_scan\",\"description\":\"Strictly read-only multi-worktree collision scan detecting 3-way text conflicts, function signature/arity breaks, CLI flag/export removals, schema/JSON/SQL breaks, and shared manifest contentions. Strictly secret-fenced.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Target repository (default server working folder)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
+    let alerts_tool = "{\"name\":\"bdiff_alerts\",\"description\":\"Read watcher alerts. All worktrees share the default directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"default\":\".\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory (defaults to the watcher directory)\"},\"worktree\":{\"type\":\"string\",\"description\":\"Optional worktree path filter\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional branch or lane name filter\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
+    let claim_tool = "{\"name\":\"bdiff_claim_check\",\"description\":\"Supply files, paths or path. Overlaps show peer state, directory and available ranges. File claims include dirty worktrees and unmerged tips from the last 14 days. Checks whether another active lane has a breaking signature/flag/schema change affecting the claimed files or their imports, or already has a text conflict/edit on those files. Secret-fenced and honors BDIFF_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\",\"description\":\"Include older tips\"},\"verbose\":{\"type\":\"boolean\",\"description\":\"Show every warning\"},\"paths\":{\"type\":[\"array\",\"string\"],\"items\":{\"type\":\"string\"}},\"path\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Claimed file paths (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"External alerts directory from bdiff-live watch (defaults to the common Git directory hash)\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional claiming branch or lane name (excluded from self-alerts)\"},\"repo\":{\"type\":\"string\",\"description\":\"Target repository (default server working folder)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref for fallback scan (default main)\",\"default\":\"main\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"json\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}},\"anyOf\":[{\"required\":[\"files\"]},{\"required\":[\"file\"]},{\"required\":[\"paths\"]},{\"required\":[\"path\"]}]}}"
+    let train_tool = "{\"name\":\"bdiff_train_order\",\"description\":\"Merge-train ordering & preflight advisor. Emits bmerge plan --bdiff-json-compatible JSON with worktrees, directed producer->consumer ordering_hints, pre_flight_text_conflicts, safe_batch_candidates, and cycle-safe recommended_order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Target repository (default server working folder)\"},\"base\":{\"type\":\"string\",\"description\":\"Base git ref (default main)\",\"default\":\"main\"},\"branches\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional candidate branches to order (array or comma-separated)\"},\"alerts_dir\":{\"type\":\"string\",\"description\":\"Optional live alerts directory cache\"},\"format\":{\"type\":\"string\",\"enum\":[\"json\",\"text\"],\"description\":\"Output format (default json)\",\"default\":\"json\"}}}}"
     "{\"tools\":[$scan_tool,$alerts_tool,$claim_tool,$train_tool]}"
 }
 
@@ -133,14 +133,12 @@ priv fn handle_mcp_tool_call(
         )
     }
 
+    let repo = val_opt_str(args_val, "repo")
+    if repo.is_empty() { repo = "." }
+    if mcp_has_secret_path(repo) {
+        return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+    }
     if tool_name == "bdiff_scan" {
-        let repo = val_opt_str(args_val, "repo")
-        if repo.is_empty() {
-            return mcp_response_ok(id_json, mcp_tool_result_json("error: missing required argument 'repo'", true))
-        }
-        if mcp_has_secret_path(repo) {
-            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
-        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }
@@ -153,7 +151,7 @@ priv fn handle_mcp_tool_call(
             } else {
                 std.json.encode(report)
             }
-            mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+            mcp_response_ok(id_json, mcp_tool_result_json(out, !report.error.is_empty()))
         } catch {
             ScanError.InvalidRepo { path, reason } => {
                 let safe_p = mcp_redact_if_secret(path)
@@ -169,18 +167,16 @@ priv fn handle_mcp_tool_call(
         }
     }
 
+    let eff_dir = val_opt_str(args_val, "alerts_dir")
+    if eff_dir.is_empty() { eff_dir = default_alerts_dir.clone() }
+    if eff_dir.is_empty() { eff_dir = default_alerts_dir_for_repo(repo) }
+    if mcp_has_secret_path(eff_dir) {
+        return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
+    }
     if tool_name == "bdiff_alerts" {
-        let arg_dir = val_opt_str(args_val, "alerts_dir")
-        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
-        if eff_dir.is_empty() {
-            return mcp_response_ok(
-                id_json,
-                mcp_tool_result_json("error: missing 'alerts_dir' (pass argument or start server with --alerts-dir)", true),
-            )
-        }
         let wt = val_opt_str(args_val, "worktree")
         let br = val_opt_str(args_val, "branch")
-        if mcp_has_secret_path(eff_dir) || mcp_has_secret_path(wt) || mcp_has_secret_path(br) {
+        if mcp_has_secret_path(wt) || mcp_has_secret_path(br) {
             return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
         }
         let fmt = val_opt_str(args_val, "format")
@@ -208,18 +204,18 @@ priv fn handle_mcp_tool_call(
     }
 
     if tool_name == "bdiff_claim_check" {
-        let files = val_str_list(args_val, "files")
-        let single_file = val_opt_str(args_val, "file").trim()
-        if !single_file.is_empty() {
-            files.push(move single_file)
+        let files = Vec.new<str>()
+        for key in ["files", "file", "paths", "path"] {
+            for item in val_str_list(args_val, key) {
+                for part in item.split(",") {
+                    if !part.trim().is_empty() { files.push(part.trim()) }
+                }
+            }
         }
-        let arg_dir = val_opt_str(args_val, "alerts_dir")
-        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
+        if files.is_empty() {
+            return mcp_response_ok(id_json, mcp_tool_result_json("error: provide files, paths or path", true))
+        }
         let branch = val_opt_str(args_val, "branch")
-        let repo = val_opt_str(args_val, "repo")
-        if mcp_has_secret_path(eff_dir) || mcp_has_secret_path(repo) {
-            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
-        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }
@@ -236,7 +232,7 @@ priv fn handle_mcp_tool_call(
             base_explicit,
             json_mode: fmt != "text",
         })
-        if !res.error.is_empty() {
+        if !res.error.is_empty() && res.matches.is_empty() {
             return mcp_response_ok(id_json, mcp_tool_result_json("error: ${res.error}", true))
         }
         let out = if fmt == "text" {
@@ -244,22 +240,11 @@ priv fn handle_mcp_tool_call(
         } else {
             std.json.encode(res)
         }
-        return mcp_response_ok(id_json, mcp_tool_result_json(out, false))
+        if !res.error.is_empty() && fmt == "text" { out.push("error: ${res.error}\n") }
+        return mcp_response_ok(id_json, mcp_tool_result_json(out, !res.error.is_empty()))
     }
 
     if tool_name == "bdiff_train_order" {
-        let repo = val_opt_str(args_val, "repo")
-        let arg_dir = val_opt_str(args_val, "alerts_dir")
-        let eff_dir = if !arg_dir.is_empty() { move arg_dir } else { default_alerts_dir.clone() }
-        if repo.is_empty() && eff_dir.is_empty() {
-            return mcp_response_ok(
-                id_json,
-                mcp_tool_result_json("error: provide 'repo' or 'alerts_dir'", true),
-            )
-        }
-        if mcp_has_secret_path(repo) || mcp_has_secret_path(eff_dir) {
-            return mcp_response_ok(id_json, mcp_tool_result_json("error: blocked secret-fenced path", true))
-        }
         let raw_base = val_opt_str(args_val, "base")
         let base_explicit = !raw_base.is_empty()
         let base_ref = if base_explicit { move raw_base } else { "main" }

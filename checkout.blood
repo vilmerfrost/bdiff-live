@@ -1,0 +1,103 @@
+namespace bdiff_live
+
+// Resolve both Git layouts without spawning Git. HEAD is private to the
+// checkout. Branch refs and the worktree registry live in the common dir.
+priv struct Checkout {
+    root: str,
+    dir: str,
+    common: str,
+    caller: str,
+}
+
+priv fn resolve_at(folder: str, raw: str) -> str needs { std.sys.Fs } {
+    let path = if raw.starts_with("/") { raw.clone() } else { std.path.join(folder, raw) }
+    std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn checkout(path: str) -> Checkout needs { std.sys.Fs } {
+    let caller = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+    let root = caller.clone()
+    while !root.is_empty() {
+        let marker = std.path.join(root, ".git")
+        if (try std.sys.Fs.lstat(marker)) is .Ok(st) {
+            let dir = marker.clone()
+            let common = marker.clone()
+            if st.kind is .File {
+                let ptr = (read_disk_text_safe_bounded(marker, 8192) ?? "").trim()
+                if ptr.starts_with("gitdir: ") {
+                    dir = resolve_at(root, ptr[8..ptr.len()].trim())
+                    let rel = (read_disk_text_safe_bounded(std.path.join(dir, "commondir"), 8192) ?? "").trim()
+                    common = if rel.is_empty() { dir.clone() } else { resolve_at(dir, rel) }
+                }
+            }
+            return Checkout { root: move root, dir: move dir, common: move common, caller: move caller }
+        }
+        let parent = std.path.parent(root) ?? ""
+        if parent == root { break }
+        root = move parent
+    }
+    Checkout { root: caller.clone(), dir: "", common: "", caller: move caller }
+}
+
+priv fn claim_branch_for(ctx: Checkout, branch: str) -> str needs { std.sys.Fs } {
+    if !branch.is_empty() || ctx.dir == ctx.common { return branch.clone() }
+    let head = (read_disk_text_safe_bounded(std.path.join(ctx.dir, "HEAD"), 1024) ?? "").trim()
+    if is_secret_fenced_path(head) { return "" }
+    if head.starts_with("ref: refs/heads/") { return head[16..head.len()].clone() }
+    if head.len() >= 7 { return "${path_basename(ctx.root)}@${head[0..7]}" }
+    ""
+}
+
+priv fn normalize_claimed_rel(raw: str, ctx: Checkout) -> str needs { std.sys.Fs } {
+    let path = std.path.normalize(raw)
+    if path.starts_with("/") {
+        let parent = std.path.parent(path) ?? "/"
+        let owner = checkout(parent)
+        if !ctx.common.is_empty() && owner.common == ctx.common {
+            return std.path.relative(owner.root, std.path.join(owner.caller, path_basename(path)))
+        }
+    } else if ctx.caller != ctx.root {
+        let local = std.path.join(ctx.caller, path)
+        if !is_secret_fenced_path(local) && !(std.sys.Fs.exists(std.path.join(ctx.root, path)) ?? false)
+            && (std.sys.Fs.exists(local) ?? false) {
+            return std.path.relative(ctx.root, local)
+        }
+    }
+    path
+}
+
+priv fn local_tip(ctx: Checkout, name: str) -> str needs { std.sys.Fs } {
+    if ctx.common.is_empty() { return "" }
+    let branch = strip_branch_prefix(name)
+    if name == "HEAD" {
+        let head = (read_disk_text_safe_bounded(std.path.join(ctx.dir, "HEAD"), 1024) ?? "").trim()
+        if !head.starts_with("ref: refs/heads/") { return head }
+        branch = head[16..head.len()].clone()
+    }
+    if branch.is_empty() || branch.starts_with("/") || branch.contains("..") || is_secret_fenced_path(branch) { return "" }
+    let key = "refs/heads/$branch"
+    let loose = std.path.join(ctx.common, key)
+    if (std.sys.Fs.exists(loose) ?? true) { return (read_disk_text_safe_bounded(loose, 128) ?? "").trim() }
+    let packed = std.sys.Fs.read_text(std.path.join(ctx.common, "packed-refs")) ?? ""
+    for line in packed.lines() {
+        if line.ends_with(" $key") { return line[0..(line.len() - key.len() - 1)].clone() }
+    }
+    ""
+}
+
+priv fn registry_mtime(common: str) -> i64 needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(std.path.join(common, "worktrees")) {
+        .Ok(st) => st.modified.ns,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !summary.complete || summary.version != version() || ctx.common.is_empty()
+        || summary.common != ctx.common || summary.registry_ns != registry_mtime(ctx.common)
+        || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha { return false }
+    let stamp = std.sys.Fs.read_text(std.path.join(dir, "heartbeat")) ?? ""
+    let ms = std.num.parse_u64(stamp) ?? 0u64
+    let now = now_wall_ms()
+    ms >= summary.updated_at_ms && ms <= now && now - ms <= 5000
+}

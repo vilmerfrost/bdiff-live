@@ -1,8 +1,14 @@
 # bdiff-live Status
 
-- **Version:** `1.5.2`
+- **Version:** `1.5.3`
 - **Toolchain:** Blood `0.0.26`
-- **Status** — The `13/13` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims across 64 peers.
+- **Status** — The `17/17` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures and agent diagnostics.
+
+### Changes in 1.5.3
+
+- Resolve linked checkouts, subfolders and packed refs without a Git process. All readers share the common Git directory hash. Claims and train ordering reject stale or incomplete snapshots. The daemon checks worktree registry changes and renews a five-second heartbeat.
+- Use global budgets for version loading and large scans. Report unchecked lanes and binary paths. Keep dirty merged worktrees in the one-day window. Let Git enumerate nested untracked files. Preserve partial results with an explicit error on an unreadable peer.
+- Store shared content once and prune old revisions on saves. Log alert lists only on change. Local overlap messages include state, hunk ranges and peer folder. JSON is compact. MCP accepts file aliases and defaults to the current directory.
 
 ## Milestones
 
@@ -33,7 +39,7 @@
   - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 20 unit, real multi-worktree git integration, and Round 1–2 adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, strict read-only verification, and all 8 torture suites.
 
-## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `13/13 PASS`
+## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `17/17 PASS`
 
 | Suite | Result | Verified Invariants |
 |---|---|---|
@@ -50,9 +56,13 @@
 | `torture_11_sql_ddl_forms` | PASS | Two lanes collide through `CREATE UNLOGGED TABLE`, `CREATE TEMPORARY TABLE IF NOT EXISTS`, a `DROP TABLE` list and DDL behind `'C:\'`. |
 | `torture_12_landed_claims` | PASS | Live and cached claims skip landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. |
 | `torture_13_claim_scale` | PASS | 64 peers, 31 historical skips, 25 active warnings, 20 shown by default, 56 with both overrides. Unrelated paths stay out of analysis. The check measures live latency and suite RSS. |
+| `torture_14_peer_versions` | PASS | 120 lanes, late required argument and caller, text conflicts, bounded comparisons and packed refs. |
+| `torture_15_watch_freshness` | PASS | New worktree, expired cache, merge order, oversized file, linked caller, shared blobs and event volume. |
+| `torture_16_peer_discovery` | PASS | Dirty merged peers, 40 nested files, binary overlap, pruned and corrupt peers, MCP aliases and compact JSON. |
+| `torture_17_agent_cli` | PASS | Shared default, unknown lane, symlinked absolute path, committed ranges and exit 2 diagnostics. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
-- **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree -r --no-commit-id` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.
+- **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree --stdin -r --no-renames -z` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.
 - **Chunked pipe-deadlock-free `cat-file --batch-check` + `--batch` (`worktrees.blood`):** Cap per-invocation stdin strictly below OS pipe buffers (`32 KB` << `64 KB`) so thousands of blob specs can never deadlock `write_all`, size-check before fetching (`>256 KB` skipped with zero payload read), and stream directly into `blobs` without double-copying.
 - **O(1) lockfile / generated / oversized skip (`worktrees.blood`, `contracts.blood`, `collide.blood`, `main.blood`):** Skip lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `Cargo.lock`, `poetry.lock`, `Gemfile.lock`, `composer.lock`, `package.lock`, `go.sum`, etc.), `*.min.js`/`*.min.css`/`*.map`, and files `>256 KB` from expensive 3-way line-diffing by default, emitting linear `O(W)` `LOCKFILE_CONTENTION` / `FILE_OVERLAP` alerts with zero disk/blob reads; add `--max-file-kb N` and `--include-lockfiles` opt-in CLI flags.
 - **Triangular Myers trace + O(V) precomputed variant hunks + bounded pairwise `merge3` (`merge3.blood`, `collide.blood`):** Store only `2d+1` active diagonals per step (8x–93x less Myers RAM), group owners by content variant so Myers runs once per distinct variant (`O(V)`) instead of `O(W^2)`, and bound pairwise `merge3` per file & total cleanly.
@@ -62,7 +72,7 @@
 - **`lstat` + `O_NOFOLLOW` hostile-file guard (`worktrees.blood`, `watch.blood`):** Check `lstat` kind and byte length before opening/allocating; read with `read_regular_bounded_nofollow`; full-buffer NUL check; never insert ghost `current_content: None` entries for binary/oversized/invalid-UTF-8/symlink files; prune cached descendants on directory deletion/rename.
 - **Python required keyword-only parameter tracking (`contracts.blood`, `collide.blood`):** Track `req_kwonly` params after `*` / `*args` and extract call-site `passed_kwargs` / `**kwargs` spreads so `def f(x, y=1, *, req)` catches `f(1, 2)` and `f(1, opt=2)` while `def g(x, *, opt=1)` keeps `0` false positives.
 - **TypeScript template literals & multi-line SQL (`contracts.blood`, `collide.blood`):** Index `.field` references inside TS backtick template interpolations (`` `${obj.field}` ``); support multi-line, multi-clause, schema-qualified `ALTER TABLE [ONLY] [IF EXISTS] [schema.]tbl DROP COLUMN ...` and multi-line embedded SQL queries.
-- **Deterministic `train-order` & hardened O(N) MCP server (`train_order.blood`, `mcp.blood`, `claim.blood`):** Lexicographically sort implicit candidate branches for identical `live_scan` vs `alerts_dir` output; redact/block secret-fenced paths across ALL 4 MCP tools & error messages; cursor-based `O(N)` framing buffer with `4 MB` `Content-Length` cap; thread-safe `run_claim_check_cached_fs` fast path skipping `Fs.resolve` for relative paths.
+- **Deterministic `train-order` & hardened O(N) MCP server (`train_order.blood`, `mcp.blood`, `claim.blood`):** Lexicographically sort implicit candidate branches for identical `live_scan` vs `alerts_dir` output; redact/block secret-fenced paths across ALL 4 MCP tools & error messages; cursor-based `O(N)` framing buffer with `4 MB` `Content-Length` cap; thread-safe `run_claim_check_cached_fs` fast path with canonical checkout roots and packed local refs.
 
 ## Anonymized Benchmarks (macOS, release build)
 

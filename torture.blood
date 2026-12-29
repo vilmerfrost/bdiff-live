@@ -545,6 +545,7 @@ pub fn run_torture_high_churn_watch_and_concurrent_readers() -> TortureCaseResul
             let r2_task = fork {
                 let n: u64 = 0u64
                 while !done_flag.load(std.sync.Ordering.Acquire) || n < 120u64 {
+                    let writer_finished = done_flag.load(std.sync.Ordering.Acquire)
                     let target_f = if (n % 2u64) == 0u64 { "svc.py" } else { "aux.py" }
                     let cr_opt = run_claim_check_cached_fs(ClaimCheckOptions {
                         alerts_dir: alerts_dir_r2.clone(),
@@ -573,6 +574,9 @@ pub fn run_torture_high_churn_watch_and_concurrent_readers() -> TortureCaseResul
                             }
                         },
                         .None => {
+                            // A mixed generation must fall back while the writer publishes.
+                            // Count successful reads only and require a stable final snapshot.
+                            if !writer_finished { continue }
                             let _e = corrupt_reads.fetch_add(1u64, std.sync.Ordering.Relaxed)
                         },
                     }
@@ -696,7 +700,7 @@ pub fn run_torture_high_churn_watch_and_concurrent_readers() -> TortureCaseResul
             base_explicit: true,
             json_mode: true,
         })
-        if !final_claim.matches.is_empty() {
+        if final_claim.source != "alerts_cache" || !final_claim.matches.is_empty() {
             any_ghost = true
         }
 
@@ -1526,6 +1530,10 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c11 = torture_sql_ddl_forms()
     let c12 = torture_landed_claims()
     let c13 = torture_claim_scale()
+    let c14 = torture_peer_versions()
+    let c15 = torture_watch_freshness()
+    let c16 = torture_peer_discovery()
+    let c17 = torture_agent_cli()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1539,18 +1547,22 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c11.passed
         && c12.passed
         && c13.passed
+        && c14.passed
+        && c15.passed
+        && c16.passed
+        && c17.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13, move c14, move c15, move c16, move c17],
     }
 }
 
 pub fn run_torture_cli(json_mode: bool) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let report = run_all_torture_checks()
     if json_mode {
-        let body = std.json.encode_pretty(report)
+        let body = std.json.encode(report)
         let _r = try std.sys.Stdio.write_out("$body\n")
     } else {
         let out = std.bytes.Bytes.with_capacity(1024u64)

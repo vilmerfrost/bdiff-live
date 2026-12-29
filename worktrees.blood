@@ -6,7 +6,7 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 262144
 pub const GIT_BATCH_WIDTH: u64 = 32
 pub const CAT_FILE_STDIN_BUDGET_BYTES: u64 = 32768
 pub const CAT_FILE_MAX_SPECS_PER_CHUNK: u64 = 750
-pub const MAX_BLOB_VARIANTS_PER_PATH: u64 = 8
+priv const MAX_SCAN_BLOBS: u64 = 1500
 
 @derive(Copy, Eq, Show)
 pub enum FileChangeKind {
@@ -21,6 +21,7 @@ pub enum FileSkipKind {
     Lockfile,
     Generated,
     Oversized,
+    Binary,
 }
 
 pub struct ScanOptions {
@@ -29,6 +30,7 @@ pub struct ScanOptions {
     // Implicit claims also exclude commits already in the claimant's checkout.
     pub claim_target: str = "",
     pub remote_paths: Vec<str> = [],
+    pub watch_snapshot: bool = false,
     pub max_file_bytes: u64,
     pub include_lockfiles: bool,
     pub max_merge3_pairs_per_file: u64,
@@ -43,7 +45,7 @@ pub fn default_scan_options() -> ScanOptions {
     ScanOptions {
         max_file_bytes: MAX_TEXT_FILE_BYTES,
         include_lockfiles: false,
-        max_merge3_pairs_per_file: 32u64,
+        max_merge3_pairs_per_file: 512u64,
         max_total_merge3_pairs: 2048u64,
         active_only: false,
         include_stale: false,
@@ -58,6 +60,7 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
         brs.push(b.clone())
     }
     ScanOptions {
+        watch_snapshot: opts.watch_snapshot,
         claim_target: opts.claim_target.clone(),
         claim_paths: opts.claim_paths.clone(),
         claim_branch: opts.claim_branch.clone(),
@@ -107,6 +110,7 @@ pub struct KnownWorktree {
 }
 
 pub struct DiscoveryResult {
+    pub error: str = "",
     pub remote: Vec<ActiveLane> = [],
     pub repo_path: str,
     pub base_ref: str,
@@ -593,37 +597,6 @@ priv fn parse_diff_name_status(stdout: str) -> Vec<(str, FileChangeKind)> {
     out
 }
 
-priv fn expand_untracked_dirs(wt_path: str, stdout: str, mut entries: Vec<DirtyEntry>) needs { std.sys.Fs } {
-    for raw_line in stdout.split("\0") {
-        if raw_line.len() < 4 {
-            continue
-        }
-        let x = raw_line.byte(0)
-        let y = raw_line.byte(1)
-        if x == 63u8 && y == 63u8 {
-            let rest = raw_line[3..raw_line.len()].clone()
-            if rest.ends_with("/") {
-                let rel_dir = rest[0..(rest.len() - 1)].clone()
-                let abs_dir = std.path.join(wt_path, rel_dir)
-                if (try std.sys.Fs.list(abs_dir)) is .Ok(dir_entries) {
-                    let limit = std.num.min(dir_entries.len(), 32u64)
-                    for i in 0..limit {
-                        let name = dir_entries[i].name.clone()
-                        if !name.starts_with(".") && (dir_entries[i].kind is .File) {
-                            let child_rel = "$rel_dir/$name"
-                            entries.push(DirtyEntry {
-                                path: move child_rel,
-                                kind: FileChangeKind.Added,
-                                is_untracked: true,
-                            })
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 priv fn resolve_base_ref(
     repo_path: str,
     requested_base: str,
@@ -678,7 +651,7 @@ priv fn parse_u64_ascii(bytes: [u8], start: u64, end: u64) -> Option<u64> {
 }
 
 // Chunked, pipe-deadlock-free `git cat-file --batch-check=%(objecttype) %(objectsize)`.
-// Each chunk's stdin is strictly <= 16 KB (well under 64 KB OS pipe buffer), so write_all never blocks.
+// Each chunk's stdin is strictly <= 32 KB (well under 64 KB OS pipe buffer), so write_all never blocks.
 pub fn fetch_git_blob_sizes_batch(
     repo_path: str,
     raw_specs: Vec<str>,
@@ -1090,6 +1063,7 @@ pub fn discover_worktrees_with_options(
         git_cmd(repo_path, ["worktree", "list", "--porcelain"]),
         git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix)", "refs/heads"]),
+        git_cmd(repo_path, ["for-each-ref", "--contains=$requested_base", "--format=%(objectname)", "refs/heads"]),
     ]
     if !opts.claim_target.is_empty() && opts.claim_target != requested_base {
         wave1_cmds.push(git_cmd(repo_path, ["for-each-ref", "--merged=${opts.claim_target}", "--format=%(objectname)", "refs/heads"]))
@@ -1143,8 +1117,12 @@ pub fn discover_worktrees_with_options(
 
     // A proposed branch may not exist yet. In that case only the base applies.
     // A landed peer still goes through status and diffs dirty files against its own tip.
-    if wave1_outs.len() > 4 && exit_is_ok(wave1_outs[4].status) {
-        for line in wave1_outs[4].stdout.lines() {
+    let contains_base = Set.new<str>()
+    if base_ref == requested_base && exit_is_ok(wave1_outs[4].status) {
+        for line in wave1_outs[4].stdout.lines() { contains_base.insert(line.trim()) }
+    }
+    if wave1_outs.len() > 5 && exit_is_ok(wave1_outs[5].status) {
+        for line in wave1_outs[5].stdout.lines() {
             let sha = line.trim()
             if !sha.is_empty() { merged_shas.insert(move sha) }
         }
@@ -1174,6 +1152,7 @@ pub fn discover_worktrees_with_options(
         0i64
     }
 
+    let idle_merged = Set.new<str>()
     for wt in move raw_wts {
         if wt.is_bare || wt.is_prunable || !(std.sys.Fs.exists(wt.path) ?? false) {
             prunable_skipped = prunable_skipped + 1u64
@@ -1195,8 +1174,7 @@ pub fn discover_worktrees_with_options(
                 continue
             }
             if skip_idle_merged && last_act > 0i64 && now_secs > last_act && (now_secs - last_act) > 86400i64 {
-                stale_skipped = stale_skipped + 1u64
-                continue
+                idle_merged.insert(wt.path.clone())
             }
         }
         candidates.push(move wt)
@@ -1246,6 +1224,7 @@ pub fn discover_worktrees_with_options(
     for wt in candidates {
         if !wt.head_sha.is_empty()
             && !merged_shas.contains(wt.head_sha)
+            && !contains_base.contains(wt.head_sha)
             && !seen_heads.contains(wt.head_sha)
         {
             seen_heads.insert(wt.head_sha.clone())
@@ -1255,6 +1234,7 @@ pub fn discover_worktrees_with_options(
 
     // Wave 2: parallel `git status` (launched first so slow worktrees start immediately)
     // + `git merge-base` for unique unmerged heads.
+    let probe_error = ""
     let clean_skipped: u64 = 0
     let all_worktrees: Vec<KnownWorktree> = Vec.with_capacity(candidates.len())
     let active_indices: Vec<u64> = []
@@ -1267,17 +1247,15 @@ pub fn discover_worktrees_with_options(
         let n_heads = unique_heads.len()
         let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(n_cands + n_heads)
         for wt in candidates {
-            let args: Vec<str> = ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all"]
-            if scope.paths.is_empty() {
-                args.push("--untracked-files=normal")
-            } else {
-                args.push("--untracked-files=all")
+            // Use a stable working directory even if the peer is removed before spawn.
+            let args: Vec<str> = ["-C", wt.path.clone(), "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all"]
+            if !scope.paths.is_empty() {
                 // For an old tip even an unrelated dirty path proves the peer is active.
                 if opts.include_stale || !historical_tip(commit_dates.lookup(wt.head_sha) ?? 0i64, now_secs) {
                     append_claim_paths(mut args, scope)
                 }
             }
-            wave2_cmds.push(git_cmd(wt.path, args))
+            wave2_cmds.push(git_cmd(repo_path, args))
         }
         for h in unique_heads {
             wave2_cmds.push(git_cmd(repo_path, ["merge-base", base_sha.clone(), h.clone()]))
@@ -1291,6 +1269,7 @@ pub fn discover_worktrees_with_options(
 
         let merge_bases: Map<str, str> = Map.new()
         merge_bases.insert(base_sha.clone(), base_sha.clone())
+        for head in contains_base.items_view() { merge_bases.insert(head.clone(), base_sha.clone()) }
         for i in 0..n_heads {
             if exit_is_ok(wave2_outs[n_cands + i].status) {
                 let mb = wave2_outs[n_cands + i].stdout.trim()
@@ -1328,9 +1307,21 @@ pub fn discover_worktrees_with_options(
             })
 
             if !exit_is_ok(wave2_outs[i].status) {
-                fail ScanError.GitFailed { message: "cannot check worktree status for ${candidates[i].path}" }
+                let peer = candidates[i].path
+                if !(std.sys.Fs.exists(std.path.join(peer, ".git")) ?? true) {
+                    prunable_skipped = prunable_skipped + 1
+                } else {
+                    if !probe_error.is_empty() { probe_error.push(", ") }
+                    let name = if is_secret_fenced_path(peer) { "<redacted>" } else { peer.clone() }
+                    probe_error.push("cannot check worktree status for $name")
+                }
+                continue
             }
             let status_out = wave2_outs[i].stdout
+            if status_out.is_empty() && idle_merged.contains(candidates[i].path) {
+                stale_skipped = stale_skipped + 1
+                continue
+            }
             if !scope.paths.is_empty() && !opts.include_stale && status_out.is_empty()
                 && historical_tip(tip_secs, now_secs)
                 && !is_same_lane(all_worktrees[i].lane_name, candidates[i].branch, opts.claim_branch) {
@@ -1341,7 +1332,6 @@ pub fn discover_worktrees_with_options(
             if !scope.paths.is_empty() && !wt_head.is_empty() && !merged_shas.contains(wt_head) && !merge_bases.contains(wt_head) {
                 fail ScanError.GitFailed { message: "cannot resolve merge base for $wt_head" }
             }
-            if scope.paths.is_empty() { expand_untracked_dirs(candidates[i].path, status_out, mut dirty) }
 
             if !is_ahead && dirty.is_empty() {
                 clean_skipped = clean_skipped + 1u64
@@ -1355,6 +1345,7 @@ pub fn discover_worktrees_with_options(
     }
 
     let disc = DiscoveryResult {
+        error: move probe_error,
         repo_path: repo_path.clone(),
         base_ref: move base_ref,
         base_sha: move base_sha,
@@ -1399,34 +1390,7 @@ priv fn gather_changed_files(
                 }
             }
         }
-        // Drop this batch's raw Git output before starting the next one.
-        let start = 0u64
-        while start < unique_dt_pairs.len() {
-            let end = std.num.min(start + GIT_BATCH_WIDTH, unique_dt_pairs.len())
-            let dt_cmds: Vec<std.sys.Command> = Vec.with_capacity(end - start)
-            for idx in start..end {
-                let p = unique_dt_pairs[idx]
-                let args: Vec<str> = ["diff-tree", "-r", "--no-commit-id", "--no-renames", "-z"]
-                args.push(p.0.clone())
-                args.push(p.1.clone())
-                append_claim_paths(mut args, scope)
-                dt_cmds.push(git_cmd(repo_path, args))
-            }
-            let dt_outs = try {
-                std.sys.run_batch(dt_cmds, GIT_BATCH_WIDTH)?
-            } catch {
-                e => fail ScanError.GitFailed { message: "batch git diff-tree failed: $e" }
-            }
-            for di in 0..dt_outs.len() {
-                if exit_is_ok(dt_outs[di].status) {
-                    let parsed = parse_diff_tree_raw(dt_outs[di].stdout, scope)
-                    dt_by_head.insert(unique_dt_pairs[start + di].1.clone(), move parsed)
-                } else if !scope.paths.is_empty() {
-                    fail ScanError.GitFailed { message: "cannot list changed paths for ${unique_dt_pairs[start + di].1}" }
-                }
-            }
-            start = end
-        }
+        diff_heads(repo_path, unique_dt_pairs, scope, mut dt_by_head)?
     }
 
     // Assemble changed files per active worktree WITHOUT reading committed files from disk!
@@ -1489,10 +1453,9 @@ priv fn gather_changed_files(
                         secret_files_skipped = secret_files_skipped + 1u64
                         continue
                     }
-                    if pcls == 2u8 {
-                        continue
-                    }
-                    let skip_kind = if pcls == 3u8 {
+                    let skip_kind = if pcls == 2u8 {
+                        FileSkipKind.Binary
+                    } else if pcls == 3u8 {
                         lockfiles_skipped = lockfiles_skipped + 1u64
                         FileSkipKind.Lockfile
                     } else if pcls == 4u8 {
@@ -1535,10 +1498,6 @@ priv fn gather_changed_files(
                 secret_files_skipped = secret_files_skipped + 1u64
                 continue
             }
-            if is_likely_binary_path(fpath) {
-                continue
-            }
-
             let eff_kind = d.kind
             let b_sha = ""
             if dt_map.get_view(fpath) is .Some(dt_e) {
@@ -1592,7 +1551,8 @@ priv fn gather_changed_files(
                 continue
             }
 
-            if is_generated_or_minified_path(fpath) {
+            let binary = is_likely_binary_path(fpath)
+            if binary || is_generated_or_minified_path(fpath) {
                 if !(eff_kind is .Deleted) {
                     match try std.sys.Fs.lstat(abs_p) {
                         .Ok(st) => {
@@ -1603,14 +1563,14 @@ priv fn gather_changed_files(
                         .Err(_) => continue,
                     }
                 }
-                oversized_files_skipped = oversized_files_skipped + 1u64
-                let cur_sha = if eff_kind is .Deleted { "" } else { "dirty-gen:$ai:$fpath" }
+                if !binary { oversized_files_skipped = oversized_files_skipped + 1u64 }
+                let cur_sha = if eff_kind is .Deleted { "" } else { "dirty-asset:$ai:$fpath" }
                 path_multi_variant.insert(fpath.clone())
                 files.push(ChangedFile {
                     path: move fpath,
                     kind: eff_kind,
                     is_dirty: true,
-                    skip_kind: FileSkipKind.Generated,
+                    skip_kind: if binary { FileSkipKind.Binary } else { FileSkipKind.Generated },
                     base_sha: move b_sha,
                     current_sha: move cur_sha,
                     base_content: .None,
@@ -1642,7 +1602,10 @@ priv fn gather_changed_files(
                             }
                             cur_sha = move hkey
                         },
-                        .None => continue,
+                        .None => {
+                            skip_kind = FileSkipKind.Binary
+                            cur_sha = "dirty-binary:$ai:$fpath"
+                        },
                     }
                 }
             }
@@ -1689,7 +1652,7 @@ priv fn gather_changed_files(
         }
     }
 
-    // Wave 4: Size-check & fetch ONLY deduplicated needed git blobs (bounded per path, zero pipe deadlock, zero extra map copy!)
+    // Wave 4 fetches distinct objects within the scan budget.
     // Free `dt_by_head` and `path_first_sha` BEFORE allocating blob strings!
     dt_by_head = Map.new()
     path_first_sha = Map.new()
@@ -1706,12 +1669,10 @@ priv fn load_changed_blobs(
     repo_path: str, opts: ScanOptions, path_multi_variant: Set<str>, mut path_contract_cache: Map<str, bool>,
     mut active_wts: Vec<WorktreeInfo>, mut blobs: Map<str, str>, mut oversized_files_skipped: u64,
 ) needs { std.sys.Process } {
-    let n_active_total = active_wts.len()
-    let huge_diverged = n_active_total > 32u64
+    let scoped = !opts.claim_paths.is_empty()
+    let load_all = scoped || opts.watch_snapshot
     let specs_to_check: Vec<str> = []
     let checked_set: Set<str> = Set.new()
-    let path_var_counts: Map<str, u64> = Map.new()
-    let path_seen_shas: Set<str> = Set.new()
     for wt in active_wts {
         for cf in wt.files {
             if !(cf.skip_kind is .None) {
@@ -1726,38 +1687,15 @@ priv fn load_changed_blobs(
                     b
                 },
             }
-            if !is_multi && !is_contract {
-                continue
-            }
-            // On massive diverged monorepos (>32 active worktrees), bound total blob fetch budget cleanly
-            // while keeping full precision on all dirty files and multi-variant conflicts!
-            if huge_diverged && !cf.is_dirty && !is_multi && checked_set.len() >= 1500u64 {
-                continue
-            }
-            // Cap distinct historical variants fetched per path (adaptive for >32 active worktree monorepos!)
-            if !cf.current_sha.is_empty() && !path_seen_shas.contains(cf.current_sha) {
-                let cnt = match path_var_counts.lookup(cf.path) {
-                    .Some(c) => c,
-                    .None => 0u64,
-                }
-                let cap = if huge_diverged {
-                    if is_contract { 3u64 } else { 2u64 }
-                } else {
-                    if is_contract { MAX_BLOB_VARIANTS_PER_PATH } else { 6u64 }
-                }
-                if cnt >= cap {
-                    continue
-                }
-                path_seen_shas.insert(cf.current_sha.clone())
-                path_var_counts.insert(cf.path.clone(), cnt + 1u64)
-            }
-            // For single-variant test/fixture files, we only need current_sha (for ref indexing), never base_sha!
-            let need_base = is_multi || !is_test_or_fixture_path(cf.path)
+            if !load_all && !is_multi && !is_contract { continue }
+            // Scoped claims have already filtered paths. Keep every relevant version.
+            if !scoped && checked_set.len() >= MAX_SCAN_BLOBS { continue }
+            let need_base = load_all || is_multi || !is_test_or_fixture_path(cf.path)
             if need_base && !cf.base_sha.is_empty() && !blobs.contains(cf.base_sha) && !checked_set.contains(cf.base_sha) {
                 checked_set.insert(cf.base_sha.clone())
                 specs_to_check.push(cf.base_sha.clone())
             }
-            if !cf.current_sha.is_empty() && !blobs.contains(cf.current_sha) && !checked_set.contains(cf.current_sha) {
+            if (scoped || checked_set.len() < MAX_SCAN_BLOBS) && !cf.current_sha.is_empty() && !blobs.contains(cf.current_sha) && !checked_set.contains(cf.current_sha) {
                 checked_set.insert(cf.current_sha.clone())
                 specs_to_check.push(cf.current_sha.clone())
             }
@@ -1783,59 +1721,19 @@ priv fn load_changed_blobs(
         fetch_git_blobs_specs_batch_into(repo_path, specs_to_fetch, opts.max_file_bytes, mut blobs)
     }
 
-    // Propagate oversized status & drop committed binary/invalid-UTF-8 blobs ONLY for worktrees that actually need rewriting!
-    if !oversized_specs.is_empty() || !specs_to_fetch.is_empty() {
-        let binary_or_bad_specs: Set<str> = Set.new()
-        for sp in specs_to_fetch {
-            if !blobs.contains(sp) {
-                binary_or_bad_specs.insert(sp.clone())
-            }
-        }
-        if !oversized_specs.is_empty() || !binary_or_bad_specs.is_empty() {
-            for wi in 0..active_wts.len() {
-                let needs_rewrite = for cf in active_wts[wi].files {
-                    if cf.skip_kind is .None {
-                        if oversized_specs.contains(cf.current_sha)
-                            || oversized_specs.contains(cf.base_sha)
-                            || (!(cf.kind is .Deleted) && binary_or_bad_specs.contains(cf.current_sha))
-                        {
-                            break true
-                        }
-                    }
-                } else {
-                    false
-                }
-                if !needs_rewrite {
-                    continue
-                }
-                let kept: Vec<ChangedFile> = Vec.with_capacity(active_wts[wi].files.len())
-                for cf in active_wts[wi].files {
-                    if cf.skip_kind is .None {
-                        if oversized_specs.contains(cf.current_sha) || oversized_specs.contains(cf.base_sha) {
-                            oversized_files_skipped = oversized_files_skipped + 1u64
-                            kept.push(ChangedFile {
-                                path: cf.path.clone(),
-                                kind: cf.kind,
-                                is_dirty: cf.is_dirty,
-                                skip_kind: FileSkipKind.Oversized,
-                                base_sha: cf.base_sha.clone(),
-                                current_sha: cf.current_sha.clone(),
-                                base_content: .None,
-                                current_content: .None,
-                            })
-                            continue
-                        }
-                        if !(cf.kind is .Deleted) && binary_or_bad_specs.contains(cf.current_sha) {
-                            continue
-                        }
-                    }
-                    kept.push(cf.clone())
-                }
-                active_wts[wi].files = move kept
+    // Retain unavailable and binary versions for path-only overlap reporting.
+    for wt in mut active_wts {
+        for cf in mut wt.files {
+            if !(cf.skip_kind is .None) { continue }
+            if oversized_specs.contains(cf.current_sha) || oversized_specs.contains(cf.base_sha) {
+                cf.skip_kind = FileSkipKind.Oversized
+                oversized_files_skipped = oversized_files_skipped + 1
+            } else if (checked_set.contains(cf.current_sha) && !blobs.contains(cf.current_sha))
+                || (checked_set.contains(cf.base_sha) && !blobs.contains(cf.base_sha)) {
+                cf.skip_kind = FileSkipKind.Binary
             }
         }
     }
-
 }
 
 pub fn discover_single_worktree_files(
@@ -1844,12 +1742,11 @@ pub fn discover_single_worktree_files(
     merge_base: str,
     is_ahead: bool,
 ) -> (Vec<ChangedFile>, u64) needs { std.sys.Process, std.sys.Fs } {
-    let status_cmd = git_cmd(wt_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"])
+    let status_cmd = git_cmd(wt_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
     let dirty: Vec<DirtyEntry> = []
     if (try std.sys.Process.run_status(status_cmd)) is .Ok(st_out) {
         if exit_is_ok(st_out.status) {
             dirty = parse_status_porcelain(st_out.stdout, ClaimScope {})
-            expand_untracked_dirs(wt_path, st_out.stdout, mut dirty)
         }
     }
 

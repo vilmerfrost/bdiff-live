@@ -1,0 +1,184 @@
+namespace bdiff_live
+
+// Release torture checks and their unit entry points.
+
+priv fn audit_claim(repo: str, dir: str, path: str) -> ClaimCheckOptions {
+    ClaimCheckOptions { repo_path: repo.clone(), alerts_dir: dir.clone(), files: [path.clone()],
+        branch: "", base_ref: "main", base_explicit: true, json_mode: true }
+}
+
+priv fn has_pair(alerts: Vec<CollisionAlert>, kind: str, path: str, lanes: (str, str)) -> bool {
+    let (a, b) = lanes
+    for alert in alerts {
+        if alert.kind == kind && alert.file_a == path &&
+            ((alert.lane_a == a && alert.lane_b == b) || (alert.lane_b == a && alert.lane_a == b)) { return true }
+    }
+    false
+}
+
+priv fn torture_peer_versions() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_versions_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "rates.ts"), "export function computeRate(x: number) { return x }\n")?
+        let client = "import { computeRate } from './rates'\nconst cost = computeRate(1)\n"
+        t_write(std.path.join(repo, "client.ts"), client)?
+        t_write(std.path.join(repo, "shared.txt"), "a\nb\nc\nd\ne\nf\ng\nh\ni\n")?
+        t_commit(repo, "base")?
+        for i in 0..120 {
+            let wt = tmp.join("lane$i")?
+            t_worktree(repo, wt, "lane$i")?
+            if i < 10 {
+                t_write(std.path.join(wt, "rates.ts"), "export function computeRate(x: number) { return x + $i }\n")?
+                if i < 5 {
+                    let edits = ["a", "c", "e", "e", "i"]
+                    t_write(std.path.join(wt, "shared.txt"), "a\nb\nc\nd\ne\nf\ng\nh\ni\n".replace(edits[i], "lane$i"))?
+                }
+                t_commit(wt, "body $i")?
+            } else if i >= 11 && i < 19 {
+                // A caller after six unrelated versions must still enter the reference index.
+                t_write(std.path.join(wt, "later.ts"), "const value = $i\n")?
+            } else if i == 19 {
+                t_write(std.path.join(wt, "later.ts"), client)?
+            } else if i == 10 {
+                t_write(std.path.join(wt, "client.ts"), "$client// consumer\n")?
+            } else {
+                t_write(std.path.join(wt, "note$i.txt"), "$i\n")?
+            }
+        }
+        let opts = audit_claim(repo, "", "client.ts")
+        opts.branch = "lane10"
+        let initial = run_claim_check(opts)
+        let no_phantoms = initial.error.is_empty() && initial.matches.is_empty()
+        let producer = tmp.join("lane9")?
+        t_write(std.path.join(producer, "rates.ts"), "export function computeRate(x: number, y: number) { return x + y }\n")?
+        t_commit(producer, "new argument")?
+        let scan = run_scan(repo, "main", true)?
+        let live = run_claim_check(opts)
+        let real_break = claim_has_lane(live, "lane9") && live.matches.len() == 1
+            && has_pair(scan.alerts, "SEMANTIC_BREAK", "rates.ts", ("lane9", "lane10"))
+            && has_pair(scan.alerts, "SEMANTIC_BREAK", "rates.ts", ("lane9", "lane19"))
+        let pair = has_pair(scan.alerts, "TEXT_CONFLICT", "shared.txt", ("lane2", "lane3"))
+        let _packed = t_git(repo, ["pack-refs", "--all", "--prune"])?
+        let (state, _cycle) = watch_state_init(repo, "main", true, dir)?
+        opts.alerts_dir = dir.clone()
+        opts.repo_path = tmp.join("lane10")?
+        let cached = run_claim_check(opts)
+        let packed = cached.source == "alerts_cache" && cached.matches.len() == 1 && claim_has_lane(cached, "lane9")
+            && (refresh_watch_base(mut state)?).is_none()
+        let lane = query_alerts(dir, "", "lane3")?
+        let visible = has_pair(lane.alerts, "TEXT_CONFLICT", "shared.txt", ("lane2", "lane3"))
+        let tight = default_scan_options()
+        tight.max_total_merge3_pairs = 0
+        let bounded = run_scan_with_options(repo, "main", true, tight)?
+        let named = Set.new<str>()
+        for hit in bounded.alerts {
+            if hit.kind == "FILE_OVERLAP" && hit.file_a == "shared.txt" {
+                named.insert(hit.lane_a.clone())
+                named.insert(hit.lane_b.clone())
+            }
+        }
+        let timings = Vec.new<u64>()
+        for _ in 0..9 {
+            let probe = run_claim_check(opts)
+            if probe.source != "alerts_cache" { packed = false }
+            timings.push(probe.elapsed_us)
+        }
+        detail = "120 lanes, bodies=$no_phantoms signature=$real_break conflict=$pair visible=$visible bounded=${named.len()}/5 packed=$packed median=${t_median_u64(mut timings)} us"
+        no_phantoms && real_break && pair && visible && packed && named.len() == 5
+    }
+    TortureCaseResult { id: "torture_14_peer_versions", name: "All variants and packed linked claims",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+priv fn torture_watch_freshness() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_fresh_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let dir = tmp.join("watch")?
+        let me = tmp.join("me")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "src/file.txt"), "a\nb\nc\nd\n")?
+        t_write(std.path.join(repo, "shared.txt"), "one\ntwo\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, me, "mine")?
+        t_write(std.path.join(me, "shared.txt"), "one\nmine\n")?
+        let (state, _initial) = watch_state_init(repo, "main", true, dir)?
+        let opts = audit_claim(me, dir, "shared.txt")
+        let own = run_claim_check(opts)
+        let inferred = own.branch == "mine" && own.matches.is_empty() && own.source == "alerts_cache"
+            && default_alerts_dir_for_repo(repo) == default_alerts_dir_for_repo(std.path.join(me, "src"))
+        t_worktree(repo, peer, "peer")?
+        t_write(std.path.join(peer, "shared.txt"), "one\npeer\n")?
+        t_write(std.path.join(peer, "src/file.txt"), "a\nx\ny\nd\n")?
+        let fresh = run_claim_check(opts)
+        let new_lane = fresh.source == "live_scan" && claim_has_lane(fresh, "peer")
+            && (refresh_watch_base(mut state)?).is_some() && state.worktrees.len() == 3
+        let absolute = audit_claim(repo, dir, std.path.join(me, "shared.txt"))
+        absolute.branch = "mine"
+        let conflict = run_claim_check(absolute)
+        let sub = audit_claim(std.path.join(me, "src"), dir, "file.txt")
+        let overlap = run_claim_check(sub)
+        let locations = conflict.matches.len() == 1 && conflict.matches[0].kind == "TEXT_CONFLICT"
+            && overlap.matches.len() == 1 && overlap.matches[0].other_line == 2
+            && overlap.matches[0].line.contains("uncommitted, lines 2-3, in ")
+            && overlap.matches[0].line.contains("peer") && overlap.files[0] == "src/file.txt"
+        let size = state.blobs.len()
+        let changed = std.path.join(peer, "src/file.txt")
+        for i in 0..6 {
+            t_write(changed, "a\nb\n$i\nd\n")?
+            let _cycle = watch_state_apply_events(mut state, [watch.Event { path: changed.clone(), kind: .Update }])?
+        }
+        let records = std.sys.Fs.read_text(std.path.join(dir, "events.jsonl"))?.trim().lines()
+        let last = records[records.len() - 1]
+        let compact = state.blobs.len() == size && size == 5 && records.len() == 8
+            && last.contains("\"alert_count\":1") && !last.contains("\"alerts\":")
+            && run_claim_check(sub).matches[0].other_line == 3
+        let train = TrainOrderOptions { repo_path: repo.clone(), base_ref: "main", base_explicit: true,
+            branches: ["mine", "peer"], alerts_dir: dir.clone(), json_mode: true }
+        let was_cached = try_train_order_from_alerts_dir(train, timer).is_some()
+        t_write(std.path.join(dir, "heartbeat"), "1")?
+        t_write(std.path.join(peer, "shared.txt"), "one\ntwo\n")?
+        let expired = run_claim_check(opts)
+        let stale = was_cached && expired.source == "live_scan" && expired.matches.is_empty()
+            && try_train_order_from_alerts_dir(train, timer).is_none() && run_train_order(train)?.pre_flight_text_conflicts.is_empty()
+        let large = ""
+        for _ in 0..9000 { large.push("a large file that watch cannot parse\n") }
+        let big = std.path.join(peer, "big.ts")
+        t_write(big, large)?
+        let _big = watch_state_apply_events(mut state, [watch.Event { path: big.clone(), kind: .Create }])?
+        let big_claim = run_claim_check(audit_claim(me, dir, "big.ts"))
+        let oversized = big_claim.source == "live_scan" && claim_has_lane(big_claim, "peer")
+        detail = "inferred=$inferred registry=$new_lane paths=$locations pooled=$compact stale=$stale oversized=$oversized"
+        inferred && new_lane && locations && compact && stale && oversized
+    }
+    TortureCaseResult { id: "torture_15_watch_freshness", name: "Watch freshness, paths, ranges and bounded saves",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "audit_peer_versions" {
+    provide { std.sys.Host } {
+        let result = torture_peer_versions()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}
+
+test "audit_watch_freshness" {
+    provide { std.sys.Host } {
+        let result = torture_watch_freshness()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}
