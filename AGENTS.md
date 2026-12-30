@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
+## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -27,7 +27,8 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Check `export-active --json` and repeated `--merge-remote` in `scan` and `claim-check`. Keep exports below 50 KB and free of source text and fenced paths. Check #10 covers both directions, SQL targets and manifest keys. Check #11 covers the SQL DDL forms and string literals that could hide a statement.
 - Run `./bdiff-live torture-check --all --json` (`17/17` torture checks) after worktree, contract, merge3, watch, or MCP edits.
 - Check #12 covers landed peers, stale watch snapshots and repeated warnings. Keep dirty changes relative to the peer tip. Claims group file warnings by peer and path. An explicit `--base` overrides the implicit claimant target.
-- In 1.5.3, claim-check probes dirty status before excluding clean tips older than 14 days. Keep dirty peers of all ages. Filter changed paths against claims and explicit source references before loading blobs. Check #13 covers 64 peers, historical_skipped, the 5-per-peer and 20-total warning limits, --verbose, --all and memory use. Preserve the same age and output rules in the watch cache and MCP.
+- In 1.6.0, `claim-check` probes status before counting clean landed peers and clean unmerged tips older than 14 days in `historical_skipped`. `--all` restores old unmerged tips. `--include-historical` also reports clean landed tip paths against the first parent, after live findings. Use `include_historical` in MCP. Keep dirty peers of all ages. Filter changed paths against claims and explicit source references before loading blobs. Check #13 covers 64 peers, historical_skipped, the 5-per-peer and 20-total warning limits, --verbose, --all and memory use. Preserve the same age and output rules in the watch cache and MCP.
+- Use `git_cmd` for object queries so shims can route `merge-base` and `rev-parse`. Only `git_path_cmd` adds `-c core.quotepath=false`. Keep the watch heartbeat valid for unrelated text when lockfiles, generated files or binaries are skipped. Send claims for those paths to live discovery, including binaries detected from content.
 - Send `<= 32 KB`, then drain `stdout` before writing the next batch when feeding `git cat-file --batch` or `git diff-tree --stdin` to avoid `64 KB` pipe deadlocks on macOS and Linux. Preserve `~20 ms` live `--repo` (`0.12 ms` cached `--alerts-dir`) `claim-check` latency.
 - Kill switch: `BDIFF_OFF=1` or its alias `BDIFF_LIVE_OFF=1` stops `claim-check` (exit `0`; empty stdout in text mode, valid JSON with `"disabled":true` under `--json`) and MCP only. It does NOT stop `scan`.
 - A clean text `claim-check` keeps stdout empty and prints one verdict line on stderr. It never calls a secret path clear.
@@ -36,7 +37,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Check #14 covers 120 lanes, uncapped scoped claims, missing text, per-lane overlap warnings and packed refs. Keep the 1,500-blob and 512-pair large-scan budgets.
 - Check #15 covers linked roots, hunk locations, shared watch blobs, event deduplication and cache invalidation. Claims and train ordering require a recent heartbeat, matching base, common Git directory and worktree registry. Stop advertising snapshots on watcher exit.
 - Checks #16 and #17 cover nested untracked files, binary paths, dirty merged lanes, partial errors, MCP aliases and CLI diagnostics. Keep matches when a peer is unreadable and exit 2. Reserve usage hints for bad arguments.
-- Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bdiff_live` checks the release binary.
+- Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bdiff_live` checks the release binary. The shared log may also contain `bshim` and `bgit` child events.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
 Build with `blood build --release -o bdiff-live` before the release test run. The `cli_contract_bdiff_live` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.

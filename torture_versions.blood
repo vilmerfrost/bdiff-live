@@ -131,6 +131,8 @@ priv fn torture_watch_freshness() -> TortureCaseResult needs { std.sys.Process, 
         let sub = audit_claim(std.path.join(me, "src"), dir, "file.txt")
         let overlap = run_claim_check(sub)
         let locations = conflict.matches.len() == 1 && conflict.matches[0].kind == "TEXT_CONFLICT"
+            && conflict.matches[0].other_line == 2 && conflict.matches[0].claimed_line == 2
+            && conflict.matches[0].line.contains("shared.txt:2 conflicts with claimed shared.txt:2")
             && overlap.matches.len() == 1 && overlap.matches[0].other_line == 2
             && overlap.matches[0].line.contains("uncommitted, lines 2-3, in ")
             && overlap.matches[0].line.contains("peer") && overlap.files[0] == "src/file.txt"

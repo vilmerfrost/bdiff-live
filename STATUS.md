@@ -1,8 +1,14 @@
 # bdiff-live Status
 
-- **Version:** `1.5.3`
-- **Toolchain:** Blood `0.0.26`
+- **Version:** `1.6.0`
+- **Toolchain:** Blood `0.0.28`
 - **Status** — The `17/17` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures and agent diagnostics.
+
+### Changes in 1.6.0
+
+- Count clean landed peers and inactive unmerged tips in `historical_skipped`. Use `--include-historical` to include older tips and inspect landed tip paths against the first parent. Display live conflict locations first when limiting warnings.
+- Resolve divergent heads after checking status. Pass `core.quotepath=false` only for path output so Git shims can route object queries.
+- Keep watch snapshots available for unrelated text claims beside lockfile, generated and binary changes. Upgrade to Blood 0.0.28 and btelemetry 0.2.0.
 
 ### Changes in 1.5.3
 
@@ -29,7 +35,7 @@
   - `contracts.blood` — lightweight multi-language contract extractor, syntax-completeness checker (`parse_incomplete`), and differ for `.py` (including returned JSON dict literal keys), `.blood`, `.ts`/`.tsx`/`.js`, `.sql` (`CREATE TABLE` + `ALTER TABLE DROP COLUMN`), `.toml`, `.json`, and `.tsv`.
   - `merge3.blood` — strictly read-only in-memory Myers O(ND) 3-way line merge engine distinguishing `CLEAN_AUTO_MERGE` (0 false positives) from `TEXT_CONFLICT` with exact line numbers on both committed and dirty uncommitted files.
   - `collide.blood` — `O(W * F * L)` bucket-indexed 5-detector pairwise collision engine (`merge3`, `signature`, `flag_export`, `schema`, `manifest`) with coupling filters, `parse_incomplete` reporting, and `@derive(std.Json)` report schema.
-  - `torture.blood` — self-contained `bdiff-live torture-check [--all] [--json]` harness running all 8 adversarial & concurrency stress torture suites in isolated temporary git worktree repos.
+  - `torture.blood` — self-contained `bdiff-live torture-check [--all] [--json]` harness running all 17 adversarial & concurrency stress torture suites in isolated temporary git worktree repos.
   - `watch.blood` — persistent `pkg/watch` (FSEvents/inotify) live watcher daemon (`WatchState`), incremental single-worktree/single-file contract cache with zero-fork clean-base fast path, syntax-clean `parse_incomplete` debounce (zero false `SEMANTIC_BREAK` spam), double-layered secret-path fence (ignore rules + pre-read guard), atomic external `--alerts-dir` writer (`index.json`, `summary.json`, `claim_cache.json`, per-lane `lanes/*.json`, append-only `events.jsonl`), and sub-millisecond `bdiff-live alerts` reader.
   - `claim.blood` and `claim_scope.blood` check dirty peers and recent unmerged tips. Live claims select named paths and explicit source references before loading peer content. Use `--all` for clean tips older than 14 days and `--verbose` for more than 5 warnings per peer or 20 total.
   - `train_order.blood` — merge-train ordering & preflight advisor (`bdiff-live train-order`) emitting `bmerge plan --bdiff-json`-compatible JSON (`worktrees`, directed producer->consumer `ordering_hints`, `pre_flight_text_conflicts`, `safe_batch_candidates`, `recommended_order`, `ordering_cycles`) via stable Kahn topological sort with deterministic cycle breaking.
@@ -54,7 +60,7 @@
 | `torture_9_lockfile_contention_30_worktrees` | PASS | 30 worktrees (mix of committed & dirty) all modifying a `536 KB` `package-lock.json` finish in **`83–119 ms`** (`<200 ms`) with `29` linear-topology `LOCKFILE_CONTENTION` alerts, `0` Myers `TEXT_CONFLICT` diffs, `0` hangs |
 | `torture_10_cross_host` | PASS | Two repositories exchange active manifests in both directions. Each scan reports four shared paths, one signature break, two migration collisions and three manifest keys. |
 | `torture_11_sql_ddl_forms` | PASS | Two lanes collide through `CREATE UNLOGGED TABLE`, `CREATE TEMPORARY TABLE IF NOT EXISTS`, a `DROP TABLE` list and DDL behind `'C:\'`. |
-| `torture_12_landed_claims` | PASS | Live and cached claims skip landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. |
+| `torture_12_landed_claims` | PASS | Live and cached claims count clean landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. The historical option adds landed tip paths in the CLI and MCP. |
 | `torture_13_claim_scale` | PASS | 64 peers, 31 historical skips, 25 active warnings, 20 shown by default, 56 with both overrides. Unrelated paths stay out of analysis. The check measures live latency and suite RSS. |
 | `torture_14_peer_versions` | PASS | 120 lanes, late required argument and caller, text conflicts, bounded comparisons and packed refs. |
 | `torture_15_watch_freshness` | PASS | New worktree, expired cache, merge order, oversized file, linked caller, shared blobs and event volume. |

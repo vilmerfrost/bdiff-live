@@ -81,6 +81,9 @@ pub struct ClaimCacheFile {
 
 @derive(std.Json)
 pub struct WatchSummaryFile {
+    pub landed_lanes: Vec<str> = [],
+    // Content can be binary even when the extension normally denotes text.
+    pub live_paths: Vec<str> = [],
     pub common: str = "",
     pub registry_ns: i64 = 0,
     pub complete: bool = false,
@@ -175,6 +178,7 @@ pub struct CachedFile {
 }
 
 pub struct CachedWorktree {
+    pub clean_landed: bool = false,
     pub tip_secs: i64 = 0,
     pub path: str,
     pub canonical_path: str,
@@ -189,6 +193,7 @@ pub struct CachedWorktree {
 }
 
 pub struct WatchState {
+    pub live_paths: Vec<str> = [],
     pub repo_path: str,
     pub common: str,
     pub registry_ns: i64,
@@ -581,10 +586,12 @@ priv fn persist_watch_alerts(
     write_atomic_str(std.path.join(state.alerts_dir, "index.json"), std.json.encode(idx))?
 
     // Build & persist compact secret-fenced claim_cache.json for <2 ms `bdiff-live claim-check`
+    let landed_lanes = Vec.new<str>()
     let claim_lanes: Vec<LaneClaimSnapshot> = []
     let claim_sig_buf = std.bytes.Bytes.with_capacity(256u64)
     for wi in 0..state.worktrees.len() {
         if state.worktrees[wi].files.len() == 0u64 {
+            if state.worktrees[wi].clean_landed { landed_lanes.push(state.worktrees[wi].lane_name.clone()) }
             continue
         }
         let c_files: Vec<str> = []
@@ -652,6 +659,7 @@ priv fn persist_watch_alerts(
     }
 
     let summary = WatchSummaryFile {
+        landed_lanes, live_paths: state.live_paths.clone(),
         common: state.common.clone(), registry_ns: state.registry_ns,
         complete: state.complete, claim_cycle: state.claim_cycle,
         version: version(),
@@ -851,6 +859,7 @@ priv fn watch_snapshot(
     }
 
     if !disc.error.is_empty() { fail WatchError.Scan(ScanError.GitFailed { message: disc.error.clone() }) }
+    let live_paths = Set.new<str>()
     let complete = true
     let canonical_repo = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
 
@@ -864,11 +873,18 @@ priv fn watch_snapshot(
     let files_parsed: u64 = 0u64
 
     for kw in disc.all_worktrees {
+        let tip_secs = kw.tip_secs
         let f_map: Map<str, CachedFile> = Map.new()
         if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
             for cf in disc.active[ai].files {
                 if !(cf.skip_kind is .None) {
-                    complete = false
+                    // Ignored assets use live claims. Retain the dirty signal even
+                    // when the only fresh edit on an old lane is an asset.
+                    if cf.is_dirty { tip_secs = 0 }
+                    if cf.skip_kind is .Oversized { complete = false }
+                    if cf.skip_kind is .Binary && !is_likely_binary_path(cf.path) {
+                        live_paths.insert(cf.path.clone())
+                    }
                     continue
                 }
                 let base_c = resolve_blob_content(disc.blobs, cf.base_sha, cf.base_content)
@@ -881,7 +897,7 @@ priv fn watch_snapshot(
         }
         let alert_rel = sanitize_lane_slug(kw.lane_name, kw.canonical_path)
         cached_wts.push(CachedWorktree {
-            tip_secs: kw.tip_secs,
+            tip_secs, clean_landed: kw.clean_landed,
             path: kw.path.clone(),
             canonical_path: kw.canonical_path.clone(),
             branch: kw.branch.clone(),
@@ -911,6 +927,7 @@ priv fn watch_snapshot(
     }
 
     let state = WatchState {
+        live_paths: live_paths.items_view().to_vec(),
         repo_path: ctx.root.clone(),
         common: move ctx.common, registry_ns, complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
@@ -1273,7 +1290,7 @@ pub fn watch_state_apply_events(
             continue
         }
 
-        if is_watch_ignored_rel(rel_path) {
+        if is_watch_ignored_rel(rel_path) || is_generated_or_minified_path(rel_path) {
             events_ignored = events_ignored + 1u64
             continue
         }

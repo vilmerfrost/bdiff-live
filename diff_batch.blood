@@ -30,14 +30,16 @@ priv fn diff_heads(repo: str, pairs: Vec<(str, str)>, scope: ClaimScope, mut by_
     while i < pairs.len() {
         let buf = std.bytes.Bytes.with_capacity(CAT_FILE_STDIN_BUDGET_BYTES)
         while i < pairs.len() {
-            let line = "${pairs[i].1} ${pairs[i].0}\n"
+            // An omitted comparison requests the landed tip's own first-parent patch.
+            let line = if pairs[i].0.is_empty() { "${pairs[i].1}\n" } else { "${pairs[i].1} ${pairs[i].0}\n" }
             if buf.len() + line.len() > CAT_FILE_STDIN_BUDGET_BYTES { break }
             buf.push_str(line)
             i = i + 1
         }
         let args: Vec<str> = ["diff-tree", "--stdin", "-r", "--no-renames", "-z"]
+        if pairs[0].0.is_empty() { args.push("--diff-merges=first-parent") }
         append_claim_paths(mut args, scope)
-        let child = match try std.sys.spawn_stdin(git_cmd(repo, args)) {
+        let child = match try std.sys.spawn_stdin(git_path_cmd(repo, args)) {
             .Ok(c) => move c,
             .Err(e) => fail ScanError.GitFailed { message: "cannot start diff-tree: $e" },
         }

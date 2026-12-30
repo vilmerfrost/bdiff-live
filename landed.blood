@@ -1,5 +1,35 @@
 namespace bdiff_live
 
+// A landed tip has no outstanding diff. Compare its own commit with its
+// first parent, never with today's base (which includes unrelated later edits).
+priv fn append_landed_overlaps(
+    disc: DiscoveryResult, paths: Set<str>, branch: str,
+    mut matches: Vec<ClaimHeadsUp>, mut seen: Set<str>,
+) needs { std.sys.Process } fails { ScanError } {
+    let heads = Set.new<str>()
+    let pairs = Vec.new<(str, str)>()
+    for wt in disc.all_worktrees {
+        if wt.clean_landed && !is_same_lane(wt.lane_name, wt.branch, branch) && heads.insert(wt.head_sha.clone()) {
+            pairs.push(("", wt.head_sha.clone()))
+        }
+    }
+    let changes = Map.new<str, Vec<DiffTreeEntry>>()
+    diff_heads(disc.repo_path, pairs, ClaimScope { paths: paths.clone() }, mut changes)?
+    for wt in disc.all_worktrees {
+        if !wt.clean_landed || is_same_lane(wt.lane_name, wt.branch, branch) { continue }
+        if changes.get_view(wt.head_sha) is .Some(files) {
+            for file in files.view_of() {
+                push_heads_up(mut matches, mut seen, ClaimHeadsUp {
+                    kind: "HISTORICAL_OVERLAP", detector: "landed_tip", severity: "info",
+                    other_lane: wt.lane_name.clone(), other_file: file.path.clone(), other_line: 0,
+                    claimed_file: file.path.clone(), claimed_line: 0, change: "landed tip ${wt.head_sha}",
+                    reference: "claimed file", summary: "Already landed", line: "",
+                })
+            }
+        }
+    }
+}
+
 priv fn single_peer(result: ClaimCheckResult, peer: str) -> bool {
     result.error.is_empty() && result.matches.len() == 1 && result.matches[0].other_lane == peer
         && format_claim_check_text(result) == "${result.matches[0].line}\n"
@@ -51,14 +81,24 @@ priv fn torture_landed_claims() -> TortureCaseResult needs { std.sys.Process, st
         let clean_scan = run_scan(repo, "HEAD", true)?.stats.active_worktrees == 0
         let refreshed = refresh_watch_base(mut state)?.is_some()
         let cached = run_claim_check(claim)
-        let watch_ok = refreshed && cached.source == "alerts_cache" && clear_claim(cached)
+        let watch_ok = refreshed && cached.source == "alerts_cache" && clear_claim(cached) && cached.historical_skipped == 1
+        claim.include_historical = true
+        let history = run_claim_check(claim)
+        let audit = history.source == "live_scan" && single_peer(history, "peer")
+            && history.matches[0].kind == "HISTORICAL_OVERLAP" && history.historical_skipped == 0
+        let (body, failed) = audit_mcp_claim("{\"repo\":${std.json.encode(repo)},\"branch\":\"target\",\"path\":\"shared.txt\",\"include_historical\":true}")?
+        let mcp_history = !failed && body.contains("HISTORICAL_OVERLAP")
+        claim.include_historical = false
         claim.alerts_dir = ""
+        let quiet = run_claim_check(claim)
+        let counted = quiet.historical_skipped == 1 && clear_claim(quiet)
         detail.push(" target=$landed HEAD=$head explicit=$explicit cache=$fresh scan=$clean_scan")
-        detail.push(" watch=$watch_ok")
-        ok = ok && landed && head && explicit && fresh && clean_scan && watch_ok
+        detail.push(" watch=$watch_ok history=$audit mcp=$mcp_history counted=$counted")
+        ok = ok && landed && head && explicit && fresh && clean_scan && watch_ok && audit && mcp_history && counted
 
         t_write(std.path.join(peer, "unrelated.txt"), "unrelated\n")?
-        let unrelated = clear_claim(run_claim_check(claim))
+        let other = run_claim_check(claim)
+        let unrelated = clear_claim(other) && other.historical_skipped == 0
         t_write(std.path.join(peer, "shared.txt"), "dirty\n")?
         let dirty = single_peer(run_claim_check(claim), "peer")
         let _stage = t_git(peer, ["add", "shared.txt"])?

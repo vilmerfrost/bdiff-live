@@ -102,6 +102,49 @@ test "claim_detached_tip_without_a_branch_keeps_dirty_and_recent_work" {
     }
 }
 
+test "live_claim_git_arguments_preserve_shim_routing" {
+    for verb in ["merge-base", "rev-parse", "for-each-ref", "log", "cat-file"] {
+        let cmd = git_cmd(".", [verb.clone(), "HEAD"])
+        assert cmd.args.len() == 3 && cmd.args[0] == "--no-optional-locks"
+        assert cmd.args[1] == verb && cmd.args[2] == "HEAD"
+    }
+    let status = git_path_cmd(".", ["-C", "peer", "status", "-z"])
+    assert status.args[1] == "-c" && status.args[2] == "core.quotepath=false"
+    assert status.args[3] == "-C" && status.args[5] == "status"
+}
+
+test "live_claim_watch_keeps_text_warm_beside_skipped_assets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_assets_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let repo = tmp.join("repo")?
+        let assets = tmp.join("assets")?
+        let text = tmp.join("text")?
+        let cache = tmp.join("cache")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "one\ntwo\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, assets, "assets")?
+        t_worktree(repo, text, "text")?
+        t_write(std.path.join(text, "shared.txt"), "one\nchanged\n")?
+        let paths = ["package.lock", "app.min.js", "photo.png", "opaque.dat"]
+        for path in paths { t_write(std.path.join(assets, path), "asset\0data")? }
+        let (state, _cycle) = watch_state_init(repo, "main", true, cache)?
+        assert state.complete && std.sys.Fs.read_text(std.path.join(cache, "heartbeat"))? != "0"
+        let opts = ClaimCheckOptions { repo_path: repo.clone(), branch: "main", files: ["shared.txt"],
+            base_ref: "main", base_explicit: true, alerts_dir: cache.clone(), json_mode: true }
+        let warm = run_claim_check(opts)
+        assert warm.source == "alerts_cache" && single_peer(warm, "text")
+        assert warm.matches[0].other_line == 2 && warm.matches[0].line.contains("line 2")
+        for path in paths {
+            opts.files = [path.clone()]
+            let live = run_claim_check(opts)
+            assert live.source == "live_scan" && single_peer(live, "assets")
+        }
+    }
+}
+
 test "claim_age_boundary_and_cached_limits" {
     assert !historical_tip(1, 1209601) && historical_tip(1, 1209602) && !historical_tip(0, 1209602)
     provide { std.sys.Host } {

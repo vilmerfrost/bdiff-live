@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
 </picture>
 
-## Version 1.5.3
+## Version 1.6.0
 
 Use `bdiff-live claim-check --files AGENTS.md` before splitting work. `claim-check`, `scan` and `export-active` use the current directory unless you set `--repo`. Scan totals include active, stale, clean, branch-filtered and unavailable worktrees. Unavailable includes bare, prunable and missing checkouts.
 
@@ -50,9 +50,16 @@ It reads Python, Blood, TypeScript, JavaScript, SQL, TOML, JSON and TSV. Files t
 
 By default, `claim-check` checks dirty worktrees and clean peers with unmerged commits from the last 14 days. The window uses the tip’s commit time. A fresh checkout of an old tip stays quiet. Staged, unstaged and untracked changes count at any age. A missing timestamp keeps the peer in scope.
 
-Use `--all` to include older tips. Commits already in the base or the claiming branch (`--branch`, otherwise `HEAD`) stay excluded. An explicit `--base` selects the sole comparison target. Dirty changes on a landed branch are compared with its own tip.
+The `historical_skipped` count includes clean peers already in the base or claiming branch (`--branch`, otherwise `HEAD`) and clean unmerged peers outside the window. An explicit `--base` selects the sole comparison target. Dirty changes on a landed branch are compared with its own tip. A `TEXT_CONFLICT` shows both file names and line numbers and takes priority when the warning list fills up.
 
-Each peer gets one file warning per claimed path. Distinct contract changes count separately. Text and JSON show up to 5 warnings per peer and 20 overall. JSON includes `historical_skipped`, `total_warnings`, `shown_warnings` and `truncated`. When the list is truncated, the hint explains how to see the rest. Use `--verbose` to remove both display limits, or combine `--all --verbose` for the full history and warning list. The MCP tool accepts the booleans `all` and `verbose`.
+Use `--all` for older unmerged tips. Use `--include-historical` for those tips plus paths changed by each clean landed peer’s tip commit relative to its first parent. This runs a live check and labels landed paths `HISTORICAL_OVERLAP` after current findings. It does not replay the branch’s entire history. Repository-wide `scan` keeps its own age rules and accepts `--include-stale`.
+
+```sh
+bdiff-live claim-check --files src/api.py --json
+bdiff-live claim-check --files src/api.py --include-historical --verbose
+```
+
+Each peer gets one file warning per claimed path. Distinct contract changes count separately. Text and JSON show up to 5 warnings per peer and 20 overall. JSON includes `historical_skipped`, `total_warnings`, `shown_warnings` and `truncated`. When the list is truncated, the hint explains how to see the rest. Use `--verbose` to remove both display limits. The MCP tool accepts the booleans `all`, `include_historical` and `verbose`.
 
 Live claims filter Git status and changed paths before reading peer files. They check the named paths and explicit imports or file references in claimed source. Use `scan` for repository-wide checks such as a schema change in a migration whose filename the consumer never mentions.
 
@@ -60,7 +67,7 @@ In a linked checkout, `claim-check` infers the current lane. Use `--branch` to o
 
 `watch`, `alerts`, `claim-check`, `train-order` and MCP share a default directory under `TMPDIR` (or `/tmp`) keyed by the common Git directory. Run `bdiff-live watch` and use `bdiff-live alerts --branch NAME` from another checkout. The first watch line includes the directory, under `alerts_dir` for JSON. A custom directory needs the same override on readers.
 
-The watcher refreshes when the base or worktree list changes. Claims and train ordering scan live if the snapshot is incomplete, belongs to another repository, has a different base or lacks a heartbeat within five seconds. `watch --once` leaves a snapshot for `alerts` only. Claims also scan live for binary, generated, oversized and ignored targets. Each event records the alert count. Unchanged alerts are omitted from `events.jsonl`.
+The watcher refreshes when the base or worktree list changes. Claims and train ordering scan live if the snapshot is incomplete, belongs to another repository, has a different base or lacks a heartbeat within five seconds. `watch --once` leaves a snapshot for `alerts` only. Claims also scan live for lockfiles, binary, generated, oversized and ignored targets. A watch snapshot can still answer unrelated text claims when a peer changes only lockfiles, generated files or binary assets. Each event records the alert count. Unchanged alerts are omitted from `events.jsonl`.
 
 MCP defaults `repo` to the server working directory. Supply `files`, `paths`, `path` or `file` to `bdiff_claim_check`. Empty claims return `isError`. Local file overlaps show the peer directory, commit state and available line ranges. A zero line means that no location is known.
 
@@ -108,7 +115,7 @@ The release gate is `./bdiff-live torture-check --all` (17/17). It creates its o
 ## Build
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # needs Blood 0.0.26 and git
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # needs Blood 0.0.28 and git
 blood build --release -o bdiff-live    # makes ./bdiff-live, about 2.3 MB
 ```
 

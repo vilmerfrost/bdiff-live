@@ -2,6 +2,7 @@ namespace bdiff_live
 
 pub struct ClaimCheckOptions {
     pub all: bool = false,
+    pub include_historical: bool = false,
     pub verbose: bool = false,
     pub remote_paths: Vec<str> = [],
     pub alerts_dir: str,
@@ -56,12 +57,16 @@ priv fn finish_claim(move result: ClaimCheckResult, verbose: bool) -> ClaimCheck
     if !verbose && result.total_warnings > 5 {
         let counts = Map.new<str, u64>()
         let shown = Vec.new<ClaimHeadsUp>()
-        for item in result.matches {
-            let count = counts.lookup(item.other_lane) ?? 0u64
-            if count >= 5 { continue }
-            counts.insert(item.other_lane.clone(), count + 1)
-            shown.push(item.clone())
-            if shown.len() == 20 { break }
+        // A path warning must not consume the last slot for a known conflict.
+        for conflicts in [true, false] {
+            for item in result.matches {
+                if shown.len() == 20 { break }
+                if (item.kind == "TEXT_CONFLICT") != conflicts { continue }
+                let count = counts.lookup(item.other_lane) ?? 0u64
+                if count >= 5 { continue }
+                counts.insert(item.other_lane.clone(), count + 1)
+                shown.push(item.clone())
+            }
         }
         result.matches = move shown
     }
@@ -104,7 +109,9 @@ priv fn is_same_lane(lane: str, branch: str, claim_branch: str) -> bool {
 }
 
 pub fn format_claim_heads_up_line(h: ClaimHeadsUp) -> str {
-    if h.kind == "TEXT_CONFLICT" {
+    if h.kind == "HISTORICAL_OVERLAP" {
+        "bdiff-live history: [HISTORICAL_OVERLAP] ${h.other_lane} touched ${h.claimed_file} (${h.change})"
+    } else if h.kind == "TEXT_CONFLICT" {
         "bdiff-live heads-up: [TEXT_CONFLICT] ${h.other_lane} ${h.other_file}:${h.other_line} conflicts with claimed ${h.claimed_file}:${h.claimed_line} (${h.change})"
     } else if h.kind == "FILE_OVERLAP" {
         "bdiff-live heads-up: [FILE_OVERLAP] ${h.other_lane} already modifies claimed ${h.claimed_file} (${h.change})"
@@ -321,7 +328,7 @@ pub fn run_claim_check_cached_fs(
 ) -> Option<ClaimCheckResult> needs { std.sys.Fs, std.sys.Clock } {
     let raw_branch = strip_branch_prefix(opts.branch)
     let norm_branch = if is_secret_fenced_path(raw_branch) { "" } else { move raw_branch }
-    if opts.alerts_dir.is_empty() {
+    if opts.include_historical || opts.alerts_dir.is_empty() {
         return .None
     }
 
@@ -351,7 +358,7 @@ pub fn run_claim_check_cached_fs(
         || summary.active_worktrees != cache.lanes.len() || cache.cycle != summary.claim_cycle { return .None }
     let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(opts.files, ctx)
     for path in clean_files {
-        if is_watch_ignored_rel(path) || is_generated_or_minified_path(path) { return .None }
+        if is_watch_ignored_rel(path) || is_generated_or_minified_path(path) || summary.live_paths.contains(path) { return .None }
         if (try std.sys.Fs.lstat(std.path.join(cache_repo, path))) is .Ok(st) {
             if st.len > MAX_TEXT_FILE_BYTES { return .None }
         }
@@ -362,6 +369,9 @@ pub fn run_claim_check_cached_fs(
     let text_conflict_pairs: Set<str> = Set.new()
 
     let excluded = Set.new<str>()
+    for lane in summary.landed_lanes {
+        if !is_same_lane(lane, "", norm_branch) { excluded.insert(lane.clone()) }
+    }
     if !opts.all && !clean_files.is_empty() {
         let now = std.sys.Clock.wall().ns / 1_000_000_000i64
         {
@@ -559,7 +569,7 @@ pub fn run_claim_check(
     let scan = default_scan_options()
     scan.claim_paths = clean_files.clone()
     scan.claim_branch = norm_branch.clone()
-    scan.include_stale = opts.all
+    scan.include_stale = opts.all || opts.include_historical
     if !opts.base_explicit && norm_branch != base_ref {
         scan.claim_target = if norm_branch.is_empty() { "HEAD" } else { "refs/heads/$norm_branch" }
     }
@@ -689,12 +699,24 @@ pub fn run_claim_check(
         }
     }
 
+    // Append landed paths last so historical output never displaces a live conflict.
+    let skipped = disc.stale_skipped
+    if opts.include_historical {
+        if (try append_landed_overlaps(disc, claimed_set, norm_branch, mut matches, mut seen)) is .Err(_) {
+            if !disc.error.is_empty() { disc.error.push(", ") }
+            disc.error.push("cannot inspect landed peer history")
+        }
+    } else {
+        for wt in disc.all_worktrees {
+            if wt.clean_landed && !is_same_lane(wt.lane_name, wt.branch, norm_branch) { skipped = skipped + 1 }
+        }
+    }
     finish_claim(ClaimCheckResult {
         version: version(),
         disabled: false,
         source: "live_scan",
         error: disc.error.clone(),
-        historical_skipped: disc.stale_skipped,
+        historical_skipped: skipped,
         branch: move norm_branch,
         files: move clean_files,
         secret_files_skipped: secret_skipped,

@@ -99,6 +99,7 @@ pub struct WorktreeInfo {
 }
 
 pub struct KnownWorktree {
+    pub clean_landed: bool = false,
     pub tip_secs: i64 = 0,
     pub path: str,
     pub canonical_path: str,
@@ -171,11 +172,7 @@ pub fn resolve_blob_content(blobs: Map<str, str>, sha: str, inline_opt: Option<s
 }
 
 pub fn git_cmd(cwd: str, extra_args: Vec<str>) -> std.sys.Command {
-    let args: Vec<str> = [
-        "--no-optional-locks",
-        "-c",
-        "core.quotepath=false",
-    ]
+    let args: Vec<str> = ["--no-optional-locks"]
     for a in extra_args {
         args.push(a.clone())
     }
@@ -187,6 +184,13 @@ pub fn git_cmd(cwd: str, extra_args: Vec<str>) -> std.sys.Command {
         stderr: std.sys.Stream.Capture,
         timeout_ns: 0,
     }
+}
+
+// Keep object queries eligible for Git shims that route by verb.
+priv fn git_path_cmd(cwd: str, extra_args: Vec<str>) -> std.sys.Command {
+    let args: Vec<str> = ["-c", "core.quotepath=false"]
+    for arg in extra_args { args.push(arg.clone()) }
+    git_cmd(cwd, args)
 }
 
 priv fn exit_is_ok(exit: std.sys.Exit) -> bool {
@@ -1060,7 +1064,7 @@ pub fn discover_worktrees_with_options(
     //   Slot 3: collect committer timestamps for all local branches (`for-each-ref`)
     let wave1_cmds: Vec<std.sys.Command> = [
         git_cmd(repo_path, ["rev-parse", "--verify", "$requested_base^{commit}"]),
-        git_cmd(repo_path, ["worktree", "list", "--porcelain"]),
+        git_path_cmd(repo_path, ["worktree", "list", "--porcelain"]),
         git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--contains=$requested_base", "--format=%(objectname)", "refs/heads"]),
@@ -1221,22 +1225,8 @@ pub fn discover_worktrees_with_options(
         }
     }
 
-    // Wave 2 probes status and resolves each unique unmerged head once.
-    let unique_heads: Vec<str> = []
-    let seen_heads: Set<str> = Set.new()
-    for wt in candidates {
-        if !wt.head_sha.is_empty()
-            && !merged_shas.contains(wt.head_sha)
-            && !contains_base.contains(wt.head_sha)
-            && !seen_heads.contains(wt.head_sha)
-        {
-            seen_heads.insert(wt.head_sha.clone())
-            unique_heads.push(wt.head_sha.clone())
-        }
-    }
-
-    // Wave 2: parallel `git status` (launched first so slow worktrees start immediately)
-    // + `git merge-base` for unique unmerged heads.
+    // Check access and dirtiness before resolving divergent heads. Clean old
+    // peers need neither a merge-base process nor a diff for a live claim.
     let probe_error = ""
     let clean_skipped: u64 = 0
     let all_worktrees: Vec<KnownWorktree> = Vec.with_capacity(candidates.len())
@@ -1247,35 +1237,52 @@ pub fn discover_worktrees_with_options(
 
     {
         let n_cands = candidates.len()
-        let n_heads = unique_heads.len()
-        let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(n_cands + n_heads)
+        let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(n_cands)
         for wt in candidates {
             // Use a stable working directory even if the peer is removed before spawn.
             let args: Vec<str> = ["-C", wt.path.clone(), "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all"]
             if !scope.paths.is_empty() {
-                // For an old tip even an unrelated dirty path proves the peer is active.
-                if opts.include_stale || !historical_tip(commit_dates.lookup(wt.head_sha) ?? 0i64, now_secs) {
+                // A scoped status cannot prove that a landed or old peer is clean.
+                if !merged_shas.contains(wt.head_sha) && !wt.is_detached
+                    && (opts.include_stale || !historical_tip(commit_dates.lookup(wt.head_sha) ?? 0i64, now_secs)) {
                     append_claim_paths(mut args, scope)
                 }
             }
-            wave2_cmds.push(git_cmd(repo_path, args))
+            wave2_cmds.push(git_path_cmd(repo_path, args))
         }
-        for h in unique_heads {
-            wave2_cmds.push(git_cmd(repo_path, ["merge-base", base_sha.clone(), h.clone()]))
-        }
-
         let wave2_outs = try {
             std.sys.run_batch(wave2_cmds, GIT_BATCH_WIDTH)?
         } catch {
             e => fail ScanError.GitFailed { message: "batch worktree probe failed: $e" }
         }
 
+        let unique_heads = Vec.new<str>()
+        let seen_heads = Set.new<str>()
+        let commands = Vec.new<std.sys.Command>()
+        for i in 0..n_cands {
+            let wt = candidates[i]
+            let head = wt.head_sha
+            if !exit_is_ok(wave2_outs[i].status) || head.is_empty() || merged_shas.contains(head)
+                || contains_base.contains(head) { continue }
+            if !scope.paths.is_empty() && !opts.include_stale && wave2_outs[i].stdout.is_empty()
+                && historical_tip(commit_dates.lookup(head) ?? 0i64, now_secs)
+                && wt.branch != opts.claim_branch && !wt.is_detached { continue }
+            if seen_heads.insert(head.clone()) {
+                unique_heads.push(head.clone())
+                commands.push(git_cmd(repo_path, ["merge-base", base_sha.clone(), head.clone()]))
+            }
+        }
+        let bases = try {
+            std.sys.run_batch(commands, GIT_BATCH_WIDTH)?
+        } catch {
+            e => fail ScanError.GitFailed { message: "merge-base batch failed: $e" }
+        }
         let merge_bases: Map<str, str> = Map.new()
         merge_bases.insert(base_sha.clone(), base_sha.clone())
         for head in contains_base.items_view() { merge_bases.insert(head.clone(), base_sha.clone()) }
-        for i in 0..n_heads {
-            if exit_is_ok(wave2_outs[n_cands + i].status) {
-                let mb = wave2_outs[n_cands + i].stdout.trim()
+        for i in 0..unique_heads.len() {
+            if exit_is_ok(bases[i].status) {
+                let mb = bases[i].stdout.trim()
                 if !mb.is_empty() {
                     merge_bases.insert(unique_heads[i].clone(), move mb)
                 }
@@ -1326,8 +1333,11 @@ pub fn discover_worktrees_with_options(
                 stale_skipped = stale_skipped + 1
                 continue
             }
+            let landed = merged_shas.contains(wt_head) || merge_bases.lookup(wt_head) == .Some(wt_head.clone())
+            all_worktrees[i].clean_landed = landed && status_out.is_empty()
+                && candidates[i].branch != strip_branch_prefix(base_ref)
             if !scope.paths.is_empty() && !opts.include_stale && status_out.is_empty()
-                && historical_tip(tip_secs, now_secs)
+                && !landed && historical_tip(tip_secs, now_secs)
                 && !is_same_lane(all_worktrees[i].lane_name, candidates[i].branch, opts.claim_branch) {
                 stale_skipped = stale_skipped + 1
                 continue
@@ -1746,7 +1756,7 @@ pub fn discover_single_worktree_files(
     merge_base: str,
     is_ahead: bool,
 ) -> (Vec<ChangedFile>, u64) needs { std.sys.Process, std.sys.Fs } {
-    let status_cmd = git_cmd(wt_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+    let status_cmd = git_path_cmd(wt_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
     let dirty: Vec<DirtyEntry> = []
     if (try std.sys.Process.run_status(status_cmd)) is .Ok(st_out) {
         if exit_is_ok(st_out.status) {
@@ -1756,7 +1766,7 @@ pub fn discover_single_worktree_files(
 
     let diff_list: Vec<(str, FileChangeKind)> = []
     if is_ahead {
-        let diff_cmd = git_cmd(wt_path, ["diff", "--name-status", merge_base.clone()])
+        let diff_cmd = git_path_cmd(wt_path, ["diff", "--name-status", merge_base.clone()])
         if (try std.sys.Process.run_status(diff_cmd)) is .Ok(d_out) {
             if exit_is_ok(d_out.status) {
                 diff_list = parse_diff_name_status(d_out.stdout)
