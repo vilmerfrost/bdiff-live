@@ -1,0 +1,48 @@
+namespace bdiff_live
+
+// A claim receipt can cross machines. Only export counts and fixed labels.
+// Even an ordinary file name, branch, remote match or Git diagnostic may contain a secret.
+@derive(std.Json)
+priv struct ClaimReceipt {
+    version: str
+    disabled: bool
+    error: bool
+    files_checked: u64
+    excluded_files: u64
+    historical_skipped: u64
+    total_warnings: u64
+}
+
+priv fn claim_handle(res: ClaimCheckResult, root: str, tip: str, created: u64) -> str fails { bsafe.handle.EnvelopeErr } {
+    let payload = ClaimReceipt {
+        version: version(), disabled: res.disabled, error: !res.error.is_empty(),
+        files_checked: res.files.len(), excluded_files: res.secret_files_skipped,
+        historical_skipped: res.historical_skipped, total_warnings: res.total_warnings,
+    }
+    let status = if res.disabled { "disabled" } else if payload.error { "incomplete" }
+        else if res.total_warnings > 0 { "conflict" } else if res.secret_files_skipped > 0 { "partial" }
+        else if res.files.is_empty() { "empty" } else { "clear" }
+    let repo_hash = bsafe.handle.scope_hash([root.clone()])
+    let tree_hash = bsafe.handle.tree_fingerprint([tip.clone(), res.branch.clone(), std.json.encode(res.files), std.json.encode(res.matches)])
+    let body = bsafe.handle.strip_home_paths(std.json.encode(payload))
+    let id = bsafe.handle.scope_hash(["bdiff-live:claim-check", repo_hash.clone(), tree_hash.clone(), body.clone()])
+    bsafe.handle.encode_envelope(bsafe.handle.HandleEnvelope {
+        kind: .Diff, handle_id: "bdiff-live:claim-check:$id", repo_hash, tree_hash,
+        created_epoch_ms: created, ok: status == "clear",
+        summary: bsafe.handle.strip_home_paths("bdiff-live claim-check: $status"), payload_json: body,
+    })?
+}
+
+priv fn emit_claim_handle(res: ClaimCheckResult, repo: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = ""
+    let tip = ""
+    if !res.disabled {
+        let ctx = checkout(repo)
+        root = ctx.root.clone()
+        tip = local_tip(ctx, "HEAD")
+    }
+    match try claim_handle(res, root, tip, now_wall_ms()) {
+        .Ok(line) => { write_stdout_str("$line\n"); true },
+        .Err(_) => { std.sys.Stdio.eprintln("bdiff-live: cannot encode claim receipt"); false },
+    }
+}

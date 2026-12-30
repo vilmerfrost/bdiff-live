@@ -1,0 +1,72 @@
+namespace bdiff_live
+
+test "claim_handle_excludes_untrusted_fields" {
+    let mac = "/Users/fixture/private"
+    let linux = "/home/fixture/private"
+    let marker = "sensitive-fixture-value"
+    let result = ClaimCheckResult { version: version(), disabled: false, source: "live_scan",
+        branch: mac.clone(), files: [linux.clone(), marker.clone()], secret_files_skipped: 0,
+        elapsed_us: 0, matches: [], error: "$mac $linux $marker" }
+    let raw = claim_handle(result, mac, linux, 123)?
+    let env = bsafe.handle.decode_envelope(raw)?
+    assert !env.ok && env.kind == .Diff && env.created_epoch_ms == 123
+    assert !raw.contains("/Users/") && !raw.contains("/home/") && !raw.contains(marker)
+    let receipt = std.json.decode<ClaimReceipt>(env.payload_json)?
+    assert receipt.files_checked == 2 && receipt.error
+    result.error = ""
+    assert bsafe.handle.decode_envelope(claim_handle(result, mac, linux, 123)?)?.ok
+    result.secret_files_skipped = 1
+    assert !bsafe.handle.decode_envelope(claim_handle(result, mac, linux, 123)?)?.ok
+}
+
+priv fn torture_claim_handle() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "claim receipt setup or decoding failed"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_handle_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "shared.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        t_write(std.path.join(peer, "shared.txt"), "changed\n")?
+        let label = "/Users/fixture/private /home/fixture/sensitive-marker"
+        let conflict = provide { std.sys.Stdio.Capture } {
+            let code = run_claim_check_cli(["claim-check", "--handle", "--repo", repo.clone(),
+                "--branch", label.clone(), "--files", "shared.txt", "--fail-on-conflict", "--json"])
+            let raw = std.sys.Stdio.Capture.stdout_text()?.trim()
+            let env = bsafe.handle.decode_envelope(raw)?
+            let receipt = std.json.decode<ClaimReceipt>(env.payload_json)?
+            code == 1 && !env.ok && env.kind == .Diff && receipt.total_warnings > 0
+                && !raw.contains("/Users/") && !raw.contains("/home/") && !raw.contains("sensitive-marker")
+        }
+        let missing = provide { std.sys.Stdio.Capture } {
+            let code = run_claim_check_cli(["claim-check", "--repo", label.clone(), "--handle"])
+            let raw = std.sys.Stdio.Capture.stdout_text()?.trim()
+            let env = bsafe.handle.decode_envelope(raw)?
+            code == 2 && !env.ok && std.json.decode<ClaimReceipt>(env.payload_json)?.error
+                && !raw.contains("/Users/") && !raw.contains("/home/") && !raw.contains("sensitive-marker")
+        }
+        let patch = std.sys.EnvPatch.new().set("BDIFF_OFF", "1")?
+        let disabled = provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+            let code = run_claim_check_cli(["claim-check", "--handle"])
+            let env = bsafe.handle.decode_envelope(std.sys.Stdio.Capture.stdout_text()?.trim())?
+            code == 0 && !env.ok && std.json.decode<ClaimReceipt>(env.payload_json)?.disabled
+        }
+        detail = "strict conflict=$conflict invalid repo=$missing disabled=$disabled"
+        conflict && missing && disabled
+    }
+    TortureCaseResult { id: "torture_19_claim_handle", name: "Private, decodable claim receipts",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "claim_handle_cli" {
+    provide { std.sys.Host } {
+        let result = torture_claim_handle()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}

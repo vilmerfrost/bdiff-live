@@ -3,7 +3,19 @@
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
 </picture>
 
-## Version 1.7.0
+## Version 1.8.0
+
+For a bprep pipeline, run `bdiff-live claim-check --files src/ --handle`.
+This writes one `bsafe.handle.HandleEnvelope` of kind `diff` to stdout.
+Decode it with `bsafe.handle.decode_envelope`. The JSON payload reports
+`version`, `disabled`, `error`, `files_checked`, `excluded_files` (fenced paths),
+`historical_skipped` and `total_warnings`. The receipt hashes checkout and claim
+identifiers. It omits file names, branch names and diagnostic text.
+
+`ok` requires a nonempty check with no errors, fenced paths or warnings.
+A disabled check still exits 0. Conflicts exit 1 only with `--fail-on-conflict`.
+An incomplete scan exits 2. `--handle` takes precedence over `--json`.
+Use `--json` alone for full details. This release pins `bsafe` and `btelemetry` 0.4.0.
 
 Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` to override inference with files or directory prefixes. End a prefix with `/` if the directory exists only on a peer.
 
@@ -125,7 +137,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (18/18). It creates its own Git fixtures and can run from outside a repository.
+The release gate is `./bdiff-live torture-check --all` (19/19). It creates its own Git fixtures and can run from outside a repository.
 
 ## Build
 
