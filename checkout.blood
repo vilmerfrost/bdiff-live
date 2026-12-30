@@ -40,7 +40,7 @@ priv fn checkout(path: str) -> Checkout needs { std.sys.Fs } {
 }
 
 priv fn claim_branch_for(ctx: Checkout, branch: str) -> str needs { std.sys.Fs } {
-    if !branch.is_empty() || ctx.dir == ctx.common { return branch.clone() }
+    if !branch.is_empty() { return branch.clone() }
     let head = (read_disk_text_safe_bounded(std.path.join(ctx.dir, "HEAD"), 1024) ?? "").trim()
     if is_secret_fenced_path(head) { return "" }
     if head.starts_with("ref: refs/heads/") { return head[16..head.len()].clone() }
@@ -90,6 +90,38 @@ priv fn registry_mtime(common: str) -> i64 needs { std.sys.Fs } {
         .Ok(st) => st.modified.ns,
         .Err(_) => 0i64,
     }
+}
+
+// A worktree watcher has no file events for standalone branches. Fall back
+// to Git when any such ref exists, including packed and nested names.
+priv fn watched_heads(ctx: Checkout, cache: ClaimCacheFile) -> bool needs { std.sys.Fs } {
+    if cache.duplicate_tips { return false }
+    let names = Set.new<str>()
+    for branch in cache.branches { names.insert(branch.clone()) }
+    let root = std.path.join(ctx.common, "refs/heads")
+    let dirs: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let prefix = dirs.pop() ?? ""
+        let entries = match try std.sys.Fs.list(std.path.join(root, prefix)) {
+            .Ok(v) => move v,
+            .Err(_) => return false,
+        }
+        for item in entries {
+            let name = "$prefix${item.name}"
+            if item.kind == .Dir { dirs.push("$name/") }
+            else if !names.contains(name) { return false }
+        }
+    }
+    let packed = std.path.join(ctx.common, "packed-refs")
+    if std.sys.Fs.exists(packed) ?? true {
+        let contents = match read_disk_text_safe_bounded(packed, 4194304) { .Some(s) => s, .None => return false }
+        for line in contents.lines() {
+            if (try line.find(" refs/heads/")) is .Ok(pos) {
+                if !names.contains(line[(pos+12)..line.len()]) { return false }
+            }
+        }
+    }
+    true
 }
 
 priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock } {

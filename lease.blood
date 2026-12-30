@@ -1,0 +1,72 @@
+namespace bdiff_live
+
+// One renewable advisory lease per checkout. A missing or expired lease is
+// independent of Git status. A release only removes the caller's own file.
+@derive(std.Json)
+priv struct Lease {
+    owner: str,
+    branch: str,
+    paths: Vec<str>,
+    expires: u64,
+}
+
+priv fn lease_dir(ctx: Checkout) -> str {
+    std.path.join(ctx.common, "bdiff-live-claims")
+}
+
+priv fn lease_key(ctx: Checkout) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(ctx.dir)))
+}
+
+priv fn change_lease(ctx: Checkout, branch: str, paths: Vec<str>, release: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if ctx.common.is_empty() || (!release && paths.is_empty()) { return false }
+    let dir = lease_dir(ctx)
+    if !release { let _made = try std.sys.Fs.create_dir(dir) }
+    let info = match try std.sys.Fs.lstat(dir) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return release,
+        .Err(_) => return false,
+    }
+    if info.kind != .Dir { return false }
+    let key = lease_key(ctx)
+    let path = "$dir/$key.json"
+    if release {
+        return match try std.sys.Fs.remove(path) {
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => true,
+            .Err(_) => false,
+        }
+    }
+    let lease = Lease { owner: key, branch: branch.clone(), paths: paths.clone(), expires: now_wall_ms() + 1800000 }
+    let body = std.json.encode(lease)
+    body.len() <= 1048576 && (try std.sys.Fs.write_atomic(path, std.bytes.of_str(body))) is .Ok(_)
+}
+
+priv fn lease_matches(ctx: Checkout, files: Vec<str>, mut matches: Vec<ClaimHeadsUp>, mut seen: Set<str>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if ctx.common.is_empty() || files.is_empty() { return }
+    let dir = lease_dir(ctx)
+    if (try std.sys.Fs.lstat(dir)) is .Ok(info) {
+        if info.kind != .Dir { return }
+    } else { return }
+    let caller = lease_key(ctx)
+    let prefixes = prefix_claims(files, ctx.root)
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.ends_with(".json") || entry.name == "$caller.json" { continue }
+        let body = read_disk_text_safe_bounded(std.path.join(dir, entry.name), 1048576) ?? ""
+        if (try std.json.decode<Lease>(body)) is .Ok(lease) {
+            if lease.expires <= now_wall_ms() || is_secret_fenced_path(lease.branch) { continue }
+            for path in lease.paths {
+                if is_secret_fenced_path(path) { continue }
+                for file in files {
+                    if path != file && !within_prefix(path, prefixes) && !(path.ends_with("/") && file.starts_with(path)) && path != "." { continue }
+                    push_heads_up(mut matches, mut seen, ClaimHeadsUp {
+                        kind: "CLAIM_HELD", detector: "lease", severity: "warning", other_lane: lease.branch.clone(),
+                        other_file: path.clone(), other_line: 0, claimed_file: file.clone(), claimed_line: 0,
+                        change: "advisory lease until ${lease.expires} ms UTC", reference: "claimed file",
+                        summary: "Advisory claim held", line: "",
+                    })
+                }
+            }
+        }
+    }
+}

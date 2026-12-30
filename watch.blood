@@ -70,6 +70,8 @@ pub struct LaneClaimSnapshot {
 
 @derive(std.Json)
 pub struct ClaimCacheFile {
+    pub branches: Vec<str> = [],
+    pub duplicate_tips: bool = false,
     pub version: str,
     pub repo: str,
     pub base: str,
@@ -587,9 +589,13 @@ priv fn persist_watch_alerts(
 
     // Build & persist compact secret-fenced claim_cache.json for <2 ms `bdiff-live claim-check`
     let landed_lanes = Vec.new<str>()
+    let branches = Vec.new<str>()
+    let clean_heads = Set.new<str>()
+    let duplicate_tips = false
     let claim_lanes: Vec<LaneClaimSnapshot> = []
     let claim_sig_buf = std.bytes.Bytes.with_capacity(256u64)
     for wi in 0..state.worktrees.len() {
+        branches.push(state.worktrees[wi].branch.clone())
         if state.worktrees[wi].files.len() == 0u64 {
             if state.worktrees[wi].clean_landed { landed_lanes.push(state.worktrees[wi].lane_name.clone()) }
             continue
@@ -630,7 +636,9 @@ priv fn persist_watch_alerts(
             }
         }
         if !c_files.is_empty() || !c_changes.is_empty() {
-            claim_sig_buf.push_str("tip=$clean_tip_secs\n")
+            let head = state.worktrees[wi].head_sha
+            if clean_tip_secs > 0 && !clean_heads.insert(head.clone()) { duplicate_tips = true }
+            claim_sig_buf.push_str("tip=$clean_tip_secs:$head\n")
             claim_lanes.push(LaneClaimSnapshot {
                 clean_tip_secs,
                 lane: state.worktrees[wi].lane_name.clone(),
@@ -647,6 +655,7 @@ priv fn persist_watch_alerts(
         state.last_claim_cache_sig = claim_sig
         state.claim_cycle = state.cycle
         let claim_cache = ClaimCacheFile {
+            branches, duplicate_tips,
             version: version(),
             repo: state.repo_path.clone(),
             base: state.base_ref.clone(),

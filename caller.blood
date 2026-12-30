@@ -1,0 +1,28 @@
+namespace bdiff_live
+
+// Move each pair in and out so neither blobs nor file lists are copied.
+// A planned claim with no caller edits uses direct and contract checks alone.
+priv fn compare_caller(mut disc: DiscoveryResult, branch: str) -> Vec<CollisionAlert> needs { std.sys.Process } {
+    let alerts = Vec.new<CollisionAlert>()
+    let lanes = std.mem.replace(mut disc.active, [])
+    let rest = Vec.new<WorktreeInfo>()
+    for lane in move lanes {
+        if is_same_lane(lane.lane_name, lane.branch, branch) { disc.active.push(move lane) }
+        else { rest.push(move lane) }
+    }
+    if !disc.active.is_empty() {
+        if !disc.remote.is_empty() {
+            let report = analyze_collisions(disc, 0)
+            alerts = move report.alerts
+        }
+        let remotes = std.mem.replace(mut disc.remote, [])
+        for peer in move rest {
+            disc.active.push(move peer)
+            let report = analyze_collisions(disc, 0)
+            for alert in move report.alerts { alerts.push(move alert) }
+            let _peer = try disc.active.pop()
+        }
+        disc.remote = move remotes
+    }
+    alerts
+}

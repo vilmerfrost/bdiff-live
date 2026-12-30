@@ -1,7 +1,7 @@
 namespace bdiff_live
 
 // One version source for --version and the hub's in-process binary inventory.
-priv const VERSION_BANNER: str = "bdiff-live 1.6.0"
+priv const VERSION_BANNER: str = "bdiff-live 1.7.0"
 
 pub fn version() -> str {
     VERSION_BANNER["bdiff-live ".len()..VERSION_BANNER.len()].clone()
@@ -12,7 +12,9 @@ pub fn run_scan(
     base_ref: str,
     base_explicit: bool,
 ) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
-    run_scan_with_options(repo_path, base_ref, base_explicit, default_scan_options())?
+    let opts = default_scan_options()
+    opts.local_branches = true
+    run_scan_with_options(repo_path, base_ref, base_explicit, opts)?
 }
 
 pub fn run_scan_with_options(
@@ -79,14 +81,19 @@ Use this instead of comparing worktree diffs by hand.
 
 Common      --repo PATH (default .)  --base main  --json  --help  --version
 scan        [--merge-remote PATH]... [--active-only|--include-stale] [--max-age DAYS]
-            [--branches A,B] [--max-file-kb 256] [--include-lockfiles]
-claim-check --files A,B [--merge-remote PATH]... [--alerts-dir PATH] [--branch NAME]
-            [--all] [--include-historical] [--verbose]
+            [--branches A,B] [--max-file-kb 256] [--include-lockfiles] [--fail-on-conflict]
+claim-check [--from-git | --files A,B] [--fail-on-conflict] [--merge-remote PATH]... [--alerts-dir PATH] [--branch NAME]
+            [--all|--include-stale] [--include-historical] [--verbose]
+            Default --from-git includes branch changes, staged, unstaged and untracked paths.
+            Repeat --files for explicit files or directory prefixes. Explicit paths win.
             Dirty worktrees and unmerged tips from the last 14 days. See historical_skipped.
             --all includes older tips. --include-historical also lists landed tip paths.
             Live conflicts show file:line. Landed tip matches are HISTORICAL_OVERLAP.
             Show up to 5 warnings per peer and 20 total. --verbose shows every warning.
-export-active [--active-only] [--host NAME]
+claim       --hold [--files A,B | --from-git] (30 minute advisory lease) or --release
+export-active [--active-only] [--host NAME] [--json] (source-free JSON, under 50 KB)
+scan and claim-check use active peers by default. --fail-on-conflict exits 1 on a finding.
+JSON includes coverage, elapsed_ms, severity, cache_age_ms, stale_peer_count and omitted_count.
 watch       [--alerts-dir PATH] [--debounce-ms 300] [--once] [--max-cycles N] [--timeout-ms N]
 alerts      [--alerts-dir PATH] [--worktree PATH|--branch NAME]
 train-order [--branches A,B] [--alerts-dir PATH]
@@ -95,9 +102,10 @@ torture-check [--all]
 
 Watch prints its directory first. All worktrees share the common Git directory default.
 Claims and train-order use a complete live cache (heartbeat within 5 seconds) or scan.
-Linked worktrees infer --branch. Overlaps show peer folders, edit state and known ranges.
-MCP defaults repo to the server working directory and accepts files, paths or path.
-Scan skips worktrees idle for 7 days, or clean merged worktrees idle for 1 day.
+All checkouts infer --branch. Overlaps show peer folders, edit state and known ranges.
+MCP bdiff_live_claim_check and bdiff_live_scan default to the server working directory.
+Claims infer files unless files, paths, file or path is supplied.
+Scan skips worktrees idle for 7 days and clean merged peers. Claims keep dirty peers at any age.
 An unreadable peer keeps other results visible and exits 2.
 "#
 }
@@ -412,6 +420,9 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
 
     let alerts_dir = ""
     let files: Vec<str> = []
+    let hold = false
+    let release = false
+    let strict = false
     let all = false
     let include_historical = false
     let verbose = false
@@ -431,7 +442,18 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         } else if arg == "--json" {
             json_mode = true
             i = i + 1u64
-        } else if arg == "--include-historical" {
+        } else if arg == "--from-git" {
+            i = i + 1
+        } else if arg == "--fail-on-conflict" {
+            strict = true
+            i = i + 1
+        } else if arg == "--hold" && args[0] == "claim" {
+            hold = true
+            i = i + 1
+        } else if arg == "--release" && args[0] == "claim" {
+            release = true
+            i = i + 1
+        } else if arg == "--include-historical" || arg == "--include-stale" {
             include_historical = true
             i = i + 1
         } else if arg == "--all" {
@@ -504,11 +526,13 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         }
     }
 
-    if files.is_empty() {
-        std.sys.Stdio.eprintln("claim-check needs --files PATH")
-        return usage_error(args)
-    }
     if repo_path.is_empty() { repo_path = "." }
+    if args[0] == "claim" && hold == release { return usage_error(args) }
+    if release {
+        if !change_lease(checkout(repo_path), "", [], true) { return cli_problem(json_mode, "cannot release claim") }
+        if json_mode { write_stdout_str("{\"lease\":\"released\"}\n") }
+        return 0u8
+    }
     if alerts_dir.is_empty() { alerts_dir = default_alerts_dir_for_repo(repo_path) }
     let res = run_claim_check(ClaimCheckOptions {
         all, include_historical, verbose,
@@ -516,12 +540,17 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         alerts_dir: move alerts_dir,
         files: move files,
         branch: move branch,
-        repo_path: move repo_path,
+        repo_path: repo_path.clone(),
         base_ref: move base_ref,
         base_explicit,
         json_mode,
     })
 
+    if hold && res.error.is_empty() && !(strict && res.total_warnings > 0) {
+        if !change_lease(checkout(repo_path), res.branch, res.files, false) { return cli_problem(json_mode, "cannot hold claim for empty or unwritable scope") }
+        res.lease = "held"
+        if !json_mode { std.sys.Stdio.eprintln("advisory claim held for 30 minutes") }
+    }
     let unchecked = !res.error.is_empty()
     if unchecked {
         std.sys.Stdio.eprintln("bdiff-live claim-check: ${res.error}")
@@ -544,7 +573,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             }
         }
     }
-    if unchecked { 2u8 } else { 0u8 }
+    if unchecked { 2u8 } else if strict && res.total_warnings > 0 { 1u8 } else { 0u8 }
 }
 
 priv fn run_train_order_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
@@ -758,7 +787,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     if first == "alerts" {
         return run_alerts_cli(args)
     }
-    if first == "claim-check" {
+    if first == "claim-check" || first == "claim" {
         return run_claim_check_cli(args)
     }
     if first == "train-order" {
@@ -787,7 +816,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     }
     let exporting = first == "export-active"
     if first != "scan" && !exporting {
-        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'export-active', 'watch', 'alerts', 'claim-check', 'train-order', 'mcp', or 'torture-check')")
+        std.sys.Stdio.eprintln("bdiff-live: unknown command '$first' (expected 'scan', 'export-active', 'watch', 'alerts', 'claim-check', 'claim', 'train-order', 'mcp', or 'torture-check')")
         std.sys.Stdio.eprintln(usage_text())
         return usage_error(args)
     }
@@ -797,6 +826,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
     let base_explicit = false
     let json_mode = false
     let scan_opts = default_scan_options()
+    scan_opts.local_branches = !exporting
+    let strict = false
     let host = ""
 
     let i: u64 = 1
@@ -808,6 +839,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
         } else if arg == "--json" {
             json_mode = true
             i = i + 1u64
+        } else if arg == "--fail-on-conflict" && !exporting {
+            strict = true
+            i = i + 1
         } else if arg == "--host" && exporting {
             if i + 1 >= args.len() { return usage_error(args) }
             host = args[i + 1].clone()
@@ -945,7 +979,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             }
             if host.is_empty() { host = std.sys.Env.hostname() ?? "host" }
             let disc = discover_worktrees_with_options(repo_path, base_ref, base_explicit, scan_opts)?
-            if !disc.error.is_empty() { std.sys.Stdio.eprintln(disc.error); return 2u8 }
+            if !disc.error.is_empty() { return cli_problem(json_mode, disc.error) }
             write_stdout_str(export_active(disc, host)?)
             return 0u8
         }
@@ -959,24 +993,20 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             std.sys.Stdio.eprintln("bdiff-live scan: ${report.error}")
             return 2u8
         }
-        0u8
+        if strict && !report.alerts.is_empty() { 1u8 } else { 0u8 }
     } catch {
-        ScanError.InvalidRepo { path, reason } => {
-            std.sys.Stdio.eprintln("bdiff-live: invalid repo '$path': $reason")
-            1u8
-        },
-        ScanError.InvalidBase { base_ref, reason } => {
-            std.sys.Stdio.eprintln("bdiff-live: invalid base '$base_ref': $reason")
-            1u8
-        },
-        ScanError.GitFailed { message } => {
-            std.sys.Stdio.eprintln("bdiff-live: $message")
-            1u8
-        },
+        err => cli_problem(json_mode, claim_check_failed("", move err).error)
     }
 }
 
+priv fn cli_problem(json: bool, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bdiff-live: $message")
+    if json { write_stdout_str("{\"error\":${std.json.encode(message)},\"severity\":\"error\"}\n") }
+    2u8
+}
+
 priv fn usage_error(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.contains("--json") { write_stdout_str("{\"error\":\"invalid arguments\",\"severity\":\"error\"}\n") }
     let cmd = telemetry_cmd(args)
     let hint = if cmd.is_empty() { "" } else { " $cmd" }
     std.sys.Stdio.eprintln("Try bdiff-live$hint --help")
@@ -1000,6 +1030,7 @@ priv fn checked_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, st
                 return usage_error(args)
             }
             if a == "${flag}=" || (a == flag && flag != "--json" && flag != "--all" && flag != "--once" && flag != "--verbose"
+                && flag != "--from-git" && flag != "--hold" && flag != "--release" && flag != "--fail-on-conflict"
                 && flag != "--include-historical" && flag != "--include-stale" && flag != "--active-only" && flag != "--include-lockfiles"
                 && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].trim().is_empty())) {
                 std.sys.Stdio.eprintln("unknown flag or missing value for $flag")
@@ -1041,7 +1072,7 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" { return "help" }
     if first == "-V" || first == "--version" || first == "version" { return "version" }
-    for known in ["scan", "export-active", "watch", "alerts", "claim-check", "train-order", "mcp", "torture-check"] {
+    for known in ["scan", "export-active", "watch", "alerts", "claim-check", "claim", "train-order", "mcp", "torture-check"] {
         if first == known { return known.clone() }
     }
     ""
@@ -1081,5 +1112,5 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.6.0")
+    assert(version() == "1.7.0")
 }

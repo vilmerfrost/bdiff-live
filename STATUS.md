@@ -1,8 +1,12 @@
 # bdiff-live Status
 
-- **Version:** `1.6.0`
+- **Version:** `1.7.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — The `17/17` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures and agent diagnostics.
+- **Status** — The `18/18` torture gate covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures and agent diagnostics.
+
+### Changes in 1.7.0
+
+- Infer caller scope from Git and report coverage. Compare active branches, group clean tips, stream path records and reuse immutable comparisons. Require qualified evidence for common symbols. Add advisory leases, strict exits and MCP aliases.
 
 ### Changes in 1.6.0
 
@@ -45,7 +49,7 @@
   - `main.blood` — CLI (`bdiff-live scan`, `bdiff-live watch`, `bdiff-live alerts`, `bdiff-live claim-check`, `bdiff-live train-order`, `bdiff-live mcp`, `bdiff-live torture-check`), text/JSON formatters, and timing.
   - `diff_tests.blood` — 20 unit, real multi-worktree git integration, and Round 1–2 adversarial torture tests covering all 5 detectors, clean auto-merge 0-false-positive verification, `--json` round-trip, secret-fence isolation, `parse_incomplete`, strict read-only verification, and all 8 torture suites.
 
-## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `17/17 PASS`
+## Adversarial Torture Suite (`./bdiff-live torture-check --all`) — `18/18 PASS`
 
 | Suite | Result | Verified Invariants |
 |---|---|---|
@@ -61,11 +65,12 @@
 | `torture_10_cross_host` | PASS | Two repositories exchange active manifests in both directions. Each scan reports four shared paths, one signature break, two migration collisions and three manifest keys. |
 | `torture_11_sql_ddl_forms` | PASS | Two lanes collide through `CREATE UNLOGGED TABLE`, `CREATE TEMPORARY TABLE IF NOT EXISTS`, a `DROP TABLE` list and DDL behind `'C:\'`. |
 | `torture_12_landed_claims` | PASS | Live and cached claims count clean landed peers, keep dirty and unmerged work visible, and report repeated file overlaps once. The historical option adds landed tip paths in the CLI and MCP. |
-| `torture_13_claim_scale` | PASS | 64 peers, 31 historical skips, 25 active warnings, 20 shown by default, 56 with both overrides. Unrelated paths stay out of analysis. The check measures live latency and suite RSS. |
+| `torture_13_claim_scale` | PASS | 64 peers, 31 historical skips, 25 active warnings, 20 shown by default, 26 groups with both overrides, including 31 identical clean tips. Unrelated paths stay out of analysis. The check measures live latency and suite RSS. |
 | `torture_14_peer_versions` | PASS | 120 lanes, late required argument and caller, text conflicts, bounded comparisons and packed refs. |
 | `torture_15_watch_freshness` | PASS | New worktree, expired cache, merge order, oversized file, linked caller, shared blobs and event volume. |
 | `torture_16_peer_discovery` | PASS | Dirty merged peers, 40 nested files, binary overlap, pruned and corrupt peers, MCP aliases and compact JSON. |
 | `torture_17_agent_cli` | PASS | Shared default, unknown lane, symlinked absolute path, committed ranges and exit 2 diagnostics. |
+| `torture_18_scoped_tips` | PASS | 99 peers, 2,048 unrelated paths, grouped tips, qualified calls, Git scope, coverage, cache reuse and a 512 MiB RSS limit. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
 - **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree --stdin -r --no-renames -z` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.

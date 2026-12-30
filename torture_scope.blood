@@ -1,0 +1,106 @@
+namespace bdiff_live
+
+priv fn torture_scoped_tips() -> TortureCaseResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_scoped_tips_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write("$repo/shared.txt", "base\n")?
+        t_write("$repo/api.ts", "export function run(x: number) { return x }\n")?
+        t_commit(repo, "base")?
+        let _dead = t_git(repo, ["branch", "landed"])?
+        t_worktree(repo, peer, "peer")?
+        t_write("$peer/shared.txt", "peer\n")?
+        t_write("$peer/api.ts", "export function run(x: number, y: number) { return x + y }\n")?
+        let noise = Vec.new<(str, str)>()
+        for i in 0..2048 { noise.push(("bulk/file$i.txt", "unrelated $i\n")) }
+        bsafe.fixture.write_fixture_tree(peer, noise)?
+        t_commit(peer, "active")?
+        for i in 0..49 { let _alias = t_git(repo, ["branch", "alias$i", "peer"])? }
+        // Independent heads force 50 separate tree walks even with tip grouping.
+        for i in 0..49 {
+            let sha = t_git(repo, ["commit-tree", "peer^{tree}", "-p", "main", "-m", "other$i"])?.trim()
+            let _branch = t_git(repo, ["branch", "other$i", sha])?
+        }
+        let _switch = t_git(repo, ["switch", "-c", "caller"])?
+        t_write("$repo/branch.txt", "committed\n")?
+        t_commit(repo, "branch")?
+        t_write("$repo/staged.txt", "index\n")?
+        let _add = t_git(repo, ["add", "staged.txt"])?
+        t_write("$repo/shared.txt", "caller\n")?
+        t_write("$repo/untracked,one.txt", "new\n")?
+        t_write("$repo/client.ts", "import { run } from './api'\nconst cost = run(1)\n")?
+        t_write("$repo/unrelated.ts", "import { other } from './api'\nconst cost = other.run(1)\n")?
+        let opts = audit_claim(repo, "", "")
+        opts.files = []
+        opts.verbose = true
+        let first = run_claim_check(opts)
+        let warm = run_claim_check(opts)
+        let inferred = first.files.contains("branch.txt") && first.files.contains("staged.txt")
+            && first.files.contains("untracked,one.txt") && first.files.contains("shared.txt")
+            && first.coverage.scanned == 6 && first.coverage.requested_scope == "from-git"
+        let grouped = false
+        let proof = false
+        let quiet = true
+        for item in first.matches {
+            if item.peer_count == 50 && item.kind == "TEXT_CONFLICT" { grouped = true }
+            if item.kind == "SEMANTIC_BREAK" && item.evidence == "const cost = run(1)" { proof = true }
+            if item.claimed_file == "unrelated.ts" || item.other_lane == "landed" || item.other_lane == "caller" { quiet = false }
+        }
+        let ranked = !first.matches.is_empty() && first.matches[0].kind == "TEXT_CONFLICT"
+        let peak = std.perf.peak_rss_bytes() ?? 0u64
+        detail = "99 peers x 2048 paths, inferred=$inferred grouped=$grouped quiet=$quiet proof=$proof ranked=$ranked matches=${first.matches.len()} cached=${warm.cache_hits} cold=${first.elapsed_ms}ms warm=${warm.elapsed_ms}ms peak_rss_bytes=$peak error=${first.error}"
+        inferred && grouped && quiet && ranked && proof && first.error.is_empty() && warm.error.is_empty()
+            && warm.cache_hits >= 50 && first.matches.len() == warm.matches.len() && peak > 0 && peak < 536870912
+    }
+    TortureCaseResult { id: "torture_18_scoped_tips", name: "Git scope, active tips, qualified calls, coverage and peak RSS",
+        passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "leases_prefixes_strict_and_mcp_aliases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_lease_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write("$repo/base.txt", "original\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_claim_check_cli(["claim", "--hold", "--repo", peer.clone(), "--files", "src/"]) == 0
+            let check = run_claim_check(audit_claim(repo, "", "src/future.txt"))
+            assert check.matches.len() == 1 && check.matches[0].kind == "CLAIM_HELD"
+            assert run_claim_check_cli(["claim", "--release", "--repo", peer.clone()]) == 0
+            assert run_claim_check(audit_claim(repo, "", "src/future.txt")).matches.is_empty()
+            std.sys.Fs.make_dir_all("$peer/src")?
+            t_write("$peer/src/note.txt", "peer only\n")?
+            let prefix = run_claim_check(audit_claim(repo, "", "src/"))
+            assert prefix.matches.len() == 1 && prefix.matches[0].other_file == "src/note.txt"
+            t_write("$repo/base.txt", "caller\n")?
+            t_write("$peer/base.txt", "peer\n")?
+            assert run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--fail-on-conflict"]) == 1
+            assert run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--from-git", "--files", "other.txt", "--fail-on-conflict"]) == 0
+            for name in ["bdiff_live_scan", "bdiff_live_claim_check"] {
+                let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{\"repo\":${std.json.encode(repo)},\"fail_on_conflict\":true}}}"
+                let reply = std.json.decode<AuditReply>(handle_mcp_message(request, "") ?? "{}")?
+                assert reply.result.isError && reply.result.content[0].text.contains("TEXT_CONFLICT")
+                assert reply.result.content[0].text.contains("coverage")
+            }
+        }
+    }
+}
+
+test "scoped_tips_and_evidence" {
+    provide { std.sys.Host } {
+        let result = torture_scoped_tips()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}

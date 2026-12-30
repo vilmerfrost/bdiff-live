@@ -25,14 +25,14 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bdiff_live" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bdiff-live")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bdiff-live 1.6.0"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bdiff-live 1.7.0"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("--include-historical") && help.contains("historical_skipped")
             assert cli_probe(["claim-check", "--files", "AGENTS.md", "--json", "--include-historical"], 0u8)?.contains("historical_skipped")
             assert help.contains("--verbose") && help.contains("14 days")
             assert cli_probe(["claim-check", "--files", "AGENTS.md", "--all", "--verbose", "--json"], 0u8)?.contains("total_warnings")
             assert help.contains("splitting work between parallel agents") && help.contains("claim-check --files AGENTS.md")
-            for sub in "scan claim-check export-active train-order alerts mcp watch torture-check version".split(" ") {
+            for sub in "scan claim-check claim export-active train-order alerts mcp watch torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 let bad_flag = cli_probe([sub.clone(), "--bogus"], 2u8)?
                 assert bad_flag.contains("--bogus") && bad_flag.contains("Try bdiff-live $sub --help")
@@ -45,7 +45,7 @@ test "cli_contract_bdiff_live" {
                 (["claim-check", "--verbose", "--verbose"], "--verbose"),
                 (["claim-check", "--all", "--all"], "--all"),
                 (["claim-check", "--include-historical", "--include-historical"], "--include-historical"),
-                (["claim-check"], "--files"),
+                (["claim-check", "--from-git", "--from-git"], "--from-git"),
             ]
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?

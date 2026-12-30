@@ -8,7 +8,7 @@ pub const CAT_FILE_STDIN_BUDGET_BYTES: u64 = 32768
 pub const CAT_FILE_MAX_SPECS_PER_CHUNK: u64 = 750
 priv const MAX_SCAN_BLOBS: u64 = 1500
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum FileChangeKind {
     Added,
     Modified,
@@ -25,6 +25,8 @@ pub enum FileSkipKind {
 }
 
 pub struct ScanOptions {
+    pub local_branches: bool = false,
+    pub stream_claim: bool = false,
     pub claim_paths: Vec<str> = [],
     pub claim_branch: str = "",
     // Implicit claims also exclude commits already in the claimant's checkout.
@@ -60,6 +62,8 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
         brs.push(b.clone())
     }
     ScanOptions {
+        local_branches: opts.local_branches,
+        stream_claim: opts.stream_claim,
         watch_snapshot: opts.watch_snapshot,
         claim_target: opts.claim_target.clone(),
         claim_paths: opts.claim_paths.clone(),
@@ -88,6 +92,7 @@ pub struct ChangedFile {
 }
 
 pub struct WorktreeInfo {
+    pub peer_count: u64 = 1,
     pub path: str,
     pub branch: str,
     pub lane_name: str,
@@ -99,6 +104,7 @@ pub struct WorktreeInfo {
 }
 
 pub struct KnownWorktree {
+    pub peer_count: u64 = 1,
     pub clean_landed: bool = false,
     pub tip_secs: i64 = 0,
     pub path: str,
@@ -111,6 +117,9 @@ pub struct KnownWorktree {
 }
 
 pub struct DiscoveryResult {
+    pub claim_matches: Vec<ClaimHeadsUp> = [],
+    pub cache_hits: u64 = 0,
+    pub cache_age_ms: u64 = 0,
     pub error: str = "",
     pub remote: Vec<ActiveLane> = [],
     pub repo_path: str,
@@ -151,6 +160,7 @@ priv struct DirtyEntry {
     is_untracked: bool,
 }
 
+@derive(std.Json)
 priv struct DiffTreeEntry {
     path: str,
     kind: FileChangeKind,
@@ -963,7 +973,7 @@ priv fn parse_ref_commit_dates(stdout: str) -> Map<str, i64> {
         }
         if (try line.find(" ")) is .Ok(sp) {
             let sha = line[0..sp].trim()
-            let ts_str = line[(sp + 1u64)..line.len()].trim()
+            let ts_str = line[(sp + 1u64)..line.len()].trim().split(" ")[0]
             if !sha.is_empty() {
                 let parsed: Option<u64> = try std.num.parse_u64(ts_str)
                 if parsed is .Some(u) {
@@ -1066,7 +1076,7 @@ pub fn discover_worktrees_with_options(
         git_cmd(repo_path, ["rev-parse", "--verify", "$requested_base^{commit}"]),
         git_path_cmd(repo_path, ["worktree", "list", "--porcelain"]),
         git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
-        git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix)", "refs/heads"]),
+        git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix) %(refname:strip=2)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--contains=$requested_base", "--format=%(objectname)", "refs/heads"]),
     ]
     if !opts.claim_target.is_empty() && opts.claim_target != requested_base {
@@ -1169,7 +1179,7 @@ pub fn discover_worktrees_with_options(
             filtered_skipped = filtered_skipped + 1u64
             continue
         }
-        // Smart pre-Wave-2 stale filtering (O(1) lstat, zero git status spawn for stale worktrees!)
+        // Full scans use the configured inactivity limit. Claims always probe status.
         // Only applies when branch_allow is empty (explicit --branches always scans requested branches unless --max-age also filters)
         let check_age = age_limit_secs > 0i64 && (branch_allow.is_empty() || opts.max_age_days > 0u64)
         let is_merged_behind = merged_shas.contains(wt.head_sha) && !wt.head_sha.is_empty() && wt.head_sha != base_sha
@@ -1177,7 +1187,7 @@ pub fn discover_worktrees_with_options(
         if opts.claim_paths.is_empty() && (check_age || skip_idle_merged) && marker is .Ok(_) && !wt.is_prunable {
             let last_act = worktree_last_activity_secs(wt, commit_dates)
             if check_age && last_act > 0i64 && now_secs > last_act && (now_secs - last_act) > age_limit_secs {
-                stale_skipped = stale_skipped + 1u64
+                stale_skipped = stale_skipped + 1
                 continue
             }
             if skip_idle_merged && last_act > 0i64 && now_secs > last_act && (now_secs - last_act) > 86400i64 {
@@ -1187,6 +1197,28 @@ pub fn discover_worktrees_with_options(
         candidates.push(move wt)
     }
 
+    // The worktree registry wins over branch-only activity. Never synthesize
+    // a second clean peer for a dirty, inaccessible or filtered checkout.
+    let physical = candidates.len()
+    if opts.local_branches {
+        let linked = Set.new<str>()
+        for wt in parse_worktree_porcelain(wave1_outs[1].stdout) { linked.insert(wt.branch.clone()) }
+        if !exit_is_ok(wave1_outs[3].status) { fail ScanError.GitFailed { message: "cannot list local branches" } }
+        for line in wave1_outs[3].stdout.lines() {
+            let ref_parts = line.split(" ")
+            if ref_parts.len() != 3 || linked.contains(ref_parts[2]) || ref_parts[2] == base_ref { continue }
+            let tip = ref_parts[0]
+            let wt = RawWorktree { path: "", head_sha: tip.clone(), branch: ref_parts[2].clone(),
+                is_bare: false, is_prunable: false, is_detached: false }
+            if !worktree_matches_allowlist(wt, branch_allow) { continue }
+            total_worktrees = total_worktrees + 1
+            if !opts.include_stale && scope_stale(opts, commit_dates.lookup(tip) ?? 0i64, now_secs) && !merged_shas.contains(tip) {
+                stale_skipped = stale_skipped + 1
+                continue
+            }
+            candidates.push(move wt)
+        }
+    }
     if candidates.is_empty() {
         return DiscoveryResult {
             repo_path: repo_path.clone(),
@@ -1239,6 +1271,7 @@ pub fn discover_worktrees_with_options(
         let n_cands = candidates.len()
         let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(n_cands)
         for wt in candidates {
+            if wt.path.is_empty() { continue }
             // Use a stable working directory even if the peer is removed before spawn.
             let args: Vec<str> = ["-C", wt.path.clone(), "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all"]
             if !scope.paths.is_empty() {
@@ -1256,18 +1289,27 @@ pub fn discover_worktrees_with_options(
             e => fail ScanError.GitFailed { message: "batch worktree probe failed: $e" }
         }
 
+        let cache_dir = object_cache(repo_path)
+        let merge_bases: Map<str, str> = Map.new()
         let unique_heads = Vec.new<str>()
         let seen_heads = Set.new<str>()
         let commands = Vec.new<std.sys.Command>()
         for i in 0..n_cands {
             let wt = candidates[i]
             let head = wt.head_sha
-            if !exit_is_ok(wave2_outs[i].status) || head.is_empty() || merged_shas.contains(head)
+            if (i < physical && !exit_is_ok(wave2_outs[i].status)) || head.is_empty() || merged_shas.contains(head)
                 || contains_base.contains(head) { continue }
-            if !scope.paths.is_empty() && !opts.include_stale && wave2_outs[i].stdout.is_empty()
+            if !scope.paths.is_empty() && !opts.include_stale && (i >= physical || wave2_outs[i].stdout.is_empty())
                 && historical_tip(commit_dates.lookup(head) ?? 0i64, now_secs)
                 && wt.branch != opts.claim_branch && !wt.is_detached { continue }
             if seen_heads.insert(head.clone()) {
+                if !cache_dir.is_empty() {
+                    let saved = read_disk_text_safe_bounded("$cache_dir/$base_sha-$head.ancestor", 64) ?? ""
+                    if saved.len() == head.len() && std.enc.is_lower_hex(saved) {
+                        merge_bases.insert(head.clone(), move saved)
+                        continue
+                    }
+                }
                 unique_heads.push(head.clone())
                 commands.push(git_cmd(repo_path, ["merge-base", base_sha.clone(), head.clone()]))
             }
@@ -1277,19 +1319,20 @@ pub fn discover_worktrees_with_options(
         } catch {
             e => fail ScanError.GitFailed { message: "merge-base batch failed: $e" }
         }
-        let merge_bases: Map<str, str> = Map.new()
         merge_bases.insert(base_sha.clone(), base_sha.clone())
         for head in contains_base.items_view() { merge_bases.insert(head.clone(), base_sha.clone()) }
         for i in 0..unique_heads.len() {
             if exit_is_ok(bases[i].status) {
                 let mb = bases[i].stdout.trim()
                 if !mb.is_empty() {
+                    if !cache_dir.is_empty() { cache_store("$cache_dir/$base_sha-${unique_heads[i]}.ancestor", mb) }
                     merge_bases.insert(unique_heads[i].clone(), move mb)
                 }
             }
         }
 
         let used_lane_names: Set<str> = Set.new()
+        let representatives = Map.new<str, u64>()
         for i in 0..n_cands {
             let wt_head = candidates[i].head_sha.clone()
             let mb = if merged_shas.contains(wt_head) {
@@ -1316,7 +1359,7 @@ pub fn discover_worktrees_with_options(
                 commits_ahead: is_ahead,
             })
 
-            if !exit_is_ok(wave2_outs[i].status) {
+            if i < physical && !exit_is_ok(wave2_outs[i].status) {
                 let peer = candidates[i].path
                 // Only a missing marker proves the checkout is gone. Denied access is a probe error.
                 if (try std.sys.Fs.lstat(std.path.join(peer, ".git"))) is .Err(std.sys.IoError { kind: .NotFound, .. }) {
@@ -1328,7 +1371,7 @@ pub fn discover_worktrees_with_options(
                 }
                 continue
             }
-            let status_out = wave2_outs[i].stdout
+            let status_out = if i < physical { wave2_outs[i].stdout } else { "" }
             if status_out.is_empty() && idle_merged.contains(candidates[i].path) {
                 stale_skipped = stale_skipped + 1
                 continue
@@ -1343,13 +1386,23 @@ pub fn discover_worktrees_with_options(
                 continue
             }
             let dirty = parse_status_porcelain(status_out, scope)
-            if !scope.paths.is_empty() && !wt_head.is_empty() && !merged_shas.contains(wt_head) && !merge_bases.contains(wt_head) {
+            if !wt_head.is_empty() && !merged_shas.contains(wt_head) && !merge_bases.contains(wt_head) {
                 fail ScanError.GitFailed { message: "cannot resolve merge base for $wt_head" }
             }
 
             if !is_ahead && dirty.is_empty() {
                 clean_skipped = clean_skipped + 1u64
             } else {
+                if opts.local_branches && status_out.is_empty() && !wt_head.is_empty()
+                    && !is_same_lane(all_worktrees[i].lane_name, candidates[i].branch, opts.claim_branch) {
+                    if representatives.lookup(wt_head) is .Some(rep) {
+                        let count = all_worktrees[rep].peer_count
+                        all_worktrees[rep].peer_count = count + 1
+                        filtered_skipped = filtered_skipped + 1
+                        continue
+                    }
+                    representatives.insert(wt_head.clone(), i)
+                }
                 active_indices.push(i)
                 active_ahead.push(is_ahead)
                 active_mb.push(move mb)
@@ -1376,7 +1429,9 @@ pub fn discover_worktrees_with_options(
         all_worktrees: move all_worktrees,
         active: [],
     }
-    if !active_indices.is_empty() {
+    if opts.stream_claim {
+        claim_windows(mut disc, candidates, active_indices, active_ahead, active_mb, active_dirty, scope)?
+    } else if !active_indices.is_empty() {
         gather_changed_files(mut disc, candidates, active_indices, active_ahead, active_mb, active_dirty, scope)?
     }
     disc
@@ -1386,9 +1441,8 @@ priv fn gather_changed_files(
     mut disc: DiscoveryResult, candidates: Vec<RawWorktree>, active_indices: Vec<u64>,
     active_ahead: Vec<bool>, active_mb: Vec<str>, active_dirty: Vec<Vec<DirtyEntry>>,
     scope: ClaimScope,
-) needs { std.sys.Process, std.sys.Fs } fails { ScanError } {
-    let opts = disc.options
-    let repo_path = disc.repo_path
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+
     // Wave 3 (pure object-DB `git diff-tree` deduplicated by unique `(mb, head)` pair!):
     let dt_by_head: Map<str, Vec<DiffTreeEntry>> = Map.new()
     {
@@ -1404,8 +1458,10 @@ priv fn gather_changed_files(
                 }
             }
         }
-        diff_heads(repo_path, unique_dt_pairs, scope, mut dt_by_head)?
+        cached_diff_heads(mut disc, unique_dt_pairs, scope, mut dt_by_head)?
     }
+    let opts = disc.options
+    let repo_path = disc.repo_path
 
     // Assemble changed files per active worktree WITHOUT reading committed files from disk!
     let blobs: Map<str, str> = Map.new()
@@ -1652,6 +1708,7 @@ priv fn gather_changed_files(
         if !files.is_empty() {
             let lane_name = disc.all_worktrees[cidx].lane_name.clone()
             active_wts.push(WorktreeInfo {
+                peer_count: disc.all_worktrees[cidx].peer_count,
                 path: wt.path.clone(),
                 branch: wt.branch.clone(),
                 lane_name: move lane_name,

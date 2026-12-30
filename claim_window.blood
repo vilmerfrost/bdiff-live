@@ -1,0 +1,161 @@
+namespace bdiff_live
+
+// Bound the lifetime of peer blobs and edit records. A window always includes
+// the caller, so splitting the input cannot drop a caller-to-peer comparison.
+priv fn claim_windows(mut disc: DiscoveryResult, candidates: Vec<RawWorktree>, indices: Vec<u64>,
+    ahead: Vec<bool>, bases: Vec<str>, dirty: Vec<Vec<DirtyEntry>>, scope: ClaimScope)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+    let branch = disc.options.claim_branch.clone()
+    let caller = indices.len()
+    let peers = Vec.new<u64>()
+    for i in 0..indices.len() {
+        let wt = disc.all_worktrees[indices[i]]
+        if is_same_lane(wt.lane_name, wt.branch, branch) { caller = i }
+        else { peers.push(i) }
+    }
+    disc.remote = load_remote_lanes(disc.options.remote_paths, disc.base_ref)?
+    let width = if scope.paths.len() > 128 || !scope.prefixes.is_empty() { 4u64 } else { 32u64 }
+    let pos = 0u64
+    while pos < peers.len() || !disc.remote.is_empty() {
+        let end = std.num.min(pos + width, peers.len())
+        let batch = peers.slice(pos, end)
+        if caller < indices.len() { batch.push(caller) }
+        let ids = Vec.new<u64>()
+        let flags = Vec.new<bool>()
+        let refs = Vec.new<str>()
+        let edits = Vec.new<Vec<DirtyEntry>>()
+        for i in batch {
+            ids.push(indices[i])
+            flags.push(ahead[i])
+            refs.push(bases[i].clone())
+            edits.push(dirty[i].clone())
+        }
+        gather_changed_files(mut disc, candidates, ids, flags, refs, edits, scope)?
+        collect_window(mut disc, scope, branch)
+        disc.remote = []
+        disc.active = []
+        disc.blobs = Map.new()
+        pos = end
+    }
+}
+
+priv fn collect_window(mut disc: DiscoveryResult, scope: ClaimScope, norm_branch: str) needs { std.sys.Process } {
+    let claimed_set = scope.paths.clone()
+    let prefixes = scope.prefixes
+    let multiplicity = Map.new<str, u64>()
+    let other_lane_snaps: Vec<LaneClaimSnapshot> = []
+    for wt in disc.active {
+        if is_same_lane(wt.lane_name, wt.branch, norm_branch) {
+            continue
+        }
+        multiplicity.insert(wt.lane_name.clone(), wt.peer_count)
+        let c_files: Vec<str> = []
+        let edits = Vec.new<PeerEdit>()
+        let c_changes: Vec<ContractChange> = []
+        for f in wt.files {
+            if is_secret_fenced_path(f.path) {
+                continue
+            }
+            if within_prefix(f.path, prefixes) { claimed_set.insert(f.path.clone()) }
+            let direct = claimed_set.contains(f.path)
+            let contract = f.skip_kind is .None && is_contract_relevant_path(f.path)
+            if !direct && !contract { continue }
+            let cur_c = resolve_blob_content(disc.blobs, f.current_sha, f.current_content)
+            let base_c = resolve_blob_content(disc.blobs, f.base_sha, f.base_content)
+            if direct {
+                c_files.push(f.path.clone())
+                edits.push(peer_edit(f.is_dirty, f.kind, base_c, cur_c))
+            }
+            if !contract || !available_text(f.kind, base_c, cur_c) { continue }
+            let incomplete = match cur_c {
+                .Some(cur_txt) => check_parse_incomplete(f.path, cur_txt).is_some(),
+                .None => false,
+            }
+            if !incomplete {
+                let (c_diffs, _m_diffs) = diff_file_contracts(f.path, base_c, cur_c)
+                for ch in move c_diffs {
+                    c_changes.push(move ch)
+                }
+            }
+        }
+        other_lane_snaps.push(LaneClaimSnapshot {
+            lane: wt.lane_name.clone(),
+            branch: wt.branch.clone(),
+            worktree: wt.path.clone(),
+            changed_files: move c_files,
+            edits: move edits,
+            contract_changes: move c_changes,
+        })
+    }
+
+    for remote in disc.remote {
+        for path in remote.touched_files { if within_prefix(path, prefixes) { claimed_set.insert(path.clone()) } }
+        other_lane_snaps.push(LaneClaimSnapshot {
+            lane: remote.lane.clone(), branch: remote.branch.clone(), worktree: "",
+            changed_files: remote.touched_files.clone(), contract_changes: remote.contract_changes.clone(),
+        })
+    }
+    let caller_alerts = compare_caller(mut disc, norm_branch)
+
+    let matches: Vec<ClaimHeadsUp> = []
+    let seen: Set<str> = Set.new()
+    let text_conflict_pairs: Set<str> = Set.new()
+
+    collect_alert_matches(
+        caller_alerts,
+        Set.new<str>(),
+        claimed_set,
+        norm_branch,
+        mut matches,
+        mut seen,
+        mut text_conflict_pairs,
+    )
+
+    let claimed_contents = scope.consumers
+
+    for ls in other_lane_snaps {
+        for idx in 0..ls.changed_files.len() {
+            let cf = ls.changed_files[idx]
+            if claimed_set.contains(cf) {
+                let pair_key = claim_pair(ls.lane, cf)
+                if !text_conflict_pairs.contains(pair_key) {
+                    push_heads_up(mut matches, mut seen, direct_overlap(ls, idx))
+                }
+            }
+        }
+        if !ls.contract_changes.is_empty() && !claimed_contents.is_empty() {
+            let pro_alerts = match_claimed_files_against_lane(
+                ls.lane,
+                ls.contract_changes,
+                norm_branch,
+                claimed_contents,
+            )
+            for al in pro_alerts {
+                push_heads_up(
+                    mut matches,
+                    mut seen,
+                    ClaimHeadsUp {
+                        kind: al.kind.clone(),
+                        detector: al.detector.clone(),
+                        severity: al.severity.clone(),
+                        other_lane: al.lane_a.clone(),
+                        other_file: al.file_a.clone(),
+                        other_line: al.line_a,
+                        claimed_file: al.file_b.clone(),
+                        claimed_line: al.line_b,
+                        change: al.change_a.clone(),
+                        evidence: al.evidence.clone(), reference: al.reference_b.clone(),
+                        summary: al.summary.clone(),
+                        line: "",
+                    },
+                )
+            }
+        }
+    }
+
+    for item in mut matches {
+        item.peer_count = multiplicity.lookup(item.other_lane) ?? 1u64
+        if item.peer_count > 1 { item.line.push(" (${item.peer_count} peers)") }
+    }
+    for item in move matches { disc.claim_matches.push(move item) }
+}

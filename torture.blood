@@ -31,7 +31,7 @@ priv fn t_git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails {
 }
 
 priv fn t_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    bsafe.fixture.write_fixture_text(path, content)?
 }
 
 // Generate fake headers only in temporary test files. No key material is needed.
@@ -1534,6 +1534,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c15 = torture_watch_freshness()
     let c16 = torture_peer_discovery()
     let c17 = torture_agent_cli()
+    let c18 = torture_scoped_tips()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1551,11 +1552,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c15.passed
         && c16.passed
         && c17.passed
+        && c18.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13, move c14, move c15, move c16, move c17],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13, move c14, move c15, move c16, move c17, move c18],
     }
 }
 

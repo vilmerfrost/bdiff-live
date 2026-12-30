@@ -57,7 +57,9 @@ priv fn torture_claim_scale() -> TortureCaseResult needs { std.sys.Process, std.
             && claim_has_lane(live, "peer0") && !claim_has_lane(live, "old")
         opts.all = true
         let full = run_claim_check(opts)
-        let restored = full.matches.len() == 56 && full.historical_skipped == 0 && claim_has_lane(full, "old")
+        let grouped = false
+        for item in full.matches { if item.peer_count == 31 { grouped = true } }
+        let restored = full.matches.len() == 26 && full.historical_skipped == 0 && grouped && claim_has_lane(full, "archive0")
         let scan = default_scan_options()
         scan.claim_paths = opts.files.clone()
         let disc = discover_worktrees_with_options(repo, "main", true, scan)?
@@ -71,6 +73,14 @@ priv fn torture_claim_scale() -> TortureCaseResult needs { std.sys.Process, std.
     }
     TortureCaseResult { id: "torture_13_claim_scale", name: "Active claims across 64 peers",
         passed: passed ?? false, elapsed_ms: timer.elapsed_ms(), detail }
+}
+
+test "claim_scale_and_grouped_history" {
+    provide { std.sys.Host } {
+        let result = torture_claim_scale()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
 }
 
 test "claim_detached_tip_without_a_branch_keeps_dirty_and_recent_work" {

@@ -2,26 +2,48 @@ namespace bdiff_live
 
 // With -z a commit ID is its own record. Only test for it at a metadata
 // boundary. A filename can itself be a SHA, or start with a colon.
-priv fn parse_diff_blocks(raw: str, scope: ClaimScope, mut by_head: Map<str, Vec<DiffTreeEntry>>) {
-    let pos = 0u64
+priv struct DiffStream {
+    head: str = "",
+    meta: bool = false,
+    record: std.bytes.Bytes = std.bytes.Bytes.new(),
+    changes: Vec<DiffTreeEntry> = [],
+}
+
+priv fn finish_head(mut stream: DiffStream, mut by_head: Map<str, Vec<DiffTreeEntry>>) {
+    if !stream.head.is_empty() {
+        by_head.insert(stream.head.clone(), std.mem.replace(mut stream.changes, []))
+    }
+}
+
+// Decode complete records, retaining at most one unfinished metadata/path pair.
+// A chunk boundary can occur in the middle of a UTF-8 character.
+priv fn consume_diff(mut stream: DiffStream, chunk: [u8], scope: ClaimScope, mut by_head: Map<str, Vec<DiffTreeEntry>>) {
     let start = 0u64
-    let head = ""
-    while pos < raw.len() {
-        let end = raw.find_from("\0", pos) ?? raw.len()
-        if raw.byte(pos) == 58u8 {
-            if end == raw.len() { break }
-            let path_end = raw.find_from("\0", end + 1) ?? raw.len()
-            pos = path_end + 1
+    for i in 0..chunk.len() {
+        if chunk[i] != 0 { continue }
+        stream.record.push_bytes(chunk[start..(i+1)])
+        start = i + 1
+        if !stream.meta && stream.record.view_of()[0] == 58u8 {
+            stream.meta = true
+            continue
+        }
+        let raw = std.text.from_utf8_lossy(stream.record.view_of())
+        stream.record.clear()
+        if stream.meta {
+            for item in parse_diff_tree_raw(raw, scope) { stream.changes.push(item.clone()) }
+            stream.meta = false
         } else {
-            if !head.is_empty() {
-                by_head.insert(head.clone(), parse_diff_tree_raw(raw[start..pos], scope))
-            }
-            head = raw[pos..end].trim()
-            pos = end + 1
-            start = std.num.min(pos, raw.len())
+            finish_head(mut stream, mut by_head)
+            stream.head = raw[0..(raw.len()-1)].trim()
         }
     }
-    if !head.is_empty() { by_head.insert(move head, parse_diff_tree_raw(raw[start..raw.len()], scope)) }
+    stream.record.push_bytes(chunk[start..chunk.len()])
+}
+
+priv fn parse_diff_blocks(raw: str, scope: ClaimScope, mut by_head: Map<str, Vec<DiffTreeEntry>>) {
+    let stream = DiffStream {}
+    consume_diff(mut stream, std.bytes.of_str(raw), scope, mut by_head)
+    finish_head(mut stream, mut by_head)
 }
 
 priv fn diff_heads(repo: str, pairs: Vec<(str, str)>, scope: ClaimScope, mut by_head: Map<str, Vec<DiffTreeEntry>>)
@@ -49,10 +71,15 @@ priv fn diff_heads(repo: str, pairs: Vec<(str, str)>, scope: ClaimScope, mut by_
             child.abort()
             fail ScanError.GitFailed { message: "cannot send heads to diff-tree" }
         }
+        let stream = DiffStream {}
         let raw = std.bytes.Bytes.new()
         while true {
             match try child.read_some(mut raw) {
-                .Ok(n) => if n == 0 { break },
+                .Ok(n) => {
+                    if n == 0 { break }
+                    consume_diff(mut stream, raw.view_of(), scope, mut by_head)
+                    raw.clear()
+                },
                 .Err(_) => {
                     child.abort()
                     fail ScanError.GitFailed { message: "cannot read diff-tree" }
@@ -62,7 +89,8 @@ priv fn diff_heads(repo: str, pairs: Vec<(str, str)>, scope: ClaimScope, mut by_
         let status = try child.close_exit()
         if status is .Ok(code) {
             if exit_is_ok(code) {
-                parse_diff_blocks(std.text.from_utf8_lossy(raw.view_of()), scope, mut by_head)
+                if stream.meta || stream.record.len() != 0 { fail ScanError.GitFailed { message: "incomplete diff-tree record" } }
+                finish_head(mut stream, mut by_head)
                 continue
             }
         }

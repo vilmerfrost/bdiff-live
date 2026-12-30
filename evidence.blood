@@ -1,0 +1,70 @@
+namespace bdiff_live
+
+priv fn needs_binding(name: str) -> bool {
+    name == "main" || name == "Refused" || name == "run" || name == "init" ||
+        name == "test" || name == "new" || name == "default"
+}
+
+priv fn qualifier_at(line: str, pos: u64) -> str {
+    if pos == 0 || line.byte(pos - 1) != 46u8 { return "" }
+    let start = pos - 1
+    while start > 0 && (is_ident_char(line.byte(start - 1)) || line.byte(start - 1) == 46u8) { start = start - 1 }
+    line[start..(pos - 1)].clone()
+}
+
+// A shared namespace or an unrelated import in the same file cannot bind
+// a common name. Check the qualifier of this token, before document dedup.
+priv fn has_binding(ch: ContractChange, qualifier: str, text: str) -> bool {
+    let lang = detect_lang(ch.file)
+    let stem = stem_of_path(ch.file)
+    if lang == .Blood {
+        if ch.module_ns.is_empty() { return false }
+        if qualifier == ch.module_ns { return true }
+        return !ch.owner.is_empty() && qualifier == "${ch.module_ns}.${ch.owner}"
+    }
+    for raw in text.lines() {
+        let line = strip_line_comment(raw, lang).trim()
+        if lang == .Python {
+            if line.starts_with("from ") && python_imports_module(line, stem) {
+                let parts = line.split(" import ")
+                if parts.len() != 2 { continue }
+                if parts[0] == "from $stem" || parts[0].ends_with(".$stem") {
+                    for name in parts[1].split(",") {
+                        if qualifier.is_empty() && name.trim() == ch.name { return true }
+                    }
+                }
+                if qualifier == stem && has_whole_word(parts[1], stem) { return true }
+            } else if line.starts_with("import ") && !qualifier.is_empty() {
+                for mod in line[7..line.len()].clone().split(",") {
+                    let parts = mod.trim().split(" as ")
+                    if parts[0] != stem && !parts[0].ends_with(".$stem") { continue }
+                    if qualifier == parts[parts.len()-1] { return true }
+                }
+            }
+        } else if lang == .TypeScript && ts_imports_module(line, stem) {
+            if !qualifier.is_empty() {
+                if line.starts_with("import * as $qualifier from ") || line.starts_with("import $qualifier from ")
+                    || line.contains(" $qualifier = require(") { return true }
+            } else if line.starts_with("import ") || line.starts_with("export ") {
+                let parts = line.split(" from ")
+                if parts.len() != 2 { continue }
+                let names = parts[0].split("{")
+                if names.len() == 2 {
+                    for name in names[1].split("}")[0].split(",") {
+                        if name.trim() == ch.name { return true }
+                    }
+                }
+                if parts[0] == "import ${ch.name}" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn proved_ref(ch: ContractChange, qualifier: str, file: ChangedFile, blobs: Map<str, str>) -> bool {
+    if !needs_binding(ch.name) { return true }
+    if resolve_blob_content(blobs, file.current_sha, file.current_content) is .Some(body) {
+        return has_binding(ch, qualifier, body)
+    }
+    false
+}

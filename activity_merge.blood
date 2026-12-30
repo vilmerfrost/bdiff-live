@@ -23,6 +23,8 @@ priv fn touch_pairs(a: str, left: Vec<Touch>, b: str, right: Vec<Touch>, sql: bo
 priv fn match_remote_calls(producer: ActiveLane, consumer: ActiveLane, mut report: ScanReport) {
     for ch in producer.contract_changes {
         if ch.kind != .FuncArityChanged && ch.kind != .FuncRenamed && ch.kind != .FuncRemoved { continue }
+        // Source-free manifests cannot prove a common name's binding.
+        if needs_binding(ch.name) { continue }
         let lang = detect_lang(ch.file)
         let module = if lang == .Blood { ch.module_ns.clone() } else { stem_of_path(ch.file) }
         for file in consumer.consumers {
@@ -36,6 +38,7 @@ priv fn match_remote_calls(producer: ActiveLane, consumer: ActiveLane, mut repor
                 report.alerts.push(CollisionAlert {
                     kind: "SEMANTIC_BREAK", detector: "signature", severity: "error", lane_a: producer.lane.clone(),
                     file_a: ch.file.clone(), line_a: ch.line, change_a: ch.name.clone(), lane_b: consumer.lane.clone(),
+                    evidence: "${file.file}:${call.l} ($module.${call.n}, ${call.a} arguments)",
                     file_b: file.file.clone(), line_b: call.l, reference_b: "${call.a} arguments",
                     summary: "Signature break on '${ch.name}' affects ${consumer.lane} in ${file.file}",
                 })

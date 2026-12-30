@@ -1,0 +1,72 @@
+namespace bdiff_live
+
+priv fn scope_stale(opts: ScanOptions, secs: i64, now: i64) -> bool {
+    if !opts.claim_paths.is_empty() { return historical_tip(secs, now) }
+    let days = if opts.max_age_days > 0 { opts.max_age_days } else { DEFAULT_MAX_AGE_DAYS }
+    secs > 0 && now > secs && (now - secs) / 86400 >= days.to_i64()
+}
+
+// Git returns root-relative, NUL-delimited paths. Never split these on commas.
+priv fn resolve_scope(opts: ClaimCheckOptions, ctx: Checkout) -> (Vec<str>, Set<str>, u64)
+    needs { std.sys.Fs, std.sys.Process } fails { ScanError } {
+    if !opts.files.is_empty() { return sanitize_claimed_files(opts.files, ctx) }
+    let repo = ctx.root
+    let (_, base) = resolve_base_ref(repo, if opts.base_ref.is_empty() { "main" } else { opts.base_ref }, opts.base_explicit)?
+    let cmds: Vec<std.sys.Command> = [
+        git_path_cmd(repo, ["diff", "--name-only", "-z", "--no-renames", "$base...HEAD", "--"]),
+        git_path_cmd(repo, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+    ]
+    let outs = try { std.sys.run_batch(cmds, 2)? } catch {
+        e => fail ScanError.GitFailed { message: "cannot infer changed files: $e" }
+    }
+    for out in outs {
+        if !exit_is_ok(out.status) { fail ScanError.GitFailed { message: "cannot infer changed files: ${out.stderr.trim()}" } }
+    }
+    let paths = outs[0].stdout.split("\0")
+    for entry in parse_status_porcelain(outs[1].stdout, ClaimScope {}) { paths.push(entry.path.clone()) }
+    let files = Vec.new<str>()
+    let seen = Set.new<str>()
+    let excluded = 0u64
+    for path in paths {
+        if path.is_empty() || !seen.insert(path.clone()) { continue }
+        if is_secret_fenced_path(path) {
+            excluded = excluded + 1
+            continue
+        }
+        files.push(path.clone())
+    }
+    (move files, move seen, excluded)
+}
+
+priv fn scope_coverage(requested: str, effective: str, scanned: u64, excluded: u64, omitted: u64, reason: str) -> bsafe.coverage.ScopeCoverage {
+    let why = if !reason.is_empty() { reason.clone() }
+        else if omitted > 0 { "output limited" }
+        else if excluded > 0 { "paths or peers excluded" }
+        else { "" }
+    bsafe.coverage.ScopeCoverage {
+        requested_scope: requested.clone(), effective_scope: effective.clone(), scanned, excluded, omitted,
+        partial_reason: if why.is_empty() { .None } else { .Some(move why) },
+    }
+}
+
+// Expanding only the caller's directory would miss files added solely on a peer.
+priv fn prefix_claims(paths: Vec<str>, root: str) -> Set<str> needs { std.sys.Fs } {
+    let prefixes = Set.new<str>()
+    for path in paths {
+        if path.ends_with("/") || path == "." {
+            prefixes.insert(path.clone())
+            continue
+        }
+        if (try std.sys.Fs.lstat(std.path.join(root, path))) is .Ok(st) {
+            if st.kind is .Dir { prefixes.insert("$path/") }
+        }
+    }
+    prefixes
+}
+
+priv fn within_prefix(path: str, prefixes: Set<str>) -> bool {
+    for prefix in prefixes.items_view() {
+        if prefix == "." || path.starts_with(prefix) { return true }
+    }
+    false
+}

@@ -1,0 +1,76 @@
+namespace bdiff_live
+
+// Cache only immutable object comparisons. Never persist dirty text, status,
+// source or fenced pathnames. Scope includes consumer content for import edits.
+@derive(std.Json)
+priv struct TipPaths {
+    base: str,
+    tip: str,
+    scope: str,
+    entries: Vec<DiffTreeEntry>,
+}
+
+priv fn object_cache(repo: str) -> str needs { std.sys.Fs } {
+    let common = checkout(repo).common
+    if common.is_empty() { return "" }
+    let dir = std.path.join(common, "bdiff-live-v170")
+    let _made = try std.sys.Fs.create_dir(dir)
+    if (try std.sys.Fs.lstat(dir)) is .Ok(st) { if st.kind is .Dir { return dir } }
+    ""
+}
+
+priv fn cache_store(path: str, data: str) needs { std.sys.Fs } {
+    if path.is_empty() || data.len() > 4194304 { return }
+    let _saved = try std.sys.Fs.write_atomic(path, std.bytes.of_str(data))
+}
+
+priv fn cached_diff_heads(mut disc: DiscoveryResult, pairs: Vec<(str, str)>, scope: ClaimScope,
+    mut by_head: Map<str, Vec<DiffTreeEntry>>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ScanError } {
+    if pairs.is_empty() { return }
+    let dir = object_cache(disc.repo_path)
+    if dir.is_empty() {
+        diff_heads(disc.repo_path, pairs, scope, mut by_head)?
+        return
+    }
+    let key = std.hash.Fnv64.new()
+    for path in scope.paths.items_view() { key.update(std.bytes.of_str("p$path\0")) }
+    for prefix in scope.prefixes.items_view() { key.update(std.bytes.of_str("d$prefix\0")) }
+    for (path, body) in scope.consumers {
+        key.update(std.bytes.of_str("c$path\0"))
+        key.update(std.bytes.of_str(body))
+        key.update([0u8])
+    }
+    let tag = "${key.finish()}"
+    let pending = Vec.new<(str, str)>()
+    for (base, tip) in pairs {
+        let path = "$dir/$base-$tip-$tag.paths"
+        if read_disk_text_safe_bounded(path, 4194304) is .Some(data) {
+            if (try std.json.decode<TipPaths>(data)) is .Ok(hit) {
+                if hit.base == base && hit.tip == tip && hit.scope == tag {
+                    by_head.insert(tip.clone(), move hit.entries)
+                    disc.cache_hits = disc.cache_hits + 1
+                    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+                        let age = (std.sys.Clock.wall().ns - st.modified.ns) / 1000000
+                        if age > 0 { disc.cache_age_ms = std.num.max(disc.cache_age_ms, age.to_u64()) }
+                    }
+                    continue
+                }
+            }
+        }
+        pending.push((base.clone(), tip.clone()))
+    }
+    diff_heads(disc.repo_path, pending, scope, mut by_head)?
+    for (base, tip) in pending {
+        let entries = by_head.remove(tip) ?? []
+        let save = entries.len() < 16000
+        for item in entries {
+            if is_secret_fenced_path(item.path) { save = false }
+        }
+        if save {
+            let record = TipPaths { base: base.clone(), tip: tip.clone(), scope: tag.clone(), entries: move entries }
+            cache_store("$dir/$base-$tip-$tag.paths", std.json.encode(record))
+            entries = move record.entries
+        }
+        by_head.insert(tip.clone(), move entries)
+    }
+}

@@ -8,8 +8,12 @@ priv fn append_landed_overlaps(
 ) needs { std.sys.Process } fails { ScanError } {
     let heads = Set.new<str>()
     let pairs = Vec.new<(str, str)>()
+    let counts = Map.new<str, u64>()
     for wt in disc.all_worktrees {
-        if wt.clean_landed && !is_same_lane(wt.lane_name, wt.branch, branch) && heads.insert(wt.head_sha.clone()) {
+        if wt.clean_landed && !is_same_lane(wt.lane_name, wt.branch, branch) {
+            let count = counts.lookup(wt.head_sha) ?? 0u64
+            counts.insert(wt.head_sha.clone(), count + 1)
+            if !heads.insert(wt.head_sha.clone()) { continue }
             pairs.push(("", wt.head_sha.clone()))
         }
     }
@@ -17,9 +21,10 @@ priv fn append_landed_overlaps(
     diff_heads(disc.repo_path, pairs, ClaimScope { paths: paths.clone() }, mut changes)?
     for wt in disc.all_worktrees {
         if !wt.clean_landed || is_same_lane(wt.lane_name, wt.branch, branch) { continue }
-        if changes.get_view(wt.head_sha) is .Some(files) {
-            for file in files.view_of() {
+        if changes.remove(wt.head_sha) is .Some(files) {
+            for file in files {
                 push_heads_up(mut matches, mut seen, ClaimHeadsUp {
+                    peer_count: counts.lookup(wt.head_sha) ?? 1u64,
                     kind: "HISTORICAL_OVERLAP", detector: "landed_tip", severity: "info",
                     other_lane: wt.lane_name.clone(), other_file: file.path.clone(), other_line: 0,
                     claimed_file: file.path.clone(), claimed_line: 0, change: "landed tip ${wt.head_sha}",

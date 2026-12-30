@@ -2,6 +2,7 @@ namespace bdiff_live
 
 @derive(std.Json)
 pub struct CollisionAlert {
+    pub evidence: str = "",
     pub kind: str,
     pub detector: str,
     pub severity: str,
@@ -51,6 +52,7 @@ pub struct ScanStats {
 
 @derive(std.Json)
 pub struct WorktreeSummary {
+    pub peer_count: u64 = 1,
     pub lane: str,
     pub path: str,
     pub branch: str,
@@ -63,6 +65,12 @@ pub struct WorktreeSummary {
 
 @derive(std.Json)
 pub struct ScanReport {
+    pub coverage: bsafe.coverage.ScopeCoverage = bsafe.coverage.ScopeCoverage { requested_scope: "", effective_scope: "", scanned: 0 },
+    pub cache_age_ms: u64 = 0,
+    pub cache_hits: u64 = 0,
+    pub stale_peer_count: u64 = 0,
+    pub omitted_count: u64 = 0,
+    pub severity: str = "none",
     @std.Json(omit_empty)
     pub error: str = "",
     pub version: str,
@@ -98,6 +106,7 @@ priv struct IndexedCall {
     file_idx: u64,
     line: u64,
     snippet: str,
+    qualifier: str = "",
     arg_count: u64,
     has_spread: bool,
     has_kw_spread: bool,
@@ -110,6 +119,7 @@ priv struct IndexedRef {
     file_idx: u64,
     line: u64,
     snippet: str,
+    qualifier: str = "",
     is_quoted: bool,
     is_dot: bool,
     is_colon: bool,
@@ -923,7 +933,7 @@ priv fn index_file_references(
                             wt_idx,
                             file_idx,
                             line: line_no,
-                            snippet: trimmed.clone(),
+                            snippet: raw.clone(),
                             is_quoted: true,
                             is_dot: false,
                             is_colon: false,
@@ -947,7 +957,7 @@ priv fn index_file_references(
                                 wt_idx,
                                 file_idx,
                                 line: line_no,
-                                snippet: trimmed.clone(),
+                                snippet: raw.clone(),
                                 is_quoted: exact_quoted,
                                 is_dot: tmpl_dot,
                                 is_colon: false,
@@ -979,7 +989,7 @@ priv fn index_file_references(
                         wt_idx,
                         file_idx,
                         line: line_no,
-                        snippet: trimmed.clone(),
+                        snippet: raw.clone(),
                         is_quoted: false,
                         is_dot: false,
                         is_colon: false,
@@ -1041,7 +1051,7 @@ priv fn index_file_references(
                         wt_idx,
                         file_idx,
                         line: line_no,
-                        snippet: trimmed.clone(),
+                        snippet: raw.clone(), qualifier: qualifier_at(code, start),
                         arg_count: argc,
                         has_spread,
                         has_kw_spread,
@@ -1055,7 +1065,7 @@ priv fn index_file_references(
                         wt_idx,
                         file_idx,
                         line: line_no,
-                        snippet: trimmed.clone(),
+                        snippet: raw.clone(), qualifier: qualifier_at(code, start),
                         is_quoted: false,
                         is_dot: preceded_by_dot,
                         is_colon,
@@ -1068,7 +1078,7 @@ priv fn index_file_references(
                         wt_idx,
                         file_idx,
                         line: line_no,
-                        snippet: trimmed.clone(),
+                        snippet: raw.clone(), qualifier: qualifier_at(code, start),
                         is_quoted: false,
                         is_dot: preceded_by_dot,
                         is_colon,
@@ -2022,7 +2032,7 @@ priv fn compare_contracts(
                                 let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file && cs.line == ch.line { continue }
                                 let breaks = call_breaks_contract(ch, cs)
-                                if !breaks { continue }
+                                if !breaks || !proved_ref(ch, cs.qualifier, active[rep.0].files[rep.1], blobs) { continue }
                                 checked_dids.insert(did)
                                 if !files_are_coupled_cached(
                                     ch,
@@ -2071,7 +2081,7 @@ priv fn compare_contracts(
                                         change_a: change_desc.clone(),
                                         lane_b: lane_b.clone(),
                                         file_b: fb_path.clone(),
-                                        line_b: cs.line,
+                                        line_b: cs.line, evidence: cs.snippet.clone(),
                                         reference_b: move snip,
                                         summary: "Signature break on '${ch.name}': $lane_a (${ch.file}:${ch.line}) $change_desc breaks $lane_b ($fb_path:${cs.line}) calling with ${cs.arg_count} arg(s)",
                                     })
@@ -2139,7 +2149,7 @@ priv fn compare_contracts(
                                         change_a: "CLI flag '${ch.name}' removed",
                                         lane_b: lane_b.clone(),
                                         file_b: fb_path.clone(),
-                                        line_b: r.line,
+                                        line_b: r.line, evidence: r.snippet.clone(),
                                         reference_b: move snip,
                                         summary: "CLI flag break: $lane_a (${ch.file}:${ch.line}) removed '${ch.name}' still used by $lane_b ($fb_path:${r.line})",
                                     })
@@ -2157,10 +2167,11 @@ priv fn compare_contracts(
                                 }
                                 let did = r.wt_idx
                                 if checked_dids.contains(did) { continue }
-                                checked_dids.insert(did)
                                 let rep = doc_rep[did]
                                 let fb_path = active[rep.0].files[rep.1].path.clone()
                                 if fb_path == ch.file { continue }
+                                if !proved_ref(ch, r.qualifier, active[rep.0].files[rep.1], blobs) { continue }
+                                checked_dids.insert(did)
                                 if !files_are_coupled_cached(
                                     ch,
                                     did,
@@ -2207,7 +2218,7 @@ priv fn compare_contracts(
                                         change_a: "${ch.before} -> REMOVED",
                                         lane_b: lane_b.clone(),
                                         file_b: fb_path.clone(),
-                                        line_b: r.line,
+                                        line_b: r.line, evidence: r.snippet.clone(),
                                         reference_b: move snip,
                                         summary: "Export break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
                                     })
@@ -2241,7 +2252,7 @@ priv fn compare_contracts(
                                 } else {
                                     r.is_dot || r.is_quoted || r.is_colon
                                 }
-                                if !valid_ref { continue }
+                                if !valid_ref || !proved_ref(ch, r.qualifier, active[rep.0].files[rep.1], blobs) { continue }
                                 checked_dids.insert(did)
                                 if !files_are_coupled_cached(
                                     ch,
@@ -2294,7 +2305,7 @@ priv fn compare_contracts(
                                         change_a: "${ch.before} -> REMOVED",
                                         lane_b: lane_b.clone(),
                                         file_b: fb_path.clone(),
-                                        line_b: r.line,
+                                        line_b: r.line, evidence: r.snippet.clone(),
                                         reference_b: move snip,
                                         summary: "Schema break: $lane_a (${ch.file}:${ch.line}) removed ${ch.before} referenced by $lane_b ($fb_path:${r.line})",
                                     })
@@ -2490,6 +2501,7 @@ pub fn analyze_collisions(
     let wt_summaries: Vec<WorktreeSummary> = Vec.with_capacity(n_active)
     for wt in disc.active {
         wt_summaries.push(WorktreeSummary {
+            peer_count: wt.peer_count,
             lane: wt.lane_name.clone(),
             path: wt.path.clone(),
             branch: wt.branch.clone(),
@@ -2537,6 +2549,22 @@ pub fn analyze_collisions(
         alerts: move alerts,
     }
     merge_activity(disc, lane_contracts, mut report)
+    report.cache_hits = disc.cache_hits
+    report.cache_age_ms = disc.cache_age_ms
+    report.stale_peer_count = disc.stale_skipped
+    let scope = if disc.options.include_stale { "all peers" } else { "active peers" }
+    let excluded = disc.stale_skipped + disc.filtered_skipped + disc.prunable_skipped + disc.clean_skipped
+    report.coverage = scope_coverage(scope, scope, report.stats.active_worktrees, excluded, 0, report.error)
+    let by_rank = Vec.new<Vec<CollisionAlert>>()
+    for _ in 0..3 { by_rank.push([]) }
+    for alert in move report.alerts {
+        let rank = if alert.kind == "TEXT_CONFLICT" { 0u64 } else if alert.severity == "error" { 1u64 } else { 2u64 }
+        by_rank[rank].push(move alert)
+    }
+    report.alerts = []
+    for group in move by_rank { for alert in move group { report.alerts.push(move alert) } }
+    if !report.error.is_empty() { report.severity = "error" }
+    else if !report.alerts.is_empty() { report.severity = report.alerts[0].severity.clone() }
     report
 }
 
@@ -2622,6 +2650,7 @@ pub fn match_claimed_files_against_lane(
                         if seen.contains(dedup) { continue }
                         let breaks = call_breaks_contract(ch, cs)
                         if !breaks { continue }
+                        if !proved_ref(ch, cs.qualifier, pseudo_files[cs.file_idx], Map.new()) { continue }
                         if !files_are_coupled(ch, pseudo_files[cs.file_idx], false) { continue }
                         seen.insert(move dedup)
                         let change_desc = truncate_str("${ch.before} -> ${ch.after}", 140u64)
@@ -2636,7 +2665,7 @@ pub fn match_claimed_files_against_lane(
                             change_a: change_desc.clone(),
                             lane_b: target_lane.clone(),
                             file_b: fb_path.clone(),
-                            line_b: cs.line,
+                            line_b: cs.line, evidence: cs.snippet.clone(),
                             reference_b: move snip,
                             summary: "Signature break on '${ch.name}': $other_lane (${ch.file}:${ch.line}) $change_desc affects $fb_path:${cs.line} calling with ${cs.arg_count} arg(s)",
                         })
@@ -2663,7 +2692,7 @@ pub fn match_claimed_files_against_lane(
                             change_a: "CLI flag '${ch.name}' removed",
                             lane_b: target_lane.clone(),
                             file_b: fb_path.clone(),
-                            line_b: r.line,
+                            line_b: r.line, evidence: r.snippet.clone(),
                             reference_b: move snip,
                             summary: "CLI flag break: $other_lane (${ch.file}:${ch.line}) removed '${ch.name}' still used by $fb_path:${r.line}",
                         })
@@ -2677,6 +2706,7 @@ pub fn match_claimed_files_against_lane(
                         if fb_path == ch.file { continue }
                         let dedup = "export:$other_lane:${ch.file}:${ch.name}:$fb_path"
                         if seen.contains(dedup) { continue }
+                        if !proved_ref(ch, r.qualifier, pseudo_files[r.file_idx], Map.new()) { continue }
                         if !files_are_coupled(ch, pseudo_files[r.file_idx], false) { continue }
                         seen.insert(move dedup)
                         let snip = truncate_str(r.snippet, 140u64)
@@ -2690,7 +2720,7 @@ pub fn match_claimed_files_against_lane(
                             change_a: "${ch.before} -> REMOVED",
                             lane_b: target_lane.clone(),
                             file_b: fb_path.clone(),
-                            line_b: r.line,
+                            line_b: r.line, evidence: r.snippet.clone(),
                             reference_b: move snip,
                             summary: "Export break: $other_lane (${ch.file}:${ch.line}) removed ${ch.before} referenced by $fb_path:${r.line}",
                         })
@@ -2718,6 +2748,7 @@ pub fn match_claimed_files_against_lane(
                         if !valid_ref { continue }
                         let dedup = "schema:$other_lane:${ch.file}:${ch.name}:$fb_path"
                         if seen.contains(dedup) { continue }
+                        if !proved_ref(ch, r.qualifier, pseudo_files[r.file_idx], Map.new()) { continue }
                         if !files_are_coupled(ch, pseudo_files[r.file_idx], false) { continue }
                         seen.insert(move dedup)
                         let snip = truncate_str(r.snippet, 140u64)
@@ -2736,7 +2767,7 @@ pub fn match_claimed_files_against_lane(
                             change_a: "${ch.before} -> REMOVED",
                             lane_b: target_lane.clone(),
                             file_b: fb_path.clone(),
-                            line_b: r.line,
+                            line_b: r.line, evidence: r.snippet.clone(),
                             reference_b: move snip,
                             summary: "Schema break: $other_lane (${ch.file}:${ch.line}) removed ${ch.before} referenced by $fb_path:${r.line}",
                         })

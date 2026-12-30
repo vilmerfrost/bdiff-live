@@ -3,7 +3,22 @@
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
 </picture>
 
-## Version 1.6.0
+## Version 1.7.0
+
+Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` to override inference with files or directory prefixes. End a prefix with `/` if the directory exists only on a peer.
+
+```sh
+bdiff-live claim-check --json
+bdiff-live claim-check --files src/ --files README.md --fail-on-conflict
+bdiff-live claim --hold --files src/
+bdiff-live claim --release
+```
+
+A hold replaces this checkout’s advisory lease for 30 minutes. Release removes it. Other checkouts see `CLAIM_HELD` until release or expiry. Git status remains independent of leases. `claim-check` and `scan` exit 0 by default, 1 for findings with `--fail-on-conflict`, and 2 for an incomplete check or invalid arguments.
+
+Live checks prefer registered worktrees and include recent unmerged local branches without a checkout. Dirty worktrees stay distinct. Clean peers at the same tip share one result with `peer_count`. Claims compare the caller with each peer. Use `scan` for all pairs. Text conflicts rank above file overlaps. For common names such as `main`, `run` and `Refused`, require a matching import or qualified reference. JSON `evidence` carries the local source line. A source-free remote manifest supplies only the file, line and call shape, so common names are suppressed there.
+
+JSON reports include `elapsed_ms`, `cache_age_ms`, `cache_hits`, `stale_peer_count`, `severity` and `omitted_count`. The `coverage` object records `requested_scope`, `effective_scope`, `scanned`, `excluded`, `omitted` and `partial_reason`. Claims count path selectors and omitted warnings. Scans count peers. The effective claim scope lists safe paths. The shared Git directory holds leases in `bdiff-live-claims` and disposable object metadata in `bdiff-live-v170`. Ancestry uses base and tip IDs. Filtered path lists also depend on the requested paths and consumer content. Working-tree changes are always probed on live runs.
 
 Use `bdiff-live claim-check --files AGENTS.md` before splitting work. `claim-check`, `scan` and `export-active` use the current directory unless you set `--repo`. Scan totals include active, stale, clean, branch-filtered and unavailable worktrees. Unavailable includes bare, prunable and missing checkouts.
 
@@ -17,7 +32,7 @@ Run `scan` for a single check, or leave `watch` running and let agents ask befor
 
 | Command | What it does |
 |---|---|
-| `scan` | Checks the active worktrees once. It skips those idle for 7 days, and clean merged ones idle for a day. `--active-only` states that default, `--include-stale` checks everything and `--max-age DAYS` changes the limit. |
+| `scan` | Checks the active worktrees once. It skips worktrees idle for 7 days and clean merged peers. Claims retain dirty edits at every age. `--active-only` states that default, `--include-stale` checks everything and `--max-age DAYS` changes the limit. |
 | `watch` | Keeps checking as files change and prints the shared alerts directory first. Override it with `--alerts-dir`. |
 | `alerts` | Reads that folder. Filter with `--branch` or `--worktree`. Unknown branches get a note on stderr. |
 | `claim-check` | Tells an agent whether another lane already touches the files it wants to edit. |
@@ -52,7 +67,7 @@ By default, `claim-check` checks dirty worktrees and clean peers with unmerged c
 
 The `historical_skipped` count includes clean peers already in the base or claiming branch (`--branch`, otherwise `HEAD`) and clean unmerged peers outside the window. An explicit `--base` selects the sole comparison target. Dirty changes on a landed branch are compared with its own tip. A `TEXT_CONFLICT` shows both file names and line numbers and takes priority when the warning list fills up.
 
-Use `--all` for older unmerged tips. Use `--include-historical` for those tips plus paths changed by each clean landed peer’s tip commit relative to its first parent. This runs a live check and labels landed paths `HISTORICAL_OVERLAP` after current findings. It does not replay the branch’s entire history. Repository-wide `scan` keeps its own age rules and accepts `--include-stale`.
+Use `--all` for older unmerged tips. `--include-stale` aliases `--include-historical` on claims. Use `--include-historical` for those tips plus paths changed by each clean landed peer’s tip commit relative to its first parent. This runs a live check and labels landed paths `HISTORICAL_OVERLAP` after current findings. It does not replay the branch’s entire history. Repository-wide `scan` keeps its own age rules and accepts `--include-stale`.
 
 ```sh
 bdiff-live claim-check --files src/api.py --json
@@ -63,20 +78,20 @@ Each peer gets one file warning per claimed path. Distinct contract changes coun
 
 Live claims filter Git status and changed paths before reading peer files. They check the named paths and explicit imports or file references in claimed source. Use `scan` for repository-wide checks such as a schema change in a migration whose filename the consumer never mentions.
 
-In a linked checkout, `claim-check` infers the current lane. Use `--branch` to override it. The main checkout still sees its own edits. An absolute path can point into any worktree of this repository. A relative path uses the caller’s subfolder if the file exists there and is absent at the root.
+`claim-check` infers the caller in both main and linked checkouts and excludes its own edits. Use `--branch` to override it. An absolute path can point into any worktree of this repository. A relative path uses the caller’s subfolder if the file exists there and is absent at the root.
 
 `watch`, `alerts`, `claim-check`, `train-order` and MCP share a default directory under `TMPDIR` (or `/tmp`) keyed by the common Git directory. Run `bdiff-live watch` and use `bdiff-live alerts --branch NAME` from another checkout. The first watch line includes the directory, under `alerts_dir` for JSON. A custom directory needs the same override on readers.
 
 The watcher refreshes when the base or worktree list changes. Claims and train ordering scan live if the snapshot is incomplete, belongs to another repository, has a different base or lacks a heartbeat within five seconds. `watch --once` leaves a snapshot for `alerts` only. Claims also scan live for lockfiles, binary, generated, oversized and ignored targets. A watch snapshot can still answer unrelated text claims when a peer changes only lockfiles, generated files or binary assets. Each event records the alert count. Unchanged alerts are omitted from `events.jsonl`.
 
-MCP defaults `repo` to the server working directory. Supply `files`, `paths`, `path` or `file` to `bdiff_claim_check`. Empty claims return `isError`. Local file overlaps show the peer directory, commit state and available line ranges. A zero line means that no location is known.
+MCP defaults `repo` to the server working directory. `bdiff_live_claim_check` and `bdiff_live_scan` alias `bdiff_claim_check` and `bdiff_scan`. Omit paths to infer them or supply `files`, `paths`, `path` or `file`. Explicit empty inputs return `isError`. Both tools accept `include_stale`, `merge_remote` and `fail_on_conflict` (sets `isError` on findings). Local file overlaps show the peer directory, commit state and available line ranges. A zero line means that no location is known.
 
 ```console
-$ bdiff-live claim-check --repo . --files main.blood
+$ bdiff-live claim-check --repo . --branch feature --files main.blood
 bdiff-live heads-up: [FILE_OVERLAP] main already modifies claimed main.blood (uncommitted, lines 40-52, in /path/to/checkout)
 ```
 
-This took about 20 ms on a small repository, or about 0.12 ms with `--alerts-dir` and a running `watch`. A warning still exits with 0, because the check never blocks an edit. Without a match, stdout stays empty for hooks and one `clear` line goes to stderr. If the specified repository is missing or git can't scan it, `claim-check` prints the reason and exits with 2, since "could not check" is not the same as "no conflicts".
+This took about 20 ms on a small repository, or about 0.12 ms with `--alerts-dir` and a running `watch`. Warnings exit 0 unless `--fail-on-conflict` is set. Without a match, stdout stays empty for hooks and one `clear` line goes to stderr. If the specified repository is missing or git can't scan it, `claim-check` prints the reason and exits with 2, since "could not check" is not the same as "no conflicts".
 
 `BDIFF_OFF=1` or `BDIFF_LIVE_OFF=1` turns `claim-check` and `mcp` off. `claim-check --json` then prints valid JSON with `"disabled":true` and exits with 0. `scan` still runs.
 
@@ -110,7 +125,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (17/17). It creates its own Git fixtures and can run from outside a repository.
+The release gate is `./bdiff-live torture-check --all` (18/18). It creates its own Git fixtures and can run from outside a repository.
 
 ## Build
 
@@ -119,7 +134,7 @@ blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # 
 blood build --release -o bdiff-live    # makes ./bdiff-live, about 2.3 MB
 ```
 
-Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. A scan that finds breaks still exits with 0, so scripts should read `alerts` in the compact JSON. If one peer is unreadable, `scan` and `claim-check` retain the other results, name the peer in `error` and exit 2. A vanished checkout counts as unavailable.
+Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. By default a scan that finds breaks exits with 0, so scripts should read `alerts` in the compact JSON. If one peer is unreadable, `scan` and `claim-check` retain the other results, name the peer in `error` and exit 2. A vanished checkout counts as unavailable.
 
 Discovery includes nested untracked files. A scan fetches up to 1,500 Git blobs. Above 32 active lanes it checks up to 512 version pairs across the scan. Unchecked pairs get path warnings. Missing text cannot establish a contract removal. Scoped live claims load every relevant version.
 
