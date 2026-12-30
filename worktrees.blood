@@ -1135,10 +1135,13 @@ pub fn discover_worktrees_with_options(
     if base_ref == requested_base && exit_is_ok(wave1_outs[4].status) {
         for line in wave1_outs[4].stdout.lines() { contains_base.insert(line.trim()) }
     }
+    // A caller contains its own tip. Use this extra ancestry only for peers,
+    // including peers that happen to point at the same commit as the caller.
+    let merged_into_caller = Set.new<str>()
     if wave1_outs.len() > 5 && exit_is_ok(wave1_outs[5].status) {
         for line in wave1_outs[5].stdout.lines() {
             let sha = line.trim()
-            if !sha.is_empty() { merged_shas.insert(move sha) }
+            if !sha.is_empty() { merged_into_caller.insert(move sha) }
         }
     }
 
@@ -1212,7 +1215,7 @@ pub fn discover_worktrees_with_options(
                 is_bare: false, is_prunable: false, is_detached: false }
             if !worktree_matches_allowlist(wt, branch_allow) { continue }
             total_worktrees = total_worktrees + 1
-            if !opts.include_stale && scope_stale(opts, commit_dates.lookup(tip) ?? 0i64, now_secs) && !merged_shas.contains(tip) {
+            if !opts.include_stale && scope_stale(opts, commit_dates.lookup(tip) ?? 0i64, now_secs) && !merged_shas.contains(tip) && !merged_into_caller.contains(tip) {
                 stale_skipped = stale_skipped + 1
                 continue
             }
@@ -1270,13 +1273,17 @@ pub fn discover_worktrees_with_options(
     {
         let n_cands = candidates.len()
         let wave2_cmds: Vec<std.sys.Command> = Vec.with_capacity(n_cands)
+        let merged = Vec.new<bool>()
         for wt in candidates {
+            let landed = merged_shas.contains(wt.head_sha) || (merged_into_caller.contains(wt.head_sha)
+                && !is_same_lane("", wt.branch, opts.claim_branch))
+            merged.push(landed)
             if wt.path.is_empty() { continue }
             // Use a stable working directory even if the peer is removed before spawn.
             let args: Vec<str> = ["-C", wt.path.clone(), "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all"]
             if !scope.paths.is_empty() {
                 // A scoped status cannot prove that a landed or old peer is clean.
-                if !merged_shas.contains(wt.head_sha) && !wt.is_detached
+                if !landed && !wt.is_detached
                     && (opts.include_stale || !historical_tip(commit_dates.lookup(wt.head_sha) ?? 0i64, now_secs)) {
                     append_claim_paths(mut args, scope)
                 }
@@ -1297,7 +1304,7 @@ pub fn discover_worktrees_with_options(
         for i in 0..n_cands {
             let wt = candidates[i]
             let head = wt.head_sha
-            if (i < physical && !exit_is_ok(wave2_outs[i].status)) || head.is_empty() || merged_shas.contains(head)
+            if (i < physical && !exit_is_ok(wave2_outs[i].status)) || head.is_empty() || merged[i]
                 || contains_base.contains(head) { continue }
             if !scope.paths.is_empty() && !opts.include_stale && (i >= physical || wave2_outs[i].stdout.is_empty())
                 && historical_tip(commit_dates.lookup(head) ?? 0i64, now_secs)
@@ -1335,7 +1342,7 @@ pub fn discover_worktrees_with_options(
         let representatives = Map.new<str, u64>()
         for i in 0..n_cands {
             let wt_head = candidates[i].head_sha.clone()
-            let mb = if merged_shas.contains(wt_head) {
+            let mb = if merged[i] {
                 wt_head.clone()
             } else {
                 match merge_bases.get_view(wt_head) {
@@ -1376,7 +1383,7 @@ pub fn discover_worktrees_with_options(
                 stale_skipped = stale_skipped + 1
                 continue
             }
-            let landed = merged_shas.contains(wt_head) || merge_bases.lookup(wt_head) == .Some(wt_head.clone())
+            let landed = merged[i] || merge_bases.lookup(wt_head) == .Some(wt_head.clone())
             all_worktrees[i].clean_landed = landed && status_out.is_empty()
                 && candidates[i].branch != strip_branch_prefix(base_ref)
             if !scope.paths.is_empty() && !opts.include_stale && status_out.is_empty()
@@ -1386,7 +1393,7 @@ pub fn discover_worktrees_with_options(
                 continue
             }
             let dirty = parse_status_porcelain(status_out, scope)
-            if !wt_head.is_empty() && !merged_shas.contains(wt_head) && !merge_bases.contains(wt_head) {
+            if !wt_head.is_empty() && !merged[i] && !merge_bases.contains(wt_head) {
                 fail ScanError.GitFailed { message: "cannot resolve merge base for $wt_head" }
             }
 

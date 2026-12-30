@@ -36,7 +36,15 @@ priv fn change_lease(ctx: Checkout, branch: str, paths: Vec<str>, release: bool)
             .Err(_) => false,
         }
     }
-    let lease = Lease { owner: key, branch: branch.clone(), paths: paths.clone(), expires: now_wall_ms() + 1800000 }
+    // Resolve directory intent in the holder's checkout. The directory
+    // may not exist yet in the checkout that reads the lease.
+    let prefixes = prefix_claims(paths, ctx.root)
+    let held = Vec.new<str>()
+    for file in paths {
+        if prefixes.contains("$file/") { held.push("$file/") }
+        else { held.push(file.clone()) }
+    }
+    let lease = Lease { owner: key, branch: branch.clone(), paths: move held, expires: now_wall_ms() + 1800000 }
     let body = std.json.encode(lease)
     body.len() <= 1048576 && (try std.sys.Fs.write_atomic(path, std.bytes.of_str(body))) is .Ok(_)
 }

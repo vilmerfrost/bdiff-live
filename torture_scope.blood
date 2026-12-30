@@ -97,6 +97,82 @@ test "leases_prefixes_strict_and_mcp_aliases" {
     }
 }
 
+test "qa_default_claim_preserves_committed_conflict" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_committed_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write("$repo/shared.txt", "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        t_write("$peer/shared.txt", "peer\n")?
+        t_commit(peer, "peer edit")?
+        let _caller = t_git(repo, ["switch", "-c", "caller"])?
+        t_write("$repo/shared.txt", "caller\n")?
+        t_commit(repo, "caller edit")?
+        // The same SHA belongs to the caller and to an already-landed peer.
+        let _alias = t_git(repo, ["branch", "landed-alias"])?
+        let opts = audit_claim(repo, "", "")
+        opts.files = []
+        opts.base_explicit = false
+        let result = run_claim_check(opts)
+        assert result.error.is_empty() && result.matches.len() == 1
+        let hit = result.matches[0]
+        assert hit.other_lane == "peer" && hit.kind == "TEXT_CONFLICT"
+        assert hit.severity == "error" && hit.claimed_line == 1 && hit.other_line == 1
+        assert result.historical_skipped == 1
+    }
+}
+
+test "qa_directory_lease_without_slash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_dir_lease_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write("$repo/base.txt", "original\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        std.sys.Fs.make_dir_all("$peer/src")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_claim_check_cli(["claim", "--hold", "--repo", peer.clone(), "--files", "src"]) == 0
+            for path in ["src/future.txt", "src/"] {
+                let check = run_claim_check(audit_claim(repo, "", path))
+                assert check.matches.len() == 1 && check.matches[0].kind == "CLAIM_HELD"
+            }
+            assert run_claim_check(audit_claim(repo, "", "src2/future.txt")).matches.is_empty()
+            assert run_claim_check_cli(["claim", "--release", "--repo", peer.clone()]) == 0
+            assert run_claim_check(audit_claim(repo, "", "src/future.txt")).matches.is_empty()
+        }
+    }
+}
+
+test "qa_mcp_from_git_false_needs_explicit_paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_mcp_scope_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("root")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write("$repo/base.txt", "original\n")?
+        t_commit(repo, "base")?
+        for name in ["bdiff_live_claim_check", "bdiff_claim_check"] {
+            for explicit in [false, true] {
+                let files = if explicit { ",\"files\":[\"base.txt\"]" } else { "" }
+                let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{\"repo\":${std.json.encode(repo)},\"from_git\":false$files}}}"
+                let reply = std.json.decode<AuditReply>(handle_mcp_message(request, "") ?? "{}")?
+                assert reply.result.isError == !explicit
+                assert reply.result.content[0].text.contains(if explicit { "base.txt" } else { "files" })
+            }
+        }
+    }
+}
+
 test "scoped_tips_and_evidence" {
     provide { std.sys.Host } {
         let result = torture_scoped_tips()

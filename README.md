@@ -14,7 +14,7 @@ bdiff-live claim --hold --files src/
 bdiff-live claim --release
 ```
 
-A hold replaces this checkout’s advisory lease for 30 minutes. Release removes it. Other checkouts see `CLAIM_HELD` until release or expiry. Git status remains independent of leases. `claim-check` and `scan` exit 0 by default, 1 for findings with `--fail-on-conflict`, and 2 for an incomplete check or invalid arguments.
+A hold replaces this checkout’s advisory lease for 30 minutes. If `src` is a directory in the holding checkout, `claim --hold --files src` covers `src/` and future files such as `src/new.txt`. Use the trailing slash to reserve a directory before it exists. Release removes it. Other checkouts see `CLAIM_HELD` until release or expiry. Git status remains independent of leases. `claim-check` and `scan` exit 0 by default, 1 for findings with `--fail-on-conflict`, and 2 for an incomplete check or invalid arguments.
 
 Live checks prefer registered worktrees and include recent unmerged local branches without a checkout. Dirty worktrees stay distinct. Clean peers at the same tip share one result with `peer_count`. Claims compare the caller with each peer. Use `scan` for all pairs. Text conflicts rank above file overlaps. For common names such as `main`, `run` and `Refused`, require a matching import or qualified reference. JSON `evidence` carries the local source line. A source-free remote manifest supplies only the file, line and call shape, so common names are suppressed there.
 
@@ -78,13 +78,13 @@ Each peer gets one file warning per claimed path. Distinct contract changes coun
 
 Live claims filter Git status and changed paths before reading peer files. They check the named paths and explicit imports or file references in claimed source. Use `scan` for repository-wide checks such as a schema change in a migration whose filename the consumer never mentions.
 
-`claim-check` infers the caller in both main and linked checkouts and excludes its own edits. Use `--branch` to override it. An absolute path can point into any worktree of this repository. A relative path uses the caller’s subfolder if the file exists there and is absent at the root.
+`claim-check` infers the caller in both main and linked checkouts. It uses the caller’s committed and local edits for three-way comparisons and never lists the caller as a peer. Without `--base`, it skips clean peer tips already merged into the caller. Use `--branch` to override it. An absolute path can point into any worktree of this repository. A relative path uses the caller’s subfolder if the file exists there and is absent at the root.
 
 `watch`, `alerts`, `claim-check`, `train-order` and MCP share a default directory under `TMPDIR` (or `/tmp`) keyed by the common Git directory. Run `bdiff-live watch` and use `bdiff-live alerts --branch NAME` from another checkout. The first watch line includes the directory, under `alerts_dir` for JSON. A custom directory needs the same override on readers.
 
 The watcher refreshes when the base or worktree list changes. Claims and train ordering scan live if the snapshot is incomplete, belongs to another repository, has a different base or lacks a heartbeat within five seconds. `watch --once` leaves a snapshot for `alerts` only. Claims also scan live for lockfiles, binary, generated, oversized and ignored targets. A watch snapshot can still answer unrelated text claims when a peer changes only lockfiles, generated files or binary assets. Each event records the alert count. Unchanged alerts are omitted from `events.jsonl`.
 
-MCP defaults `repo` to the server working directory. `bdiff_live_claim_check` and `bdiff_live_scan` alias `bdiff_claim_check` and `bdiff_scan`. Omit paths to infer them or supply `files`, `paths`, `path` or `file`. Explicit empty inputs return `isError`. Both tools accept `include_stale`, `merge_remote` and `fail_on_conflict` (sets `isError` on findings). Local file overlaps show the peer directory, commit state and available line ranges. A zero line means that no location is known.
+MCP defaults `repo` to the server working directory. `bdiff_live_claim_check` and `bdiff_live_scan` alias `bdiff_claim_check` and `bdiff_scan`. Both claim tools infer omitted paths by default. With `from_git: false`, supply `files`, `paths`, `path` or `file`. Missing paths in that mode and explicitly empty inputs return `isError`. Both tools accept `include_stale`, `merge_remote` and `fail_on_conflict` (sets `isError` on findings). Local file overlaps show the peer directory, commit state and available line ranges. A zero line means that no location is known.
 
 ```console
 $ bdiff-live claim-check --repo . --branch feature --files main.blood
