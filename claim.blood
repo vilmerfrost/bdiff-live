@@ -177,21 +177,22 @@ priv fn sanitize_claimed_files(
 
     for entry in raw_files {
         let parts = entry.split(",")
+        let multi = parts.len() > 1u64
         for part in parts {
-            let trimmed = part.trim()
-            if trimmed.is_empty() {
+            let candidate = if multi { part.trim() } else { part.clone() }
+            if candidate.is_empty() {
                 continue
             }
-            if is_secret_fenced_path(trimmed) {
+            if is_secret_fenced_path(candidate) {
                 secret_skipped = secret_skipped + 1u64
                 continue
             }
-            let norm = normalize_claimed_rel(trimmed, ctx)
+            let norm = normalize_claimed_rel(candidate, ctx)
             if norm.is_empty() || norm == ".." || norm.starts_with("../") || norm.starts_with("/") {
                 secret_skipped = secret_skipped + 1
                 continue
             }
-            if trimmed.ends_with("/") && !norm.ends_with("/") && norm != "." { norm.push("/") }
+            if candidate.ends_with("/") && !norm.ends_with("/") && norm != "." { norm.push("/") }
             if is_secret_fenced_path(norm) {
                 secret_skipped = secret_skipped + 1u64
                 continue

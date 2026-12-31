@@ -44,6 +44,99 @@ test "claim_relates_path_structural_boundaries" {
     assert !matcher_matches(m, "src2/foo.blood")
     assert !matcher_matches(m, "src_other.txt")
     assert !matcher_matches(m, "a/other.blood")
+
+    // Literal leading/trailing whitespace in valid Git filenames is preserved verbatim
+    assert normalize_claim_key(" ") == " "
+    assert normalize_claim_key("./ ") == " "
+    assert normalize_claim_key(" leading.py") == " leading.py"
+    assert normalize_claim_key("./ leading.py") == " leading.py"
+    assert normalize_claim_key(" . ") == " . "
+    assert claim_relates_path(" ", " ", false)
+    assert !claim_relates_path("leading.py", " leading.py", false)
+    assert !claim_relates_path(" leading.py", "leading.py", false)
+    assert claim_relates_path(" leading.py", " leading.py", false)
+    assert !claim_relates_path("unrelated.py", " . ", false)
+    assert !claim_relates_path(" . ", "unrelated.py", false)
+    assert claim_relates_path(" . ", " . ", false)
+}
+
+test "claim_check_literal_whitespace_filenames_live_and_cached" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_ws_names_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "keep.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+
+        t_write(std.path.join(repo, " "), "mine\n")?
+        t_write(std.path.join(peer, " "), "theirs\n")?
+        t_write(std.path.join(peer, " leading.py"), "x = 1\n")?
+        t_write(std.path.join(peer, " . "), "dot\n")?
+
+        let (_st, _init) = watch_state_init(repo, "main", true, alerts)?
+
+        // 1. Literal space filename " " detected by both scan and claim-check --from-git
+        let from_git_live = run_claim_check_par(ClaimCheckOptions {
+            repo_path: repo.clone(), alerts_dir: "", files: [],
+            branch: "", base_ref: "main", base_explicit: true, json_mode: true,
+        })
+        assert from_git_live.error.is_empty() && from_git_live.matches.len() == 1u64
+        assert from_git_live.matches[0].other_file == " "
+        let from_git_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--from-git", "--fail-on-conflict", "--json"])
+        }
+        assert from_git_code == 1u8
+        let cached_space = run_claim_check_par(audit_claim(repo, alerts, " "))
+        assert cached_space.source == "alerts_cache" && cached_space.matches.len() == 1u64
+        assert cached_space.matches[0].other_file == " "
+
+        // 2. Peer " leading.py" never falsely triggers "leading.py" (live + cached)
+        for dir in ["", alerts.clone()] {
+            let no_hit = run_claim_check_par(audit_claim(repo, dir, "leading.py"))
+            assert no_hit.error.is_empty() && no_hit.matches.is_empty()
+            let exact_hit = run_claim_check_par(audit_claim(repo, dir, " leading.py"))
+            assert exact_hit.error.is_empty() && exact_hit.matches.len() == 1u64
+            assert exact_hit.matches[0].other_file == " leading.py"
+        }
+
+        // 3. Peer " . " never collapses to "." and never falsely triggers "unrelated.py" (live + cached)
+        for dir in ["", alerts.clone()] {
+            let no_hit = run_claim_check_par(audit_claim(repo, dir, "unrelated.py"))
+            assert no_hit.error.is_empty() && no_hit.matches.is_empty()
+            let exact_hit = run_claim_check_par(audit_claim(repo, dir, " . "))
+            assert exact_hit.error.is_empty() && exact_hit.matches.len() == 1u64
+            assert exact_hit.matches[0].other_file == " . "
+        }
+
+        // 4. Empty / whitespace-only CLI --files selectors still exit 2
+        let empty_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c1 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", "", "--json"])
+            let c2 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", "  ", "--json"])
+            let c3 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", ",", "--json"])
+            let c4 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", " , , ", "--json"])
+            c1 == 2u8 && c2 == 2u8 && c3 == 2u8 && c4 == 2u8
+        }
+        assert empty_cli_ok
+
+        // 5. Committed whitespace filenames survive parse_diff_name_status verbatim
+        t_commit(peer, "commit whitespace files")?
+        let alerts_committed = tmp.join("alerts-committed")?
+        let (_st2, _init2) = watch_state_init(repo, "main", true, alerts_committed)?
+        let committed_fg = run_claim_check_par(ClaimCheckOptions {
+            repo_path: repo.clone(), alerts_dir: "", files: [],
+            branch: "", base_ref: "main", base_explicit: true, json_mode: true,
+        })
+        assert committed_fg.error.is_empty() && committed_fg.matches.len() == 1u64
+        assert committed_fg.matches[0].other_file == " "
+        assert run_claim_check_par(audit_claim(repo, alerts_committed, "leading.py")).matches.is_empty()
+        assert run_claim_check_par(audit_claim(repo, alerts_committed, "unrelated.py")).matches.is_empty()
+        assert run_claim_check_par(audit_claim(repo, alerts_committed, " . ")).matches.len() == 1u64
+    }
 }
 
 test "fast_status_probe_clean_dirty_staged_untracked_and_fallback" {
@@ -573,6 +666,132 @@ priv fn torture_watch_excluded_assets_and_file_to_dir() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn torture_watch_gitignore_and_whitespace_claims() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = "gitignore/whitespace setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_t20_gi_ws_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, ".gitignore"), "pkg/\n")?
+        t_write(std.path.join(repo, "keep.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+
+        // 1. Dynamic .gitignore unignore + re-ignore under live OS watch
+        std.sys.Fs.make_dir_all(std.path.join(peer, "pkg"))?
+        std.sys.Fs.write(std.path.join(peer, "pkg/only.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 1u8])?
+        t_write(std.path.join(peer, "pkg/new.py"), "def f(): return 1\n")?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        let cfg = watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: true,
+        }
+        let watcher = watch.Watch.open(move cfg)?
+        defer { watch.Watch.close(move watcher) }
+        for wt in state.worktrees {
+            let _rid = watcher.attach(wt.canonical_path)
+        }
+
+        // Unignore pkg/ while watcher is running -> pkg, pkg/new.py, pkg/only.png match live (exit 1)
+        t_write(std.path.join(peer, ".gitignore"), "# unignored\n")?
+        let unign_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_pkg = run_claim_check_par(audit_claim(repo, alerts, "pkg"))
+            let r_py = run_claim_check_par(audit_claim(repo, alerts, "pkg/new.py"))
+            let r_png = run_claim_check_par(audit_claim(repo, alerts, "pkg/only.png"))
+            if r_pkg.matches.len() == 2u64 && r_py.matches.len() == 1u64 && r_png.matches.len() == 1u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        let unign_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c1 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg", "--fail-on-conflict", "--json"])
+            let c2 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg/new.py", "--fail-on-conflict", "--json"])
+            let c3 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg/only.png", "--fail-on-conflict", "--json"])
+            c1 == 1u8 && c2 == 1u8 && c3 == 1u8
+        }
+
+        // Re-ignore pkg/ while watcher is running -> clears cleanly (exit 0 / 0 ghosts)
+        t_write(std.path.join(peer, ".gitignore"), "pkg/\n")?
+        let reign_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_pkg = run_claim_check_par(audit_claim(repo, alerts, "pkg"))
+            let r_py = run_claim_check_par(audit_claim(repo, alerts, "pkg/new.py"))
+            let r_png = run_claim_check_par(audit_claim(repo, alerts, "pkg/only.png"))
+            if r_pkg.matches.is_empty() && r_py.matches.is_empty() && r_png.matches.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        let reign_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c1 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg", "--fail-on-conflict", "--json"])
+            let c2 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg/new.py", "--fail-on-conflict", "--json"])
+            let c3 = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "pkg/only.png", "--fail-on-conflict", "--json"])
+            c1 == 0u8 && c2 == 0u8 && c3 == 0u8
+        }
+
+        // 2. Literal whitespace Git filenames in live and cached modes
+        let ws_repo = tmp.join("ws_repo")?
+        let ws_peer = tmp.join("ws_peer")?
+        let ws_alerts = tmp.join("ws_alerts")?
+        std.sys.Fs.make_dir_all(ws_repo)?
+        t_init_repo(ws_repo)?
+        t_write(std.path.join(ws_repo, "keep.txt"), "base\n")?
+        t_commit(ws_repo, "base")?
+        t_worktree(ws_repo, ws_peer, "peer")?
+
+        t_write(std.path.join(ws_repo, " "), "mine\n")?
+        t_write(std.path.join(ws_peer, " "), "theirs\n")?
+        t_write(std.path.join(ws_peer, " leading.py"), "x = 1\n")?
+        t_write(std.path.join(ws_peer, " . "), "dot\n")?
+
+        let (_ws_st, _ws_init) = watch_state_init(ws_repo, "main", true, ws_alerts)?
+        let ws_ok = provide { std.sys.Stdio.Capture } {
+            let c_fg = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--from-git", "--fail-on-conflict", "--json"])
+            let c_lead_live = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--files", "leading.py", "--fail-on-conflict", "--json"])
+            let c_lead_cache = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--alerts-dir", ws_alerts.clone(), "--files", "leading.py", "--fail-on-conflict", "--json"])
+            let c_dot_live = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--files", "unrelated.py", "--fail-on-conflict", "--json"])
+            let c_dot_cache = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--alerts-dir", ws_alerts.clone(), "--files", "unrelated.py", "--fail-on-conflict", "--json"])
+            let c_empty1 = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--files", "", "--json"])
+            let c_empty2 = checked_cli(["claim-check", "--repo", ws_repo.clone(), "--files", "  ", "--json"])
+            let r_space_cache = run_claim_check_par(audit_claim(ws_repo, ws_alerts, " "))
+            let r_lead_exact = run_claim_check_par(audit_claim(ws_repo, ws_alerts, " leading.py"))
+            let r_dot_exact = run_claim_check_par(audit_claim(ws_repo, ws_alerts, " . "))
+            c_fg == 1u8 && c_lead_live == 0u8 && c_lead_cache == 0u8
+                && c_dot_live == 0u8 && c_dot_cache == 0u8
+                && c_empty1 == 2u8 && c_empty2 == 2u8
+                && r_space_cache.source == "alerts_cache" && r_space_cache.matches.len() == 1u64
+                && r_lead_exact.source == "alerts_cache" && r_lead_exact.matches.len() == 1u64
+                && r_dot_exact.source == "alerts_cache" && r_dot_exact.matches.len() == 1u64
+        }
+
+        detail = "unign=$unign_ok unign_cli=$unign_cli_ok reign=$reign_ok reign_cli=$reign_cli_ok ws=$ws_ok"
+        unign_ok && unign_cli_ok && reign_ok && reign_cli_ok && ws_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -652,10 +871,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
         let (qa_ok, qa_detail) = torture_prefix_qa_regressions()
         let (watch_reg_ok, watch_reg_detail) = torture_watch_cache_and_cli_regressions()
         let (p1_ok, p1_detail) = torture_watch_excluded_assets_and_file_to_dir()
+        let (gi_ws_ok, gi_ws_detail) = torture_watch_gitignore_and_whitespace_claims()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

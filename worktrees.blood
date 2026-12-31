@@ -591,7 +591,7 @@ priv fn is_zero_sha_range(s: str, start: u64, end: u64) -> bool {
 priv fn parse_diff_name_status(stdout: str) -> Vec<(str, FileChangeKind)> {
     let out: Vec<(str, FileChangeKind)> = []
     for raw_line in stdout.lines() {
-        let line = raw_line.trim()
+        let line = if raw_line.ends_with("\r") { raw_line[0..(raw_line.len() - 1u64)].clone() } else { raw_line.clone() }
         if line.is_empty() {
             continue
         }

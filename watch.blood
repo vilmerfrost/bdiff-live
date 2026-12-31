@@ -206,6 +206,7 @@ pub struct WatchState {
     pub repo_path: str,
     pub common: str,
     pub registry_ns: i64,
+    pub exclude_stamp: str = "",
     pub complete: bool = true,
     pub claim_cycle: u64 = 0,
     pub last_event_sig: str = "",
@@ -348,6 +349,22 @@ priv fn is_git_internal_rel(rel_path: str) -> bool {
         }
     }
     false
+}
+
+priv fn is_gitignore_rel(rel_path: str) -> bool {
+    rel_path == ".gitignore" || rel_path.ends_with("/.gitignore")
+}
+
+priv fn common_exclude_stamp(common: str) -> str needs { std.sys.Fs } {
+    if common.is_empty() { return "" }
+    let p = std.path.join(common, "info/exclude")
+    match try std.sys.Fs.lstat(p) {
+        .Ok(st) => {
+            let body = read_disk_text_safe_bounded(p, 65536u64) ?? ""
+            "1:${st.modified.ns}:${st.len}:${content_hash_key(body)}"
+        },
+        .Err(_) => "0",
+    }
 }
 
 priv fn sync_state_live_paths(mut state: WatchState) {
@@ -929,6 +946,7 @@ priv fn watch_snapshot(
     opts.watch_snapshot = true
     let ctx = checkout(repo_path)
     let registry_ns = registry_mtime(ctx.common)
+    let exclude_stamp = common_exclude_stamp(ctx.common)
     let blobs = Map.new<str, str>()
     let disc = try {
         discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
@@ -1039,7 +1057,7 @@ priv fn watch_snapshot(
     let state = WatchState {
         live_paths: live_paths.items_view().to_vec(),
         repo_path: ctx.root.clone(),
-        common: move ctx.common, registry_ns, complete, blobs: move blobs,
+        common: move ctx.common, registry_ns, exclude_stamp: move exclude_stamp, complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
         base_ref: disc.base_ref.clone(),
         base_sha: disc.base_sha.clone(),
@@ -1344,10 +1362,15 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     let timer = std.time.Timer.start()
     let reparsed: u64 = 0u64
     let first_lane = ""
+    let cur_excl = common_exclude_stamp(state.common)
+    let excl_changed = cur_excl != state.exclude_stamp
+    if excl_changed {
+        state.exclude_stamp = move cur_excl
+    }
     for wi in 0..state.worktrees.len() {
         let gd = state.worktrees[wi].git_dir
-        if gd.is_empty() { continue }
-        if wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns {
+        let idx_changed = !gd.is_empty() && wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns
+        if excl_changed || idx_changed {
             if resync_worktree_from_index(mut state, wi) {
                 reparsed = reparsed + 1u64
                 if first_lane.is_empty() {
@@ -1946,12 +1969,31 @@ pub fn watch_state_apply_events(
     // Deduplicate (wt_idx, rel_path) within a single batch keeping last kind
     let dedup_keys: Vec<(u64, str, watch.Kind)> = []
     let seen_idx: Map<str, u64> = Map.new()
+    let gitignore_wts: Set<u64> = Set.new()
+    let gitignore_files: Map<u64, str> = Map.new()
+    let resync_all_worktrees = false
+    let cur_excl = common_exclude_stamp(state.common)
+    if cur_excl != state.exclude_stamp {
+        state.exclude_stamp = move cur_excl
+        resync_all_worktrees = true
+    }
+    let common_exclude_abs = if state.common.is_empty() {
+        ""
+    } else {
+        trim_trailing_slash(std.path.join(state.common, "info/exclude"))
+    }
 
     for ev in events {
         // STRICT SECRET FENCE FIRST: never read, stat, git-inspect, or log secret paths!
         if is_secret_fenced_path(ev.path) {
             secret_blocked = secret_blocked + 1u64
             state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+            continue
+        }
+
+        if !common_exclude_abs.is_empty() && trim_trailing_slash(ev.path) == common_exclude_abs {
+            state.exclude_stamp = common_exclude_stamp(state.common)
+            resync_all_worktrees = true
             continue
         }
 
@@ -1970,8 +2012,20 @@ pub fn watch_state_apply_events(
             continue
         }
 
+        if rel_path == ".git/info/exclude" {
+            state.exclude_stamp = common_exclude_stamp(state.common)
+            resync_all_worktrees = true
+            continue
+        }
+
         if is_git_internal_rel(rel_path) {
             events_ignored = events_ignored + 1u64
+            continue
+        }
+
+        if is_gitignore_rel(rel_path) {
+            gitignore_wts.insert(wt_idx)
+            gitignore_files.insert(wt_idx, move rel_path)
             continue
         }
 
@@ -1988,21 +2042,43 @@ pub fn watch_state_apply_events(
         }
     }
 
-    for item in dedup_keys {
-        let excluded_asset = is_watch_ignored_rel(item.1) || is_generated_or_minified_path(item.1)
-        let changed = if excluded_asset {
-            update_excluded_asset_in_cache(mut state, item.0, item.1)
-        } else {
-            update_single_file_in_cache(mut state, item.0, item.1, item.2)
-        }
-        if changed {
-            files_reparsed = files_reparsed + 1u64
-            if first_lane.is_empty() {
-                first_lane = state.worktrees[item.0].lane_name.clone()
-                first_file = item.1.clone()
+    if resync_all_worktrees {
+        for wi in 0..state.worktrees.len() {
+            if resync_worktree_from_index(mut state, wi) {
+                files_reparsed = files_reparsed + 1u64
+                if first_lane.is_empty() {
+                    first_lane = state.worktrees[wi].lane_name.clone()
+                    first_file = ".git/info/exclude"
+                }
             }
-        } else if excluded_asset {
-            events_ignored = events_ignored + 1u64
+        }
+    } else {
+        for wi in gitignore_wts.items_view() {
+            if resync_worktree_from_index(mut state, wi) {
+                files_reparsed = files_reparsed + 1u64
+                if first_lane.is_empty() {
+                    first_lane = state.worktrees[wi].lane_name.clone()
+                    first_file = gitignore_files.lookup(wi) ?? ".gitignore"
+                }
+            }
+        }
+        for item in dedup_keys {
+            if gitignore_wts.contains(item.0) { continue }
+            let excluded_asset = is_watch_ignored_rel(item.1) || is_generated_or_minified_path(item.1)
+            let changed = if excluded_asset {
+                update_excluded_asset_in_cache(mut state, item.0, item.1)
+            } else {
+                update_single_file_in_cache(mut state, item.0, item.1, item.2)
+            }
+            if changed {
+                files_reparsed = files_reparsed + 1u64
+                if first_lane.is_empty() {
+                    first_lane = state.worktrees[item.0].lane_name.clone()
+                    first_file = item.1.clone()
+                }
+            } else if excluded_asset {
+                events_ignored = events_ignored + 1u64
+            }
         }
     }
 
@@ -2289,6 +2365,13 @@ pub fn run_watch_daemon(
         }
 
         if !batch.is_empty() {
+            let batch_touched_gitignore = for ev in batch {
+                if ev.path.ends_with("/.gitignore") || ev.path == ".gitignore" {
+                    break true
+                }
+            } else {
+                false
+            }
             let apply_res = try watch_state_apply_events(mut state, batch)
             match move apply_res {
                 .Ok(cyc) => {
@@ -2309,6 +2392,30 @@ pub fn run_watch_daemon(
                     loop_err = .Some(move e)
                     break
                 },
+            }
+            if batch_touched_gitignore {
+                let new_cfg = watch.Config {
+                    ignore: watch_ignore_patterns(),
+                    coalesce_ms: opts.debounce_ms,
+                    gitignore: true,
+                }
+                match try watch.Watch.open(move new_cfg) {
+                    .Ok(nw) => {
+                        watcher.close()
+                        watcher = move nw
+                        state.root_id_to_wt = Map.new()
+                        for wi in 0..state.worktrees.len() {
+                            let root_path = state.worktrees[wi].canonical_path.clone()
+                            if watcher.attach(root_path) is .Some(rid) {
+                                state.root_id_to_wt.insert(rid, wi)
+                            } else { state.complete = false }
+                        }
+                    },
+                    .Err(e) => {
+                        loop_err = .Some(WatchError.Io { message: "failed to reopen filesystem watcher: $e" })
+                        break
+                    },
+                }
             }
         }
     }

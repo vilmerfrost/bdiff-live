@@ -50,9 +50,10 @@ priv fn scope_coverage(requested: str, effective: str, scanned: u64, excluded: u
 }
 
 // Normalize a relative path for structural boundary matching:
-// strip leading "./" and trailing "/" while keeping "." for repo root.
+// strip leading "./" and trailing "/" while keeping "." for repo root,
+// preserving literal leading/trailing whitespace in Git filenames.
 priv fn normalize_claim_key(path: str) -> str {
-    let s = path.trim()
+    let s = path.clone()
     if s.is_empty() { return "" }
     while s.len() > 2u64 && s.starts_with("./") {
         s = s[2..s.len()].clone()

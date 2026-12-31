@@ -808,3 +808,115 @@ test "watch_file_to_dir_replacement_preserves_tracked_deletion_parity" {
         }
     }
 }
+
+test "watch_dynamic_gitignore_and_info_exclude_resync" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_gitignore_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, ".gitignore"), "pkg/\n")?
+        wt_write(std.path.join(repo, "keep.txt"), "base\n")?
+        wt_commit(repo, "base with pkg gitignore")?
+        wt_add(repo, peer, "peer")?
+
+        // Create ignored files in peer/pkg before starting watcher
+        std.sys.Fs.make_dir_all(std.path.join(peer, "pkg"))?
+        std.sys.Fs.write(std.path.join(peer, "pkg/only.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 1u8])?
+        wt_write(std.path.join(peer, "pkg/new.py"), "def hi(): return 1\n")?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+        for claim in ["pkg", "pkg/", "pkg/new.py", "pkg/only.png"] {
+            let r = run_claim_check_par(audit_claim(repo, alerts, claim))
+            assert(r.matches.is_empty())
+        }
+
+        // Unignore pkg/ via peer/.gitignore during watch -> cached matches live immediately
+        wt_write(std.path.join(peer, ".gitignore"), "# unignored\n")?
+        let cyc_unign = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, ".gitignore"), kind: watch.Kind.Update },
+        ])?
+        assert(cyc_unign.files_reparsed >= 1u64)
+
+        for claim in ["pkg", "pkg/", "pkg/new.py", "pkg/only.png"] {
+            let live_r = run_claim_check_par(audit_claim(repo, "", claim))
+            let cached_r = run_claim_check_par(audit_claim(repo, alerts, claim))
+            assert(live_r.error.is_empty() && cached_r.error.is_empty())
+            assert(!live_r.matches.is_empty())
+            assert(sets_equal(claim_warning_paths(live_r), claim_warning_paths(cached_r)))
+            let code = provide { std.sys.Stdio.Capture } {
+                checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", claim.clone(), "--fail-on-conflict", "--json"])
+            }
+            assert(code == 1u8)
+        }
+        let warm_keep = run_claim_check_par(audit_claim(repo, alerts, "keep.txt"))
+        assert(warm_keep.source == "alerts_cache" && warm_keep.matches.is_empty())
+
+        // Re-ignore pkg/ via peer/.gitignore -> clears cleanly with 0 ghost warnings
+        wt_write(std.path.join(peer, ".gitignore"), "pkg/\n")?
+        let cyc_reign = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, ".gitignore"), kind: watch.Kind.Update },
+        ])?
+        assert(cyc_reign.files_reparsed >= 1u64)
+        for claim in ["pkg", "pkg/", "pkg/new.py", "pkg/only.png"] {
+            let live_r = run_claim_check_par(audit_claim(repo, "", claim))
+            let cached_r = run_claim_check_par(audit_claim(repo, alerts, claim))
+            assert(live_r.matches.is_empty() && cached_r.matches.is_empty())
+            let code = provide { std.sys.Stdio.Capture } {
+                checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", claim.clone(), "--fail-on-conflict", "--json"])
+            }
+            assert(code == 0u8)
+        }
+
+        // Nested sub/.gitignore create + remove during watch
+        std.sys.Fs.make_dir_all(std.path.join(peer, "sub"))?
+        wt_write(std.path.join(peer, "sub/.gitignore"), "*.py\n")?
+        wt_write(std.path.join(peer, "sub/hidden.py"), "x = 1\n")?
+        let _cyc_sub_add = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "sub/.gitignore"), kind: watch.Kind.Create },
+        ])?
+        assert(run_claim_check_par(audit_claim(repo, alerts, "sub/hidden.py")).matches.is_empty())
+
+        std.sys.Fs.remove(std.path.join(peer, "sub/.gitignore"))?
+        let _cyc_sub_rm = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "sub/.gitignore"), kind: watch.Kind.Delete },
+        ])?
+        let sub_visible = run_claim_check_par(audit_claim(repo, alerts, "sub/hidden.py"))
+        assert(sub_visible.matches.len() == 1u64 && sub_visible.matches[0].other_file == "sub/hidden.py")
+        std.sys.Fs.remove(std.path.join(peer, "sub/hidden.py"))?
+        let _cyc_sub_clean = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "sub/hidden.py"), kind: watch.Kind.Delete },
+        ])?
+
+        // Common .git/info/exclude edit rescans all worktrees via refresh_watch_indexes
+        let excl_path = std.path.join(state.common, "info/exclude")
+        let orig_excl = std.sys.Fs.read_text(excl_path) ?? ""
+        std.sys.Fs.make_dir_all(std.path.join(peer, "excl"))?
+        wt_write(std.path.join(peer, "excl/a.py"), "a = 1\n")?
+        std.sys.Fs.write(std.path.join(peer, "excl/b.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 2u8])?
+        wt_write(excl_path, "${orig_excl}\nexcl/\n")?
+        let _idx_ign = refresh_watch_indexes(mut state)?
+        assert(run_claim_check_par(audit_claim(repo, alerts, "excl")).matches.is_empty())
+
+        wt_write(excl_path, orig_excl)?
+        let idx_unign = refresh_watch_indexes(mut state)?
+        assert(idx_unign.is_some())
+        for claim in ["excl", "excl/a.py", "excl/b.png"] {
+            let live_r = run_claim_check_par(audit_claim(repo, "", claim))
+            let cached_r = run_claim_check_par(audit_claim(repo, alerts, claim))
+            assert(!live_r.matches.is_empty())
+            assert(sets_equal(claim_warning_paths(live_r), claim_warning_paths(cached_r)))
+        }
+
+        wt_write(excl_path, "${orig_excl}\nexcl/\n")?
+        let idx_reign = refresh_watch_indexes(mut state)?
+        assert(idx_reign.is_some())
+        assert(run_claim_check_par(audit_claim(repo, alerts, "excl")).matches.is_empty())
+    }
+}
