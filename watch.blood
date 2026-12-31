@@ -210,6 +210,7 @@ pub struct WatchState {
     pub registry_ns: i64,
     pub exclude_stamp: str = "",
     pub common_config_stamp: str = "",
+    pub config_stamp: str = "",
     pub complete: bool = true,
     pub claim_cycle: u64 = 0,
     pub last_event_sig: str = "",
@@ -382,6 +383,33 @@ priv fn common_config_stamp(common: str) -> str needs { std.sys.Fs } {
 priv fn worktree_config_stamp(git_dir: str) -> str needs { std.sys.Fs } {
     if git_dir.is_empty() { return "" }
     config_file_stamp(std.path.join(git_dir, "config.worktree"))
+}
+
+priv fn combined_config_stamp(common: str) -> str needs { std.sys.Fs } {
+    if common.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("c=")
+    buf.push_str(common_config_stamp(common))
+    buf.push_str("\nm=")
+    buf.push_str(worktree_config_stamp(common))
+    let wt_root = std.path.join(common, "worktrees")
+    if (try std.sys.Fs.list(wt_root)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for item in entries {
+            if item.kind == .Dir || item.kind == .Symlink {
+                names.push(item.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let wt_dir = std.path.join(wt_root, name)
+            buf.push_str("\nw=")
+            buf.push_str(name)
+            buf.push_byte(61u8)
+            buf.push_str(worktree_config_stamp(wt_dir))
+        }
+    }
+    content_hash_key(buf.to_str() ?? "")
 }
 
 priv fn sync_state_live_paths(mut state: WatchState) {
@@ -773,7 +801,7 @@ priv fn persist_watch_alerts(
     let summary = WatchSummaryFile {
         landed_lanes, live_paths: state.live_paths.clone(),
         common: state.common.clone(), registry_ns: state.registry_ns,
-        config_stamp: state.common_config_stamp.clone(),
+        config_stamp: state.config_stamp.clone(),
         complete: state.complete, claim_cycle: state.claim_cycle,
         version: version(),
         repo: state.repo_path.clone(),
@@ -966,6 +994,7 @@ priv fn watch_snapshot(
     let registry_ns = registry_mtime(ctx.common)
     let exclude_stamp = common_exclude_stamp(ctx.common)
     let common_cfg_stamp = common_config_stamp(ctx.common)
+    let all_cfg_stamp = combined_config_stamp(ctx.common)
     let blobs = Map.new<str, str>()
     let disc = try {
         discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
@@ -1079,7 +1108,7 @@ priv fn watch_snapshot(
         live_paths: live_paths.items_view().to_vec(),
         repo_path: ctx.root.clone(),
         common: move ctx.common, registry_ns, exclude_stamp: move exclude_stamp,
-        common_config_stamp: move common_cfg_stamp, complete, blobs: move blobs,
+        common_config_stamp: move common_cfg_stamp, config_stamp: move all_cfg_stamp, complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
         base_ref: disc.base_ref.clone(),
         base_sha: disc.base_sha.clone(),
@@ -1395,18 +1424,29 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     if cfg_changed {
         state.common_config_stamp = move cur_cfg
     }
+    let cur_all_cfg = combined_config_stamp(state.common)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    if all_cfg_changed {
+        state.config_stamp = move cur_all_cfg
+    }
+    let wt_cfg_flags: Vec<bool> = Vec.with_capacity(state.worktrees.len())
     let any_wt_cfg_changed = false
     for wi in 0..state.worktrees.len() {
-        let gd = state.worktrees[wi].git_dir
-        let idx_changed = !gd.is_empty() && wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns
-        let wt_cfg = worktree_config_stamp(gd)
+        let wt_cfg = worktree_config_stamp(state.worktrees[wi].git_dir)
         let wt_cfg_changed = wt_cfg != state.worktrees[wi].worktree_config_stamp
         if wt_cfg_changed {
             state.worktrees[wi].worktree_config_stamp = move wt_cfg
             any_wt_cfg_changed = true
         }
-        if excl_changed || cfg_changed || wt_cfg_changed || idx_changed {
-            if resync_worktree_from_index(mut state, wi, cfg_changed || wt_cfg_changed) {
+        wt_cfg_flags.push(wt_cfg_changed)
+    }
+    let resync_all_cfg = cfg_changed || (all_cfg_changed && !any_wt_cfg_changed)
+    for wi in 0..state.worktrees.len() {
+        let gd = state.worktrees[wi].git_dir
+        let idx_changed = !gd.is_empty() && wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns
+        let wt_cfg_changed = wt_cfg_flags[wi]
+        if excl_changed || resync_all_cfg || wt_cfg_changed || idx_changed {
+            if resync_worktree_from_index(mut state, wi, resync_all_cfg || wt_cfg_changed) {
                 reparsed = reparsed + 1u64
                 if first_lane.is_empty() {
                     first_lane = state.worktrees[wi].lane_name.clone()
@@ -1415,13 +1455,14 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
         }
     }
     if reparsed == 0u64 {
-        if cfg_changed {
+        if cfg_changed || any_wt_cfg_changed || all_cfg_changed {
             let elapsed_ns = timer.elapsed_ns()
+            let trigger_file = if cfg_changed { ".git/config" } else { ".git/config.worktree" }
             persist_watch_alerts(
                 mut state,
                 "config_resync",
                 "",
-                ".git/config",
+                trigger_file,
                 0u64,
                 elapsed_ns / 1000000u64,
                 elapsed_ns / 1000u64,
@@ -1437,7 +1478,7 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     let elapsed_ns = timer.elapsed_ns()
     let elapsed_ms = elapsed_ns / 1000000u64
     let elapsed_us = elapsed_ns / 1000u64
-    let ev_name = if cfg_changed || any_wt_cfg_changed { "config_resync" } else { "index_resync" }
+    let ev_name = if cfg_changed || any_wt_cfg_changed || all_cfg_changed { "config_resync" } else { "index_resync" }
     persist_watch_alerts(mut state, ev_name, first_lane, "", reparsed, elapsed_ms, elapsed_us, false)?
     .Some(WatchCycleResult {
         cycle: state.cycle,
@@ -2036,12 +2077,21 @@ pub fn watch_state_apply_events(
         resync_all_worktrees = true
         cfg_changed = true
     }
+    let cur_all_cfg = combined_config_stamp(state.common)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    if all_cfg_changed {
+        state.config_stamp = move cur_all_cfg
+    }
     for wi in 0..state.worktrees.len() {
         let wt_cfg = worktree_config_stamp(state.worktrees[wi].git_dir)
         if wt_cfg != state.worktrees[wi].worktree_config_stamp {
             state.worktrees[wi].worktree_config_stamp = move wt_cfg
             config_wts.insert(wi)
         }
+    }
+    if all_cfg_changed && !cfg_changed && config_wts.is_empty() {
+        resync_all_worktrees = true
+        cfg_changed = true
     }
     let common_exclude_abs = if state.common.is_empty() {
         ""
@@ -2162,12 +2212,13 @@ pub fn watch_state_apply_events(
     // If every event in the batch was secret-fenced, ignored, or a no-op duplicate: zero work & zero leaks!
     if files_reparsed == 0u64 {
         let elapsed_ns = timer.elapsed_ns()
-        if cfg_changed {
+        if cfg_changed || !config_wts.is_empty() || all_cfg_changed {
+            let trigger_file = if cfg_changed { ".git/config" } else { ".git/config.worktree" }
             persist_watch_alerts(
                 mut state,
                 "config_resync",
                 "",
-                ".git/config",
+                trigger_file,
                 0u64,
                 elapsed_ns / 1000000u64,
                 elapsed_ns / 1000u64,

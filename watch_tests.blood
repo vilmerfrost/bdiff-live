@@ -1000,3 +1000,72 @@ test "watch_git_config_and_worktree_config_resync" {
         assert(warm_after.source == "alerts_cache" && warm_after.matches.is_empty())
     }
 }
+
+test "watch_worktree_config_pre_poll_invalidation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_wtcfg_prepoll_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        let _fm0 = wt_git_ok(repo, ["config", "core.filemode", "false"])?
+        let _ext = wt_git_ok(repo, ["config", "extensions.worktreeConfig", "true"])?
+        wt_write(std.path.join(repo, "task.sh"), "#!/bin/sh\necho ok\n")?
+        wt_commit(repo, "base task.sh")?
+        wt_add(repo, peer, "peer")?
+
+        let ch_cmd = std.sys.command("chmod")
+        std.sys.arg(mut ch_cmd, "+x")
+        std.sys.arg(mut ch_cmd, std.path.join(peer, "task.sh"))
+        let _ch = std.sys.Process.run_status(ch_cmd)?
+        assert(exit_is_ok(_ch.status))
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+        let init_cached = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(init_cached.source == "alerts_cache" && init_cached.matches.is_empty())
+
+        // Direction 1 (false -> true): BEFORE watcher resyncs, claim-check must invalidate alerts_cache -> exit 1.
+        let _wt_on = wt_git_ok(peer, ["config", "--worktree", "core.filemode", "true"])?
+        let pre_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_on.source != "alerts_cache" && pre_on.matches.len() == 1u64 && pre_on.matches[0].other_file == "task.sh")
+        let pre_on_exit = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
+        assert(pre_on_exit == 1u8)
+
+        // Post-resync: alerts_cache warms back up with the conflict.
+        let cyc_on = refresh_watch_indexes(mut state)?
+        assert(cyc_on.is_some())
+        let post_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(post_on.source == "alerts_cache" && post_on.matches.len() == 1u64)
+
+        // Direction 2 (true -> false): BEFORE watcher resyncs, claim-check must invalidate stale conflict -> exit 0.
+        let _wt_off = wt_git_ok(peer, ["config", "--worktree", "core.filemode", "false"])?
+        let pre_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_off.source != "alerts_cache" && pre_off.matches.is_empty())
+        let pre_off_exit = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
+        assert(pre_off_exit == 0u8)
+
+        // Post-resync: alerts_cache warms back up clean.
+        let cyc_off = refresh_watch_indexes(mut state)?
+        assert(cyc_off.is_some())
+        let post_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(post_off.source == "alerts_cache" && post_off.matches.is_empty())
+
+        // Unrelated config.worktree edit invalidates pre-poll, then warms back up after resync even with 0 reparsed files.
+        let _wt_unrel = wt_git_ok(peer, ["config", "--worktree", "user.name", "Peer Worktree User"])?
+        let pre_unrel = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_unrel.source != "alerts_cache" && pre_unrel.matches.is_empty())
+        let cyc_unrel = refresh_watch_indexes(mut state)?
+        assert(cyc_unrel.is_none())
+        let post_unrel = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(post_unrel.source == "alerts_cache" && post_unrel.matches.is_empty())
+    }
+}

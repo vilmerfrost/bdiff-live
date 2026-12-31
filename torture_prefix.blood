@@ -839,17 +839,33 @@ priv fn torture_watch_config_resync() -> (bool, str)
         let off_ok = cyc_off.is_some() && cache_off.source == "alerts_cache"
             && live_off.matches.is_empty() && cache_off.matches.is_empty() && cli_off_ok
 
-        // Per-worktree config.worktree override: false -> true -> false
+        // Per-worktree config.worktree override: immediate pre-poll invalidation + post-resync warm cache in both directions
         let _ext = t_git(repo, ["config", "extensions.worktreeConfig", "true"])?
         let _ext_sync = refresh_watch_indexes(mut state)?
         let _wt1 = t_git(peer, ["config", "--worktree", "core.filemode", "true"])?
+        let pre_wt1 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let pre_wt1_cli = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
         let cyc_wt1 = refresh_watch_indexes(mut state)?
         let cache_wt1 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
         let _wt0 = t_git(peer, ["config", "--worktree", "core.filemode", "false"])?
+        let pre_wt0 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let pre_wt0_cli = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
         let cyc_wt0 = refresh_watch_indexes(mut state)?
         let cache_wt0 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
-        let wt_cfg_ok = cyc_wt1.is_some() && cache_wt1.source == "alerts_cache" && cache_wt1.matches.len() == 1u64
+        let _wt_unrel = t_git(peer, ["config", "--worktree", "user.name", "Torture Worktree Config"])?
+        let pre_wt_unrel = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let _cyc_wt_unrel = refresh_watch_indexes(mut state)?
+        let cache_wt_unrel = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let wt_cfg_ok = pre_wt1.source != "alerts_cache" && pre_wt1.matches.len() == 1u64 && pre_wt1_cli == 1u8
+            && cyc_wt1.is_some() && cache_wt1.source == "alerts_cache" && cache_wt1.matches.len() == 1u64
+            && pre_wt0.source != "alerts_cache" && pre_wt0.matches.is_empty() && pre_wt0_cli == 0u8
             && cyc_wt0.is_some() && cache_wt0.source == "alerts_cache" && cache_wt0.matches.is_empty()
+            && pre_wt_unrel.source != "alerts_cache" && pre_wt_unrel.matches.is_empty()
+            && cache_wt_unrel.source == "alerts_cache" && cache_wt_unrel.matches.is_empty()
 
         detail = "init=$init_ok on=$on_ok off=$off_ok wt_cfg=$wt_cfg_ok"
         init_ok && on_ok && off_ok && wt_cfg_ok

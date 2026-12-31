@@ -284,7 +284,7 @@ priv fn watched_heads(ctx: Checkout, cache: ClaimCacheFile) -> bool needs { std.
 priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !summary.complete || summary.version != version() || ctx.common.is_empty()
         || summary.common != ctx.common || summary.registry_ns != registry_mtime(ctx.common)
-        || (!summary.config_stamp.is_empty() && summary.config_stamp != common_config_stamp(ctx.common))
+        || summary.config_stamp != combined_config_stamp(ctx.common)
         || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha { return false }
     let stamp = std.sys.Fs.read_text(std.path.join(dir, "heartbeat")) ?? ""
     let ms = std.num.parse_u64(stamp) ?? 0u64
