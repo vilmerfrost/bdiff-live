@@ -501,3 +501,124 @@ test "claim_check_rejects_empty_parsed_files_selector" {
         }
     }
 }
+
+test "watch_owner_exec_bit_chmod_u_minus_x_on_0755_file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_owner_exec_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "mode"), "#!/bin/sh\necho hi\n")?
+        let _ch0 = t_run_cmd(repo, "chmod", ["0755", "mode"])?
+        wt_commit(repo, "track 0755 mode")?
+        wt_add(repo, peer, "peer")?
+
+        let tree = wt_git_ok(peer, ["rev-parse", "HEAD^{tree}"])?.trim()
+        let peer_git_dir = checkout(peer).dir
+        let (state, init_res) = watch_state_init(repo, "main", true, alerts_dir)?
+        assert(init_res.active_worktrees == 0u64)
+
+        // Remove ONLY owner execute bit (0755 -> 0655): group/other x bits stay set,
+        // yet Git reports ` M mode` because Git tracks only owner execute bit (0o100 / 0x40).
+        let _ch_ux = t_run_cmd(peer, "chmod", ["u-x", "mode"])?
+        let st_0655 = std.sys.Fs.lstat(std.path.join(peer, "mode"))?
+        assert(!fast_single_file_clean_in_index(peer_git_dir, tree, "mode", st_0655))
+        let probe_0655 = probe_worktree_fast(peer, tree)
+        assert(probe_0655 is FastProbeResult.Suspects(items) && items.contains("mode"))
+
+        let cyc = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "mode"), kind: watch.Kind.Update },
+        ])?
+        assert(cyc.files_reparsed == 1u64)
+
+        let cached = run_claim_check_par(audit_claim(repo, alerts_dir, "mode"))
+        let live = run_claim_check_par(audit_claim(repo, "", "mode"))
+        assert(cached.source == "alerts_cache" && live.source == "live_scan")
+        assert(cached.matches.len() == 1u64 && live.matches.len() == 1u64)
+
+        // Restoring owner execute bit (0655 -> 0755) clears cache cleanly.
+        let _ch_restore = t_run_cmd(peer, "chmod", ["u+x", "mode"])?
+        let st_0755 = std.sys.Fs.lstat(std.path.join(peer, "mode"))?
+        assert(fast_single_file_clean_in_index(peer_git_dir, tree, "mode", st_0755))
+        let _cyc2 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "mode"), kind: watch.Kind.Update },
+        ])?
+        let cleared = run_claim_check_par(audit_claim(repo, alerts_dir, "mode"))
+        assert(cleared.source == "alerts_cache" && cleared.matches.is_empty())
+    }
+}
+
+test "watch_unlink_tracked_and_untracked_symlink_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_unlink_sym_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "target1"), "one\n")?
+        wt_write(std.path.join(repo, "target2"), "two\n")?
+        std.sys.Fs.symlink("target1", std.path.join(repo, "link"))?
+        wt_commit(repo, "base with symlink")?
+        wt_add(repo, peer, "peer")?
+
+        let (state, init_res) = watch_state_init(repo, "main", true, alerts_dir)?
+        assert(init_res.active_worktrees == 0u64)
+
+        // 1. Retarget tracked symlink, then unlink it -> MUST stay dirty in watch cache.
+        let _ln = t_run_cmd(peer, "ln", ["-sfn", "target2", "link"])?
+        let _c1 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Update },
+        ])?
+        let retargeted = run_claim_check_par(audit_claim(repo, alerts_dir, "link"))
+        assert(retargeted.source == "alerts_cache" && retargeted.matches.len() == 1u64)
+
+        std.sys.Fs.remove(std.path.join(peer, "link"))?
+        let _c2 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Delete },
+        ])?
+        let unlinked_cached = run_claim_check_par(audit_claim(repo, alerts_dir, "link"))
+        let unlinked_live = run_claim_check_par(audit_claim(repo, "", "link"))
+        assert(unlinked_cached.source == "alerts_cache" && unlinked_live.source == "live_scan")
+        assert(unlinked_cached.matches.len() == 1u64 && unlinked_live.matches.len() == 1u64)
+
+        // 2. Restore tracked symlink -> clears back to 0 warnings.
+        let _rest = wt_git_ok(peer, ["checkout", "--", "link"])?
+        let _c3 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Create },
+        ])?
+        let restored = run_claim_check_par(audit_claim(repo, alerts_dir, "link"))
+        assert(restored.source == "alerts_cache" && restored.matches.is_empty())
+
+        // 3. Direct unlink of clean tracked symlink -> stays dirty in watch cache.
+        std.sys.Fs.remove(std.path.join(peer, "link"))?
+        let _c4 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Delete },
+        ])?
+        let direct_unlinked = run_claim_check_par(audit_claim(repo, alerts_dir, "link"))
+        assert(direct_unlinked.source == "alerts_cache" && direct_unlinked.matches.len() == 1u64)
+
+        // 4. Create then unlink an untracked symlink -> drops cleanly with 0 ghost alerts.
+        std.sys.Fs.symlink("target1", std.path.join(peer, "untracked_link"))?
+        let _c5 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "untracked_link"), kind: watch.Kind.Create },
+        ])?
+        let added_sym = run_claim_check_par(audit_claim(repo, alerts_dir, "untracked_link"))
+        assert(added_sym.source == "alerts_cache" && added_sym.matches.len() == 1u64)
+
+        std.sys.Fs.remove(std.path.join(peer, "untracked_link"))?
+        let _c6 = watch_state_apply_events(mut state, [
+            watch.Event { path: std.path.join(peer, "untracked_link"), kind: watch.Kind.Delete },
+        ])?
+        let dropped_sym = run_claim_check_par(audit_claim(repo, alerts_dir, "untracked_link"))
+        assert(dropped_sym.source == "alerts_cache" && dropped_sym.matches.is_empty())
+    }
+}

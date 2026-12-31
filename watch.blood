@@ -952,7 +952,7 @@ priv fn watch_snapshot(
                 let cfile = build_cached_file(mut blobs, cf.path, cf.kind, cf.is_dirty, base_c, cur_c)
                 if !(cf.kind is .Deleted) && !kw.path.is_empty() {
                     if (try std.sys.Fs.lstat(std.path.join(kw.path, cf.path))) is .Ok(st) {
-                        cfile.disk_exec = (st.mode & 0x49u16) != 0u16
+                        cfile.disk_exec = (st.mode & 0x40u16) != 0u16
                     }
                 }
                 f_map.insert(cf.path.clone(), move cfile)
@@ -1209,7 +1209,7 @@ priv fn resync_worktree_from_index(
                     if read_disk_text_safe(abs_p) is .Some(txt) {
                         let base_opt: Option<str> = if item.1 is .Added { .None } else { load_single_base_blob(mut state, merge_base, rel) }
                         let cf = build_cached_file(mut state.blobs, rel, item.1, false, base_opt, .Some(move txt))
-                        cf.disk_exec = (st.mode & 0x49u16) != 0u16
+                        cf.disk_exec = (st.mode & 0x40u16) != 0u16
                         new_map.insert(rel.clone(), move cf)
                     } else { state.complete = false }
                 } else if st.kind is std.sys.FileKind.File {
@@ -1252,7 +1252,7 @@ priv fn resync_worktree_from_index(
                         .Some(txt) => {
                             let kind = if base_opt.is_some() { FileChangeKind.Modified } else { FileChangeKind.Added }
                             let cf = build_cached_file(mut state.blobs, rel, kind, true, base_opt, .Some(move txt))
-                            cf.disk_exec = (st.mode & 0x49u16) != 0u16
+                            cf.disk_exec = (st.mode & 0x40u16) != 0u16
                             new_map.insert(rel.clone(), move cf)
                         },
                         .None => { state.complete = false },
@@ -1362,10 +1362,13 @@ priv fn load_single_base_blob(
         if state.base_checkout_idx is .Some(base_wi) {
             if !state.worktrees[base_wi].files.contains(rel_path) {
                 let base_abs = std.path.join(state.worktrees[base_wi].path, rel_path)
-                let res_opt: Option<str> = if std.sys.Fs.exists(base_abs) ?? false {
-                    read_disk_text_safe(base_abs)
-                } else {
-                    .None
+                let res_opt: Option<str> = match try std.sys.Fs.lstat(base_abs) {
+                    .Ok(st) => if st.kind is std.sys.FileKind.File {
+                        read_disk_text_safe(base_abs)
+                    } else {
+                        .None
+                    },
+                    .Err(_) => .None,
                 }
                 state.base_blob_cache.insert(move spec, intern_watch_text(mut state.blobs, res_opt))
                 return res_opt
@@ -1382,6 +1385,64 @@ priv fn load_single_base_blob(
     res_opt
 }
 
+priv fn update_missing_file_in_cache(
+    mut state: WatchState,
+    wt_idx: u64,
+    rel_path: str,
+    have_cached: bool,
+    move cached_base: Option<str>,
+    cached_deleted: bool,
+    cached_dirty: bool,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let merge_base = state.worktrees[wt_idx].merge_base.clone()
+    let commits_ahead = state.worktrees[wt_idx].commits_ahead
+    let base_opt: Option<str> = if have_cached {
+        move cached_base
+    } else {
+        load_single_base_blob(mut state, merge_base, rel_path)
+    }
+    if base_opt.is_some() {
+        if cached_deleted && cached_dirty {
+            return false
+        }
+        let updated = build_cached_file(
+            mut state.blobs,
+            rel_path,
+            FileChangeKind.Deleted,
+            true,
+            base_opt,
+            .None,
+        )
+        state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+        return true
+    }
+    // Base text absent (e.g. tracked symlink, binary, or peer-committed file):
+    // ask Git directly before dropping so deleting a tracked symlink stays dirty,
+    // while deleting an untracked symlink/file drops cleanly with 0 ghost alerts.
+    match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
+        .Dirty(kind) => {
+            if cached_deleted && cached_dirty {
+                return false
+            }
+            let b_sha = if kind is .Added { "" } else { "$merge_base:$rel_path" }
+            let updated = build_symlink_cached_file(rel_path, kind, true, b_sha, "")
+            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+            true
+        },
+        .Committed(kind) => {
+            if cached_deleted && !cached_dirty {
+                return false
+            }
+            let b_sha = if kind is .Added { "" } else { "$merge_base:$rel_path" }
+            let updated = build_symlink_cached_file(rel_path, kind, false, b_sha, "")
+            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+            true
+        },
+        .Clean => state.worktrees[wt_idx].files.remove(rel_path).is_some(),
+    }
+}
+
 priv fn prune_missing_children_in_cache(
     mut state: WatchState,
     wt_idx: u64,
@@ -1389,7 +1450,6 @@ priv fn prune_missing_children_in_cache(
 ) -> bool needs { std.sys.Process, std.sys.Fs } {
     let prefix = "$dir_rel/"
     let wt_path = state.worktrees[wt_idx].path.clone()
-    let merge_base = state.worktrees[wt_idx].merge_base.clone()
     let to_check: Vec<str> = []
     for k in state.worktrees[wt_idx].files.keys_view() {
         if k.starts_with(prefix) {
@@ -1402,28 +1462,15 @@ priv fn prune_missing_children_in_cache(
         if (try std.sys.Fs.lstat(child_abs)) is .Err(_) {
             let have_base = false
             let cached_base: Option<str> = .None
+            let cached_del = false
+            let cached_dirty = false
             if state.worktrees[wt_idx].files.get_view(child_rel) is .Some(ex) {
                 have_base = ex.base_loaded
                 cached_base = state.blobs.lookup(ex.base_sha)
+                cached_del = ex.kind is FileChangeKind.Deleted
+                cached_dirty = ex.is_dirty
             }
-            let base_opt: Option<str> = if have_base {
-                move cached_base
-            } else {
-                load_single_base_blob(mut state, merge_base, child_rel)
-            }
-            if base_opt.is_none() {
-                if state.worktrees[wt_idx].files.remove(child_rel).is_some() {
-                    any_changed = true
-                }
-            } else {
-                let updated = build_cached_file(mut state.blobs,
-                    child_rel,
-                    FileChangeKind.Deleted,
-                    true,
-                    base_opt,
-                    .None,
-                )
-                state.worktrees[wt_idx].files.insert(child_rel.clone(), move updated)
+            if update_missing_file_in_cache(mut state, wt_idx, child_rel, have_base, move cached_base, cached_del, cached_dirty) {
                 any_changed = true
             }
         }
@@ -1480,28 +1527,16 @@ priv fn update_single_file_in_cache(
         .Err(_) => {
             // Path does not exist on disk: prune any cached descendants (e.g. deleted/renamed dir)
             let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
-            let base_opt: Option<str> = if have_cached {
-                move cached_base
-            } else {
-                load_single_base_blob(mut state, merge_base, rel_path)
-            }
-            if base_opt.is_none() {
-                // Untracked/new file removed -> drop from changed map completely (0 ghost alerts!)
-                let removed = state.worktrees[wt_idx].files.remove(rel_path)
-                return removed.is_some() || pruned_kids
-            }
-            if cached_deleted {
-                return pruned_kids
-            }
-            let updated = build_cached_file(mut state.blobs,
+            let self_changed = update_missing_file_in_cache(
+                mut state,
+                wt_idx,
                 rel_path,
-                FileChangeKind.Deleted,
-                true,
-                base_opt,
-                .None,
+                have_cached,
+                move cached_base,
+                cached_deleted,
+                cached_dirty,
             )
-            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
-            return true
+            return self_changed || pruned_kids
         },
         .Ok(st) => {
             if st.kind is std.sys.FileKind.Symlink {
@@ -1550,7 +1585,7 @@ priv fn update_single_file_in_cache(
     }
 
     let disk_exec = match file_stat {
-        .Some(st) => (st.mode & 0x49u16) != 0u16,
+        .Some(st) => (st.mode & 0x40u16) != 0u16,
         .None => false,
     }
 
@@ -1561,26 +1596,15 @@ priv fn update_single_file_in_cache(
     if cur_opt.is_none() {
         if (try std.sys.Fs.lstat(abs_path)) is .Err(_) {
             // File vanished right between lstat and read
-            let base_opt: Option<str> = if have_cached {
-                move cached_base
-            } else {
-                load_single_base_blob(mut state, merge_base, rel_path)
-            }
-            if base_opt.is_none() {
-                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
-            }
-            if cached_deleted {
-                return false
-            }
-            let updated = build_cached_file(mut state.blobs,
+            return update_missing_file_in_cache(
+                mut state,
+                wt_idx,
                 rel_path,
-                FileChangeKind.Deleted,
-                true,
-                base_opt,
-                .None,
+                have_cached,
+                move cached_base,
+                cached_deleted,
+                cached_dirty,
             )
-            state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
-            return true
         }
         // Keep readers on live discovery when text was unavailable.
         state.complete = false

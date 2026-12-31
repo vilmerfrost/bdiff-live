@@ -262,7 +262,7 @@ priv fn probe_worktree_fast(wt_path: str, head_tree_sha: str) -> FastProbeResult
             .Ok(st) => {
                 let kind_ok = if item.kind_tag == 1u8 { st.kind is .File } else { st.kind is .Symlink }
                 let size_ok = item.kind_tag == 2u8 || st.len == item.fsize
-                let mode_ok = item.kind_tag == 2u8 || st.mode == 0u16 || (((st.mode & 0x49u16) != 0u16) == (item.mode == 33261u64))
+                let mode_ok = item.kind_tag == 2u8 || st.mode == 0u16 || (((st.mode & 0x40u16) != 0u16) == (item.mode == 33261u64))
                 let mtime_ok = st.modified.ns == item.mtime_ns && (idx_mtime_ns <= 0i64 || item.mtime_ns < idx_mtime_ns)
                 let ctime_ok = st.changed.ns <= 0i64 || item.ctime_s == 0u64 || st.changed.ns == item.ctime_ns
                 kind_ok && size_ok && mode_ok && mtime_ok && ctime_ok
@@ -365,7 +365,7 @@ priv fn fast_single_file_clean_in_index(
         if item.path == rel_path {
             let kind_ok = item.kind_tag == 1u8
             let size_ok = st.len == item.fsize
-            let mode_ok = st.mode == 0u16 || (((st.mode & 0x49u16) != 0u16) == (item.mode == 33261u64))
+            let mode_ok = st.mode == 0u16 || (((st.mode & 0x40u16) != 0u16) == (item.mode == 33261u64))
             return kind_ok && size_ok && mode_ok
         }
     }

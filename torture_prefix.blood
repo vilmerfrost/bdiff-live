@@ -273,6 +273,8 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
         std.sys.Fs.make_dir_all(repo)?
         t_init_repo(repo)?
         t_write(std.path.join(repo, "mode"), "echo hi\n")?
+        t_write(std.path.join(repo, "exec_mode"), "#!/bin/sh\necho hi\n")?
+        let _ch_init = t_run_cmd(repo, "chmod", ["0755", "exec_mode"])?
         t_write(std.path.join(repo, "target1"), "one\n")?
         t_write(std.path.join(repo, "target2"), "two\n")?
         std.sys.Fs.symlink("target1", std.path.join(repo, "link"))?
@@ -325,6 +327,43 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
             code == 1u8 && out.contains("\"source\":\"alerts_cache\"") && out.contains("\"total_warnings\":3")
         }
 
+        // 1b. Owner execute bit removal (`chmod u-x` on 0755 file -> 0655) and unlinking tracked symlink while watching.
+        let _ch_ux = t_run_cmd(peer, "chmod", ["u-x", "exec_mode"])?
+        std.sys.Fs.remove(std.path.join(peer, "link"))?
+        std.sys.Fs.symlink("target1", std.path.join(peer, "tmp_sym"))?
+        std.sys.Fs.remove(std.path.join(peer, "tmp_sym"))?
+        let ux_unlink_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let p_ux = run_claim_check_par(audit_claim(repo, alerts_dir, "exec_mode"))
+            let p_ul = run_claim_check_par(audit_claim(repo, alerts_dir, "link"))
+            let p_tmp = run_claim_check_par(audit_claim(repo, alerts_dir, "tmp_sym"))
+            if p_ux.source == "alerts_cache" && p_ux.matches.len() == 1u64
+                && p_ul.source == "alerts_cache" && p_ul.matches.len() == 1u64
+                && p_tmp.source == "alerts_cache" && p_tmp.matches.is_empty()
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        let ux_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c_ux = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_dir.clone(), "--files", "exec_mode", "--fail-on-conflict", "--json"])
+            let o_ux = std.sys.Stdio.Capture.stdout_text()?
+            c_ux == 1u8 && o_ux.contains("\"source\":\"alerts_cache\"") && o_ux.contains("\"total_warnings\":1")
+        }
+        let ul_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c_ul = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_dir.clone(), "--files", "link", "--fail-on-conflict", "--json"])
+            let o_ul = std.sys.Stdio.Capture.stdout_text()?
+            c_ul == 1u8 && o_ul.contains("\"source\":\"alerts_cache\"") && o_ul.contains("\"total_warnings\":1")
+        }
+        let ux_unlink_cli_ok = ux_cli_ok && ul_cli_ok
+
         // 2. Live watcher when clean peer runs `git switch --detach tip`.
         let _sw = t_git(current_wt, ["switch", "--detach", "tip"])?
         let detach_ok = for _ in 0..25 {
@@ -357,8 +396,8 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
             c1 == 2u8 && c2 == 2u8 && o1.contains("\"error\"")
         }
 
-        detail = "mm_mode_sym=$mm_ok mm_cli=$mm_cli_ok detach=$detach_ok empty_files=$empty_files_ok"
-        mm_ok && mm_cli_ok && detach_ok && empty_files_ok
+        detail = "mm_mode_sym=$mm_ok mm_cli=$mm_cli_ok ux_unlink=$ux_unlink_ok ux_unlink_cli=$ux_unlink_cli_ok detach=$detach_ok empty_files=$empty_files_ok"
+        mm_ok && mm_cli_ok && ux_unlink_ok && ux_unlink_cli_ok && detach_ok && empty_files_ok
     }
     (ok ?? false, detail)
 }

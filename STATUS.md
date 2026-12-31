@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — The `20/20` torture gate (`74/74` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
+- **Status** — The `20/20` torture gate (`76/76` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
 
 ### Changes in 1.8.0
 
