@@ -43,6 +43,8 @@ test "cli_contract_bdiff_live" {
             let bad: Vec<(Vec<str>, str)> = [
                 (["claim-check", "--unknown"], "--unknown"),
                 (["claim-check", "--files"], "--files"),
+                (["claim-check", "--files", ","], "--files"),
+                (["claim-check", "--files", " , , "], "--files"),
                 (["claim-check", "--files", "--json"], "--files"),
                 (["claim-check", "--json", "--json"], "--json"),
                 (["claim-check", "--verbose", "--verbose"], "--verbose"),

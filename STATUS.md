@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — The `20/20` torture gate (`71/71` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
+- **Status** — The `20/20` torture gate (`74/74` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
 
 ### Changes in 1.8.0
 
@@ -45,7 +45,7 @@
   - `contracts.blood` — lightweight multi-language contract extractor, syntax-completeness checker (`parse_incomplete`), and differ for `.py` (including returned JSON dict literal keys), `.blood`, `.ts`/`.tsx`/`.js`, `.sql` (`CREATE TABLE` + `ALTER TABLE DROP COLUMN`), `.toml`, `.json`, and `.tsv`.
   - `merge3.blood` — strictly read-only in-memory Myers O(ND) 3-way line merge engine distinguishing `CLEAN_AUTO_MERGE` (0 false positives) from `TEXT_CONFLICT` with exact line numbers on both committed and dirty uncommitted files.
   - `collide.blood` — `O(W * F * L)` bucket-indexed 5-detector pairwise collision engine (`merge3`, `signature`, `flag_export`, `schema`, `manifest`) with coupling filters, `parse_incomplete` reporting, and `@derive(std.Json)` report schema.
-  - `torture.blood` — self-contained `bdiff-live torture-check [--all] [--json]` harness running all 17 adversarial & concurrency stress torture suites in isolated temporary git worktree repos.
+  - `torture.blood` — self-contained `bdiff-live torture-check [--all] [--json]` harness running all 20 adversarial & concurrency stress torture suites in isolated temporary git worktree repos.
   - `watch.blood` — persistent `pkg/watch` (FSEvents/inotify) live watcher daemon (`WatchState`), incremental single-worktree/single-file contract cache with zero-fork clean-base fast path, syntax-clean `parse_incomplete` debounce (zero false `SEMANTIC_BREAK` spam), double-layered secret-path fence (ignore rules + pre-read guard), atomic external `--alerts-dir` writer (`index.json`, `summary.json`, `claim_cache.json`, per-lane `lanes/*.json`, append-only `events.jsonl`), and sub-millisecond `bdiff-live alerts` reader.
   - `claim.blood` and `claim_scope.blood` check dirty peers and recent unmerged tips. Live claims select named paths and explicit source references before loading peer content. Use `--all` for clean tips older than 14 days and `--verbose` for more than 5 warnings per peer or 20 total.
   - `train_order.blood` — merge-train ordering & preflight advisor (`bdiff-live train-order`) emitting `bmerge plan --bdiff-json`-compatible JSON (`worktrees`, directed producer->consumer `ordering_hints`, `pre_flight_text_conflicts`, `safe_batch_candidates`, `recommended_order`, `ordering_cycles`) via stable Kahn topological sort with deterministic cycle breaking.
@@ -78,7 +78,7 @@
 | `torture_17_agent_cli` | PASS | Shared default, unknown lane, symlinked absolute path, committed ranges and exit 2 diagnostics. |
 | `torture_18_scoped_tips` | PASS | 99 peers, 2,048 unrelated paths, grouped tips, qualified calls, Git scope, coverage, cache reuse and a 512 MiB RSS limit. |
 | `torture_19_claim_handle` | PASS | Decode conflict, invalid repository and disabled receipts. Check strict exits and exclude home paths and sensitive labels. |
-| `torture_20_prefix_and_fast_status` | PASS | Peer-only directory claims without trailing slashes (untracked, committed, dirty, watch cache, symlinked checkouts), exact `/` boundary negative controls, nested subdirs and ancestor paths, leaf vs ancestor symlink normalization (including peer-worktree symlinks), repeated `core.ignorecase` + worktreeConfig overrides, retargeted tracked symlinks, non-Git refusal and flag hygiene, and fast index status probing. |
+| `torture_20_prefix_and_fast_status` | PASS | Peer-only directory claims without trailing slashes (untracked, committed, dirty, watch cache, symlinked checkouts), exact `/` boundary negative controls, nested subdirs and ancestor paths, leaf vs ancestor symlink normalization (including peer-worktree symlinks), repeated `core.ignorecase` + worktreeConfig overrides, retargeted tracked symlinks, live watch cache parity (`chmod +x`, symlinks, `MM` staged-restored files, peer `git switch --detach`), empty `--files` selector refusal, non-Git refusal and flag hygiene, and fast index status probing. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
 - **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree --stdin -r --no-renames -z` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.

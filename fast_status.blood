@@ -332,3 +332,42 @@ priv fn probe_worktrees_par(tasks: Vec<FastProbeTask>) -> Vec<FastProbeResult> n
         probe_worktree_fast(t.wt_path, t.head_tree)
     })
 }
+
+// Fast in-process verification that a regular file whose disk bytes already
+// match HEAD (when !commits_ahead) has no staged changes in the index (TREE ==
+// head_tree) and no executable-mode mismatch against the index entry.
+priv fn fast_single_file_clean_in_index(
+    gitdir: str,
+    head_tree_sha: str,
+    rel_path: str,
+    st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    if gitdir.is_empty() || head_tree_sha.len() != 40u64 || !(st.kind is .File) {
+        return false
+    }
+    let idx_path = std.path.join(gitdir, "index")
+    let idx_st = match try std.sys.Fs.lstat(idx_path) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    if !(idx_st.kind is .File) || idx_st.len < 32u64 || idx_st.len > FAST_STATUS_MAX_INDEX_BYTES {
+        return false
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(idx_path, FAST_STATUS_MAX_INDEX_BYTES) {
+        .Ok(b) => move b,
+        .Err(_) => return false,
+    }
+    let index_entries = match parse_index_verified(raw.view_of(), head_tree_sha) {
+        .Some(v) => move v,
+        .None => return false,
+    }
+    for item in index_entries {
+        if item.path == rel_path {
+            let kind_ok = item.kind_tag == 1u8
+            let size_ok = st.len == item.fsize
+            let mode_ok = st.mode == 0u16 || (((st.mode & 0x49u16) != 0u16) == (item.mode == 33261u64))
+            return kind_ok && size_ok && mode_ok
+        }
+    }
+    false
+}

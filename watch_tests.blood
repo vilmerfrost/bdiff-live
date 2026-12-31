@@ -359,3 +359,145 @@ test "watch_daemon_once_mode_populates_alerts_dir" {
         assert(q.alerts[0].kind == "SEMANTIC_BREAK")
     }
 }
+
+test "watch_incremental_mode_symlink_and_staged_mm_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_mm_mode_sym_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "mode"), "echo hi\n")?
+        wt_write(std.path.join(repo, "target1"), "t1\n")?
+        wt_write(std.path.join(repo, "target2"), "t2\n")?
+        std.sys.Fs.symlink("target1", std.path.join(repo, "link"))?
+        wt_write(std.path.join(repo, "dirty"), "orig\n")?
+        wt_commit(repo, "base")?
+        wt_add(repo, peer, "peer")?
+
+        let (state, init_res) = watch_state_init(repo, "main", true, alerts_dir)?
+        assert(init_res.active_worktrees == 0u64)
+
+        // Apply chmod +x, retarget symlink, and staged-then-worktree-restored MM edit in peer
+        let _ch = t_run_cmd(peer, "chmod", ["+x", "mode"])?
+        let _ln = t_run_cmd(peer, "ln", ["-sfn", "target2", "link"])?
+        wt_write(std.path.join(peer, "dirty"), "new\n")?
+        let _add = wt_git_ok(peer, ["add", "dirty"])?
+        let _rest = wt_git_ok(peer, ["restore", "--source=HEAD", "--worktree", "dirty"])?
+
+        let batch: Vec<watch.Event> = [
+            watch.Event { path: std.path.join(peer, "mode"), kind: watch.Kind.Update },
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Update },
+            watch.Event { path: std.path.join(peer, "dirty"), kind: watch.Kind.Update },
+        ]
+        let cyc = watch_state_apply_events(mut state, batch)?
+        assert(cyc.files_reparsed == 3u64)
+
+        let cached = run_claim_check_par(audit_claim(repo, alerts_dir, "dirty,mode,link"))
+        let live = run_claim_check_par(audit_claim(repo, "", "dirty,mode,link"))
+        assert(cached.error.is_empty() && live.error.is_empty())
+        assert(cached.source == "alerts_cache" && live.source == "live_scan")
+        assert(cached.matches.len() == 3u64 && live.matches.len() == 3u64)
+
+        // Revert all three (including index-only `git reset HEAD dirty`) and verify 0 ghosts
+        let _ch2 = t_run_cmd(peer, "chmod", ["-x", "mode"])?
+        let _ln2 = t_run_cmd(peer, "ln", ["-sfn", "target1", "link"])?
+        let _rst = wt_git_ok(peer, ["reset", "HEAD", "dirty"])?
+        let revert_batch: Vec<watch.Event> = [
+            watch.Event { path: std.path.join(peer, "mode"), kind: watch.Kind.Update },
+            watch.Event { path: std.path.join(peer, "link"), kind: watch.Kind.Update },
+        ]
+        let _c2 = watch_state_apply_events(mut state, revert_batch)?
+        let _idx = refresh_watch_indexes(mut state)?
+        let cleared = run_claim_check_par(audit_claim(repo, alerts_dir, "dirty,mode,link"))
+        assert(cleared.source == "alerts_cache" && cleared.matches.is_empty())
+    }
+}
+
+test "watch_peer_detach_switch_matches_live_classification" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_detach_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let tip_wt = tmp.join("tip")?
+        let current_wt = tmp.join("current")?
+        let alerts_ev = tmp.join("alerts-ev")?
+        let alerts_hb = tmp.join("alerts-hb")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "only"), "base\n")?
+        wt_commit(repo, "base")?
+        wt_add(repo, tip_wt, "tip")?
+        wt_add(repo, current_wt, "current")?
+        wt_write(std.path.join(tip_wt, "only"), "from-tip\n")?
+        wt_commit(tip_wt, "modify only")?
+
+        let (state_ev, _init1) = watch_state_init(repo, "main", true, alerts_ev)?
+        let (state_hb, _init2) = watch_state_init(repo, "main", true, alerts_hb)?
+
+        let _sw = wt_git_ok(current_wt, ["switch", "--detach", "tip"])?
+
+        // Path 1: on file event from `git switch --detach tip`
+        let _cyc_ev = watch_state_apply_events(mut state_ev, [
+            watch.Event { path: std.path.join(current_wt, "only"), kind: watch.Kind.Update },
+        ])?
+        // Path 2: on heartbeat poll (`refresh_watch_base`) with zero file events
+        let hb_res = refresh_watch_base(mut state_hb)?
+        assert(hb_res.is_some())
+
+        let live = run_claim_check_par(audit_claim(repo, "", "only"))
+        let after_ev = run_claim_check_par(audit_claim(repo, alerts_ev, "only"))
+        let after_hb = run_claim_check_par(audit_claim(repo, alerts_hb, "only"))
+
+        assert(live.matches.len() == 1u64 && live.matches[0].peer_count == 2u64)
+        assert(after_ev.matches.len() == 1u64 && after_ev.matches[0].peer_count == 2u64)
+        assert(after_hb.matches.len() == 1u64 && after_hb.matches[0].peer_count == 2u64)
+        assert(after_ev.matches[0].change.starts_with("committed"))
+        assert(!after_ev.matches[0].change.contains("uncommitted"))
+        assert(after_hb.matches[0].change.starts_with("committed"))
+        assert(!after_hb.matches[0].change.contains("uncommitted"))
+    }
+}
+
+test "claim_check_rejects_empty_parsed_files_selector" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_empty_files_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "a.txt"), "base\n")?
+        wt_commit(repo, "base")?
+
+        let cases: Vec<Vec<str>> = [
+            ["claim-check", "--repo", repo.clone(), "--files", ",", "--fail-on-conflict", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files", " , , ", "--fail-on-conflict", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files=,", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--file", " , ", "--json"],
+            ["claim", "--hold", "--repo", repo.clone(), "--files", ",", "--json"],
+        ]
+        for args in cases {
+            provide { std.sys.Stdio.Capture } {
+                let code = checked_cli(args)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert(code == 2u8)
+                assert(out.contains("\"error\""))
+                assert(err.contains("--files"))
+            }
+        }
+        // Fenced-only selector is valid CLI input (still reports 0 conflicts + skipped secret).
+        provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["claim-check", "--repo", repo.clone(), "--files", ".env", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(code == 0u8 && out.contains("\"secret_files_skipped\":1"))
+        }
+    }
+}

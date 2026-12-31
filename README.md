@@ -17,7 +17,7 @@ A disabled check still exits 0. Conflicts exit 1 only with `--fail-on-conflict`.
 An incomplete scan exits 2. `--handle` takes precedence over `--json`.
 Use `--json` alone for full details. This release pins `bsafe` and `btelemetry` 0.4.0.
 
-Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` to override inference with files or directory prefixes. Path matching uses exact `/` boundaries in both directions, so `--files src` matches peer changes under `src/` even when `src/` exists only on a peer, and never falsely matches `src2/` or `src_other.txt`.
+Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` (or pass comma-separated paths) to override inference with files or directory prefixes. Path matching uses exact `/` boundaries in both directions, so `--files src` matches peer changes under `src/` even when `src/` exists only on a peer, and never falsely matches `src2/` or `src_other.txt`.
 
 ```sh
 bdiff-live claim-check --json
@@ -143,7 +143,7 @@ The release gate is `./bdiff-live torture-check --all` (20/20). It creates its o
 
 ```sh
 blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # needs Blood 0.0.28 and git
-blood build --release -o bdiff-live    # makes ./bdiff-live, about 2.3 MB
+blood build --release -o bdiff-live    # makes ./bdiff-live, ~3.5 MB
 ```
 
 Run `./bdiff-live scan --repo PATH`. Add `--base BRANCH` if your lanes do not start from `main`, and `--json` for scripts. By default a scan that finds breaks exits with 0, so scripts should read `alerts` in the compact JSON. If one peer is unreadable, `scan` and `claim-check` retain the other results, name the peer in `error` and exit 2. A vanished checkout counts as unavailable.

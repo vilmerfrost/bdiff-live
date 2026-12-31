@@ -442,6 +442,7 @@ priv fn run_claim_check_cli_inner(args: Vec<str>, parallel: bool) -> u8 needs { 
 
     let alerts_dir = ""
     let files: Vec<str> = []
+    let files_explicit = false
     let hold = false
     let release = false
     let strict = false
@@ -506,12 +507,15 @@ priv fn run_claim_check_cli_inner(args: Vec<str>, parallel: bool) -> u8 needs { 
             if i + 1u64 >= args.len() {
                 return usage_error(args)
             }
+            files_explicit = true
             files.push(args[i + 1u64].clone())
             i = i + 2u64
         } else if arg.starts_with("--files=") {
+            files_explicit = true
             files.push(arg[8..arg.len()].clone())
             i = i + 1u64
         } else if arg.starts_with("--file=") {
+            files_explicit = true
             files.push(arg[7..arg.len()].clone())
             i = i + 1u64
         } else if arg == "--branch" {
@@ -545,10 +549,28 @@ priv fn run_claim_check_cli_inner(args: Vec<str>, parallel: bool) -> u8 needs { 
             base_explicit = true
             i = i + 1u64
         } else if !arg.starts_with("-") {
+            files_explicit = true
             files.push(move arg)
             i = i + 1u64
         } else {
             std.sys.Stdio.eprintln("claim-check: unknown flag '$arg'")
+            return usage_error(args)
+        }
+    }
+
+    if files_explicit {
+        let has_nonempty_path = false
+        for raw in files {
+            for part in raw.split(",") {
+                if !part.trim().is_empty() {
+                    has_nonempty_path = true
+                    break
+                }
+            }
+            if has_nonempty_path { break }
+        }
+        if !has_nonempty_path {
+            std.sys.Stdio.eprintln("bdiff-live ${args[0]}: empty --files selector")
             return usage_error(args)
         }
     }

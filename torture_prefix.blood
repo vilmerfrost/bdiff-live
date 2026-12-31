@@ -259,6 +259,110 @@ priv fn torture_prefix_qa_regressions() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = "watch regression setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_reg_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("main_wt")?
+        let peer = tmp.join("peer")?
+        let tip_wt = tmp.join("tip")?
+        let current_wt = tmp.join("current")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "mode"), "echo hi\n")?
+        t_write(std.path.join(repo, "target1"), "one\n")?
+        t_write(std.path.join(repo, "target2"), "two\n")?
+        std.sys.Fs.symlink("target1", std.path.join(repo, "link"))?
+        t_write(std.path.join(repo, "dirty"), "orig\n")?
+        t_write(std.path.join(repo, "only"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        t_worktree(repo, tip_wt, "tip")?
+        t_worktree(repo, current_wt, "current")?
+        t_write(std.path.join(tip_wt, "only"), "tip-change\n")?
+        t_commit(tip_wt, "modify only")?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts_dir)?
+        let cfg = watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: true,
+        }
+        let watcher = watch.Watch.open(move cfg)?
+        defer { watch.Watch.close(move watcher) }
+        for wt in state.worktrees {
+            let _rid = watcher.attach(wt.canonical_path)
+        }
+
+        // 1. Live watcher with chmod +x, retargeted symlink, and staged-then-restored MM file.
+        let _ch = t_run_cmd(peer, "chmod", ["+x", "mode"])?
+        let _ln = t_run_cmd(peer, "ln", ["-sfn", "target2", "link"])?
+        t_write(std.path.join(peer, "dirty"), "new\n")?
+        let _add = t_git(peer, ["add", "dirty"])?
+        let _rest = t_git(peer, ["restore", "--source=HEAD", "--worktree", "dirty"])?
+
+        let mm_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let probe = run_claim_check_par(audit_claim(repo, alerts_dir, "dirty,mode,link"))
+            if probe.source == "alerts_cache" && probe.matches.len() == 3u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        let mm_cli_ok = provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_dir.clone(), "--files", "dirty,mode,link", "--fail-on-conflict", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            code == 1u8 && out.contains("\"source\":\"alerts_cache\"") && out.contains("\"total_warnings\":3")
+        }
+
+        // 2. Live watcher when clean peer runs `git switch --detach tip`.
+        let _sw = t_git(current_wt, ["switch", "--detach", "tip"])?
+        let detach_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let live_only = run_claim_check_par(audit_claim(repo, "", "only"))
+            let watch_only = run_claim_check_par(audit_claim(repo, alerts_dir, "only"))
+            if live_only.matches.len() == 1u64
+                && watch_only.matches.len() == 1u64
+                && watch_only.matches[0].peer_count == 2u64
+                && watch_only.matches[0].change.starts_with("committed")
+                && !watch_only.matches[0].change.contains("uncommitted")
+            {
+                break true
+            }
+        } else {
+            false
+        }
+
+        // 3. Empty parsed `--files` selector exits 2 with structured error JSON.
+        let empty_files_ok = provide { std.sys.Stdio.Capture } {
+            let c1 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", ",", "--fail-on-conflict", "--json"])
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            let c2 = checked_cli(["claim-check", "--repo", repo.clone(), "--files", " , , ", "--fail-on-conflict", "--json"])
+            c1 == 2u8 && c2 == 2u8 && o1.contains("\"error\"")
+        }
+
+        detail = "mm_mode_sym=$mm_ok mm_cli=$mm_cli_ok detach=$detach_ok empty_files=$empty_files_ok"
+        mm_ok && mm_cli_ok && detach_ok && empty_files_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -336,10 +440,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
         }
 
         let (qa_ok, qa_detail) = torture_prefix_qa_regressions()
+        let (watch_reg_ok, watch_reg_detail) = torture_watch_cache_and_cli_regressions()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

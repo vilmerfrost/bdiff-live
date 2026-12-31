@@ -170,6 +170,8 @@ pub struct CachedFile {
     pub path: str,
     pub kind: FileChangeKind,
     pub is_dirty: bool,
+    pub skip_kind: FileSkipKind = FileSkipKind.None,
+    pub disk_exec: bool = false,
     pub base_sha: str,
     pub base_loaded: bool,
     pub current_sha: str,
@@ -182,6 +184,10 @@ pub struct CachedFile {
 pub struct CachedWorktree {
     pub clean_landed: bool = false,
     pub tip_secs: i64 = 0,
+    pub head_tree: str = "",
+    pub git_dir: str = "",
+    pub head_raw: str = "",
+    pub index_mtime_ns: i64 = 0,
     pub path: str,
     pub canonical_path: str,
     pub branch: str,
@@ -433,6 +439,29 @@ priv fn build_cached_file(
     file
 }
 
+priv fn build_symlink_cached_file(
+    path: str,
+    kind: FileChangeKind,
+    is_dirty: bool,
+    base_sha: str,
+    current_sha: str,
+) -> CachedFile {
+    CachedFile {
+        path: path.clone(),
+        kind,
+        is_dirty,
+        skip_kind: FileSkipKind.Binary,
+        disk_exec: false,
+        base_sha: base_sha.clone(),
+        base_loaded: true,
+        current_sha: current_sha.clone(),
+        edit: PeerEdit { dirty: is_dirty },
+        parse_incomplete: .None,
+        contract_changes: [],
+        manifest_changes: [],
+    }
+}
+
 // Drop obsolete revisions after saves, keeping keys shared by other lanes.
 priv fn prune_watch_blobs(mut state: WatchState, used: Set<str>) {
     let stale = Vec.new<str>()
@@ -650,6 +679,12 @@ priv fn persist_watch_alerts(
             })
         }
     }
+    for b in branches {
+        claim_sig_buf.push_str("br=$b\n")
+    }
+    if duplicate_tips {
+        claim_sig_buf.push_str("dup=1\n")
+    }
     let claim_sig = hex_u64(std.hash.fnv1a(claim_sig_buf.view_of()))
     if force_write_lanes || claim_sig != state.last_claim_cache_sig {
         state.last_claim_cache_sig = claim_sig
@@ -741,7 +776,7 @@ priv fn recompute_watch_collisions(
                     path: cf.path.clone(),
                     kind: cf.kind,
                     is_dirty: cf.is_dirty,
-                    skip_kind: FileSkipKind.None,
+                    skip_kind: cf.skip_kind,
                     base_sha: cf.base_sha.clone(),
                     current_sha: cf.current_sha.clone(),
                     base_content: .None,
@@ -883,9 +918,24 @@ priv fn watch_snapshot(
 
     for kw in disc.all_worktrees {
         let tip_secs = kw.tip_secs
+        let wt_git_dir = if kw.path.is_empty() { "" } else { checkout(kw.path).dir }
+        let wt_head_raw = read_wt_head_raw(wt_git_dir)
+        let wt_idx_ns = wt_index_mtime_ns(wt_git_dir)
         let f_map: Map<str, CachedFile> = Map.new()
         if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
             for cf in disc.active[ai].files {
+                if cf.is_symlink {
+                    let sym_sha = cf.current_sha.clone()
+                    if !(cf.kind is .Deleted) && !kw.path.is_empty() {
+                        if (try std.sys.Fs.read_link(std.path.join(kw.path, cf.path))) is .Ok(target) {
+                            sym_sha = "symlink:${content_hash_key(target)}"
+                        }
+                    }
+                    let cfile = build_symlink_cached_file(cf.path, cf.kind, cf.is_dirty, cf.base_sha, sym_sha)
+                    f_map.insert(cf.path.clone(), move cfile)
+                    files_parsed = files_parsed + 1u64
+                    continue
+                }
                 if !(cf.skip_kind is .None) {
                     // Ignored assets use live claims. Retain the dirty signal even
                     // when the only fresh edit on an old lane is an asset.
@@ -900,6 +950,11 @@ priv fn watch_snapshot(
                 let cur_c = resolve_blob_content(disc.blobs, cf.current_sha, cf.current_content)
                 if !available_text(cf.kind, base_c, cur_c) { complete = false }
                 let cfile = build_cached_file(mut blobs, cf.path, cf.kind, cf.is_dirty, base_c, cur_c)
+                if !(cf.kind is .Deleted) && !kw.path.is_empty() {
+                    if (try std.sys.Fs.lstat(std.path.join(kw.path, cf.path))) is .Ok(st) {
+                        cfile.disk_exec = (st.mode & 0x49u16) != 0u16
+                    }
+                }
                 f_map.insert(cf.path.clone(), move cfile)
                 files_parsed = files_parsed + 1u64
             }
@@ -907,6 +962,10 @@ priv fn watch_snapshot(
         let alert_rel = sanitize_lane_slug(kw.lane_name, kw.canonical_path)
         cached_wts.push(CachedWorktree {
             tip_secs, clean_landed: kw.clean_landed,
+            head_tree: kw.head_tree.clone(),
+            git_dir: move wt_git_dir,
+            head_raw: move wt_head_raw,
+            index_mtime_ns: wt_idx_ns,
             path: kw.path.clone(),
             canonical_path: kw.canonical_path.clone(),
             branch: kw.branch.clone(),
@@ -991,6 +1050,265 @@ priv fn watch_snapshot(
     (move state, move res)
 }
 
+priv fn read_wt_head_raw(git_dir: str) -> str needs { std.sys.Fs } {
+    if git_dir.is_empty() { return "" }
+    (read_disk_text_safe_bounded(std.path.join(git_dir, "HEAD"), 1024u64) ?? "").trim()
+}
+
+priv fn resolve_wt_head_sha(common: str, git_dir: str) -> str needs { std.sys.Fs } {
+    if common.is_empty() || git_dir.is_empty() { return "" }
+    local_tip(Checkout { root: "", dir: git_dir.clone(), common: common.clone(), caller: "" }, "HEAD")
+}
+
+priv fn wt_index_mtime_ns(git_dir: str) -> i64 needs { std.sys.Fs } {
+    if git_dir.is_empty() { return 0i64 }
+    match try std.sys.Fs.lstat(std.path.join(git_dir, "index")) {
+        .Ok(st) => st.modified.ns,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn worktrees_head_changed(state: WatchState) -> bool needs { std.sys.Fs } {
+    for wt in state.worktrees {
+        if wt.git_dir.is_empty() { continue }
+        let cur_raw = read_wt_head_raw(wt.git_dir)
+        if cur_raw != wt.head_raw { return true }
+        let cur_sha = resolve_wt_head_sha(state.common, wt.git_dir)
+        if !cur_sha.is_empty() && cur_sha != wt.head_sha { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum SinglePathGitState {
+    Clean,
+    Dirty(FileChangeKind),
+    Committed(FileChangeKind),
+}
+
+priv fn probe_single_path_git_state(
+    wt_path: str,
+    merge_base: str,
+    commits_ahead: bool,
+    rel_path: str,
+) -> SinglePathGitState needs { std.sys.Process } {
+    let spec = ":(top,literal)$rel_path"
+    let st_cmd = git_path_cmd(
+        wt_path,
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all", "--", spec.clone()],
+    )
+    if (try std.sys.Process.run_status(st_cmd)) is .Ok(st_out) {
+        if exit_is_ok(st_out.status) {
+            for ent in parse_status_porcelain(st_out.stdout, ClaimScope {}) {
+                if ent.path == rel_path {
+                    return SinglePathGitState.Dirty(ent.kind)
+                }
+            }
+        }
+    }
+    if commits_ahead && !merge_base.is_empty() {
+        let diff_cmd = git_path_cmd(
+            wt_path,
+            ["diff", "--name-status", "--no-renames", merge_base.clone(), "--", spec],
+        )
+        if (try std.sys.Process.run_status(diff_cmd)) is .Ok(d_out) {
+            if exit_is_ok(d_out.status) {
+                for pair in parse_diff_name_status(d_out.stdout) {
+                    if pair.0 == rel_path {
+                        return SinglePathGitState.Committed(pair.1)
+                    }
+                }
+            }
+        }
+    }
+    SinglePathGitState.Clean
+}
+
+priv fn cached_files_equal(a: Map<str, CachedFile>, b: Map<str, CachedFile>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let ea = match a.get_view(k) { .Some(v) => v, .None => return false }
+        let eb = match b.get_view(k) { .Some(v) => v, .None => return false }
+        if ea.kind != eb.kind || ea.is_dirty != eb.is_dirty || ea.skip_kind != eb.skip_kind
+            || ea.current_sha != eb.current_sha || ea.disk_exec != eb.disk_exec {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resync_worktree_from_index(
+    mut state: WatchState,
+    wt_idx: u64,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let git_dir = state.worktrees[wt_idx].git_dir.clone()
+    let new_mtime = wt_index_mtime_ns(git_dir)
+    state.worktrees[wt_idx].index_mtime_ns = new_mtime
+
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let head_tree = state.worktrees[wt_idx].head_tree.clone()
+    let merge_base = state.worktrees[wt_idx].merge_base.clone()
+    let commits_ahead = state.worktrees[wt_idx].commits_ahead
+
+    if !commits_ahead && probe_worktree_fast(wt_path, head_tree) is FastProbeResult.Clean {
+        if state.worktrees[wt_idx].files.is_empty() {
+            return false
+        }
+        state.worktrees[wt_idx].files = Map.new()
+        return true
+    }
+
+    let st_cmd = git_path_cmd(
+        wt_path,
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all"],
+    )
+    let dirty: Vec<DirtyEntry> = match try std.sys.Process.run_status(st_cmd) {
+        .Ok(out) => if exit_is_ok(out.status) { parse_status_porcelain(out.stdout, ClaimScope {}) } else { return false },
+        .Err(_) => return false,
+    }
+    let ahead: Vec<(str, FileChangeKind)> = []
+    if commits_ahead && !merge_base.is_empty() {
+        let d_cmd = git_path_cmd(wt_path, ["diff", "--name-status", "--no-renames", merge_base.clone(), "HEAD"])
+        if (try std.sys.Process.run_status(d_cmd)) is .Ok(d_out) {
+            if exit_is_ok(d_out.status) {
+                ahead = parse_diff_name_status(d_out.stdout)
+            }
+        }
+    }
+
+    let dirty_map: Map<str, DirtyEntry> = Map.new()
+    for d in dirty { dirty_map.insert(d.path.clone(), d.clone()) }
+
+    let new_map: Map<str, CachedFile> = Map.new()
+    for item in ahead {
+        let rel = item.0.clone()
+        if dirty_map.contains(rel) || is_secret_fenced_path(rel)
+            || is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) { continue }
+        if state.worktrees[wt_idx].files.get_view(rel) is .Some(ex) {
+            if !ex.is_dirty {
+                new_map.insert(rel.clone(), ex.to_owned())
+                continue
+            }
+        }
+        let abs_p = std.path.join(wt_path, rel)
+        if item.1 is .Deleted {
+            let base_opt = load_single_base_blob(mut state, merge_base, rel)
+            new_map.insert(rel.clone(), build_cached_file(mut state.blobs, rel, .Deleted, false, base_opt, .None))
+            continue
+        }
+        match try std.sys.Fs.lstat(abs_p) {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    let sym_sha = match try std.sys.Fs.read_link(abs_p) {
+                        .Ok(target) => "symlink:${content_hash_key(target)}",
+                        .Err(_) => "dirty-symlink:$wt_idx:$rel",
+                    }
+                    let b_sha = if item.1 is .Added { "" } else { "$merge_base:$rel" }
+                    new_map.insert(rel.clone(), build_symlink_cached_file(rel, item.1, false, b_sha, sym_sha))
+                } else if st.kind is std.sys.FileKind.File && st.len <= MAX_TEXT_FILE_BYTES {
+                    if read_disk_text_safe(abs_p) is .Some(txt) {
+                        let base_opt: Option<str> = if item.1 is .Added { .None } else { load_single_base_blob(mut state, merge_base, rel) }
+                        let cf = build_cached_file(mut state.blobs, rel, item.1, false, base_opt, .Some(move txt))
+                        cf.disk_exec = (st.mode & 0x49u16) != 0u16
+                        new_map.insert(rel.clone(), move cf)
+                    } else { state.complete = false }
+                } else if st.kind is std.sys.FileKind.File {
+                    state.complete = false
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+
+    for d in dirty {
+        let rel = d.path.clone()
+        if is_secret_fenced_path(rel) || is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) { continue }
+        let abs_p = std.path.join(wt_path, rel)
+        let base_opt: Option<str> = if state.worktrees[wt_idx].files.get_view(rel) is .Some(ex) {
+            if ex.base_loaded { state.blobs.lookup(ex.base_sha) } else { load_single_base_blob(mut state, merge_base, rel) }
+        } else {
+            load_single_base_blob(mut state, merge_base, rel)
+        }
+        match try std.sys.Fs.lstat(abs_p) {
+            .Err(_) => {
+                if base_opt.is_some() || d.kind is .Deleted {
+                    new_map.insert(rel.clone(), build_cached_file(mut state.blobs, rel, .Deleted, true, base_opt, .None))
+                }
+            },
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    let sym_sha = match try std.sys.Fs.read_link(abs_p) {
+                        .Ok(target) => "symlink:${content_hash_key(target)}",
+                        .Err(_) => "dirty-symlink:$wt_idx:$rel",
+                    }
+                    let b_sha = if d.kind is .Added { "" } else { "$merge_base:$rel" }
+                    new_map.insert(rel.clone(), build_symlink_cached_file(rel, d.kind, true, b_sha, sym_sha))
+                } else if st.kind is std.sys.FileKind.File {
+                    if st.len > MAX_TEXT_FILE_BYTES {
+                        state.complete = false
+                        continue
+                    }
+                    match read_disk_text_safe(abs_p) {
+                        .Some(txt) => {
+                            let kind = if base_opt.is_some() { FileChangeKind.Modified } else { FileChangeKind.Added }
+                            let cf = build_cached_file(mut state.blobs, rel, kind, true, base_opt, .Some(move txt))
+                            cf.disk_exec = (st.mode & 0x49u16) != 0u16
+                            new_map.insert(rel.clone(), move cf)
+                        },
+                        .None => { state.complete = false },
+                    }
+                }
+            },
+        }
+    }
+
+    if cached_files_equal(state.worktrees[wt_idx].files, new_map) {
+        return false
+    }
+    state.worktrees[wt_idx].files = move new_map
+    true
+}
+
+priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let timer = std.time.Timer.start()
+    let reparsed: u64 = 0u64
+    let first_lane = ""
+    for wi in 0..state.worktrees.len() {
+        let gd = state.worktrees[wi].git_dir
+        if gd.is_empty() { continue }
+        if wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns {
+            if resync_worktree_from_index(mut state, wi) {
+                reparsed = reparsed + 1u64
+                if first_lane.is_empty() {
+                    first_lane = state.worktrees[wi].lane_name.clone()
+                }
+            }
+        }
+    }
+    if reparsed == 0u64 { return .None }
+    state.cycle = state.cycle + 1u64
+    let (alerts, pi, active_count) = recompute_watch_collisions(mut state)
+    state.last_alerts = alerts.clone()
+    state.last_parse_incomplete = pi.clone()
+    let elapsed_ns = timer.elapsed_ns()
+    let elapsed_ms = elapsed_ns / 1000000u64
+    let elapsed_us = elapsed_ns / 1000u64
+    persist_watch_alerts(mut state, "index_resync", first_lane, "", reparsed, elapsed_ms, elapsed_us, false)?
+    .Some(WatchCycleResult {
+        cycle: state.cycle,
+        elapsed_ms,
+        elapsed_us,
+        files_reparsed: reparsed,
+        events_received: 0u64,
+        events_ignored: 0u64,
+        secret_events_blocked: 0u64,
+        active_worktrees: active_count,
+        alerts: move alerts,
+        parse_incomplete: move pi,
+    })
+}
+
 // Git ref updates can arrive without a watched source event. Recompute the
 // merge bases and alerts together, preserving root IDs used for overflow events.
 priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
@@ -1004,7 +1322,9 @@ priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
         }
         tip = move sha
     }
-    if tip == state.base_sha && registry_mtime(state.common) == state.registry_ns { return .None }
+    if tip == state.base_sha && registry_mtime(state.common) == state.registry_ns && !worktrees_head_changed(state) {
+        return .None
+    }
     let (fresh, result) = watch_snapshot(state.repo_path, state.base_ref, true, state.alerts_dir, state.cycle + 1)?
     let by_root = Map.new<str, u64>()
     for i in 0..fresh.worktrees.len() {
@@ -1125,6 +1445,10 @@ priv fn update_single_file_in_cache(
     }
 
     let wt_path = state.worktrees[wt_idx].path.clone()
+    let wt_git_dir = state.worktrees[wt_idx].git_dir.clone()
+    let wt_head_tree = state.worktrees[wt_idx].head_tree.clone()
+    let wt_idx_mtime = state.worktrees[wt_idx].index_mtime_ns
+    let commits_ahead = state.worktrees[wt_idx].commits_ahead
     let merge_base = state.worktrees[wt_idx].merge_base.clone()
     let abs_path = std.path.join(wt_path, rel_path)
 
@@ -1132,17 +1456,26 @@ priv fn update_single_file_in_cache(
     let have_cached = false
     let cached_base: Option<str> = .None
     let cached_cur: Option<str> = .None
+    let cached_cur_sha = ""
+    let cached_skip = FileSkipKind.None
+    let cached_exec = false
+    let cached_dirty = false
     let cached_deleted = false
     if state.worktrees[wt_idx].files.get_view(rel_path) is .Some(existing) {
         have_cached = existing.base_loaded
         cached_base = state.blobs.lookup(existing.base_sha)
         cached_cur = state.blobs.lookup(existing.current_sha)
+        cached_cur_sha = existing.current_sha.clone()
+        cached_skip = existing.skip_kind
+        cached_exec = existing.disk_exec
+        cached_dirty = existing.is_dirty
         cached_deleted = existing.kind is FileChangeKind.Deleted
     }
 
     // Use lstat FIRST so broken symlinks, symlink loops, directories, and oversized blobs
-    // are detected and skipped WITHOUT following symlinks or allocating buffers!
+    // are detected and handled WITHOUT following symlinks or allocating buffers!
     let lstat_res = try std.sys.Fs.lstat(abs_path)
+    let file_stat: Option<std.sys.Stat> = .None
     match lstat_res {
         .Err(_) => {
             // Path does not exist on disk: prune any cached descendants (e.g. deleted/renamed dir)
@@ -1171,7 +1504,34 @@ priv fn update_single_file_in_cache(
             return true
         },
         .Ok(st) => {
-            // Skip symlinks (including broken/loop symlinks), directories, FIFOs, and oversized files safely
+            if st.kind is std.sys.FileKind.Symlink {
+                // Never follow symlinks (broken/loop symlinks stay safe); track target via read_link + Git status.
+                let sym_sha = match try std.sys.Fs.read_link(abs_path) {
+                    .Ok(target) => "symlink:${content_hash_key(target)}",
+                    .Err(_) => "dirty-symlink:$wt_idx:$rel_path",
+                }
+                if have_cached && cached_skip is FileSkipKind.Binary && cached_cur_sha == sym_sha && cached_dirty {
+                    return false
+                }
+                match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
+                    .Dirty(kind) => {
+                        let b_sha = if kind is .Added { "" } else { "$merge_base:$rel_path" }
+                        let updated = build_symlink_cached_file(rel_path, kind, true, b_sha, sym_sha)
+                        state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                        return true
+                    },
+                    .Committed(kind) => {
+                        let b_sha = if kind is .Added { "" } else { "$merge_base:$rel_path" }
+                        let updated = build_symlink_cached_file(rel_path, kind, false, b_sha, sym_sha)
+                        state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                        return true
+                    },
+                    .Clean => {
+                        return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                    },
+                }
+            }
+            // Skip directories, FIFOs, sockets, and oversized files safely
             if !(st.kind is std.sys.FileKind.File) {
                 let pruned = if st.kind is std.sys.FileKind.Dir {
                     prune_missing_children_in_cache(mut state, wt_idx, rel_path)
@@ -1185,7 +1545,13 @@ priv fn update_single_file_in_cache(
                 state.complete = false
                 return state.worktrees[wt_idx].files.remove(rel_path).is_some()
             }
+            file_stat = .Some(st)
         },
+    }
+
+    let disk_exec = match file_stat {
+        .Some(st) => (st.mode & 0x49u16) != 0u16,
+        .None => false,
     }
 
     state.total_files_read = state.total_files_read + 1u64
@@ -1221,8 +1587,10 @@ priv fn update_single_file_in_cache(
         return state.worktrees[wt_idx].files.remove(rel_path).is_some()
     }
 
-    // Fast path: duplicate filesystem event with identical content -> skip re-parse!
-    if have_cached && !cached_deleted && cur_opt == cached_cur {
+    // Fast path: duplicate filesystem event with identical content, mode, and index state -> skip re-parse!
+    let cur_idx_mtime = wt_index_mtime_ns(wt_git_dir)
+    if have_cached && !cached_deleted && cached_skip is FileSkipKind.None
+        && cur_opt == cached_cur && disk_exec == cached_exec && cur_idx_mtime == wt_idx_mtime {
         return false
     }
 
@@ -1232,10 +1600,38 @@ priv fn update_single_file_in_cache(
         load_single_base_blob(mut state, merge_base, rel_path)
     }
 
-    // If file was reverted back to exact merge_base content -> drop from changed map!
+    // When disk bytes equal merge_base, NEVER assume clean without checking mode and staged index!
+    // Fast in-process index verification avoids spawning git on ordinary reverts; mode changes
+    // (`chmod +x`) and staged-index changes (`MM`) fall through to targeted single-path git status.
     if base_opt.is_some() && cur_opt == base_opt {
-        let _removed = state.worktrees[wt_idx].files.remove(rel_path)
-        return true
+        let proven_clean = if !commits_ahead {
+            match file_stat {
+                .Some(st) => fast_single_file_clean_in_index(wt_git_dir, wt_head_tree, rel_path, st),
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if proven_clean {
+            return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+        }
+        match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
+            .Clean => {
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+            },
+            .Dirty(kind) => {
+                let updated = build_cached_file(mut state.blobs, rel_path, kind, true, base_opt, cur_opt)
+                updated.disk_exec = disk_exec
+                state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                return true
+            },
+            .Committed(kind) => {
+                let updated = build_cached_file(mut state.blobs, rel_path, kind, false, base_opt, cur_opt)
+                updated.disk_exec = disk_exec
+                state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                return true
+            },
+        }
     }
 
     let kind = if base_opt.is_some() {
@@ -1251,6 +1647,7 @@ priv fn update_single_file_in_cache(
         base_opt,
         cur_opt,
     )
+    updated.disk_exec = disk_exec
     state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
     true
 }
@@ -1264,6 +1661,11 @@ pub fn watch_state_apply_events(
     mut state: WatchState,
     events: Vec<watch.Event>,
 ) -> WatchCycleResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    if worktrees_head_changed(state) {
+        if refresh_watch_base(mut state)? is .Some(cyc) {
+            return cyc
+        }
+    }
     let timer = std.time.Timer.start()
     let events_received = events.len()
     let events_ignored: u64 = 0u64
@@ -1524,9 +1926,9 @@ pub fn run_watch_daemon(
                 break
             }
             let rem = opts.timeout_ms - spent
-            std.num.min(rem, 500u64)
+            std.num.min(rem, 200u64)
         } else {
-            500u64
+            200u64
         }
 
         let batch: Vec<watch.Event> = []
@@ -1564,6 +1966,22 @@ pub fn run_watch_daemon(
                 let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(cyc))
             }
             continue
+        }
+        let idx_refreshed = try refresh_watch_indexes(mut state)
+        if idx_refreshed is .Err(e) {
+            loop_err = .Some(e.clone())
+            break
+        }
+        if idx_refreshed is .Ok(.Some(cyc)) {
+            cycles_completed = cycles_completed + 1u64
+            last_ms = cyc.elapsed_ms
+            last_us = cyc.elapsed_us
+            last_active = cyc.active_worktrees
+            if opts.json_mode {
+                let _w = try std.sys.Stdio.write_out("${std.json.encode(cyc)}\n")
+            } else {
+                let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(cyc))
+            }
         }
         if n_ov > 0u64 {
             let ov_timer = std.time.Timer.start()

@@ -81,6 +81,7 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
 }
 
 pub struct ChangedFile {
+    pub is_symlink: bool = false,
     pub path: str,
     pub kind: FileChangeKind,
     pub is_dirty: bool,
@@ -107,6 +108,7 @@ pub struct KnownWorktree {
     pub peer_count: u64 = 1,
     pub clean_landed: bool = false,
     pub tip_secs: i64 = 0,
+    pub head_tree: str = "",
     pub path: str,
     pub canonical_path: str,
     pub branch: str,
@@ -1359,6 +1361,7 @@ priv fn discover_wave2_and_finish(
     let merged_into_caller = move w1.merged_into_caller
     let idle_merged = move w1.idle_merged
     let commit_dates = move w1.commit_dates
+    let head_trees = move w1.head_trees
     let scope = move w1.scope
 
     // Check access and dirtiness before resolving divergent heads. Clean old
@@ -1495,8 +1498,10 @@ priv fn discover_wave2_and_finish(
             used_lane_names.insert(lane_name.clone())
             let canon = std.sys.Fs.resolve(candidates[i].path) ?? candidates[i].path.clone()
             let tip_secs = commit_dates.lookup(wt_head) ?? 0i64
+            let head_tree = head_trees.lookup(wt_head) ?? ""
             all_worktrees.push(KnownWorktree {
                 tip_secs,
+                head_tree: move head_tree,
                 path: candidates[i].path.clone(),
                 canonical_path: move canon,
                 branch: candidates[i].branch.clone(),
@@ -1717,6 +1722,7 @@ priv fn gather_changed_files(
                         }
                     }
                     files.push(ChangedFile {
+                        is_symlink: item.is_symlink,
                         path: move fpath,
                         kind: item.kind,
                         is_dirty: false,
@@ -1820,6 +1826,7 @@ priv fn gather_changed_files(
 
             let cur_sha = ""
             let skip_kind = FileSkipKind.None
+            let is_sym = false
             if !(eff_kind is .Deleted) {
                 let st = match try std.sys.Fs.lstat(abs_p) {
                     .Ok(s) => s,
@@ -1827,6 +1834,7 @@ priv fn gather_changed_files(
                 }
                 if st.kind is std.sys.FileKind.Symlink {
                     // Never follow symlinks (broken/loop symlinks stay safe); track target hash as path-only.
+                    is_sym = true
                     skip_kind = FileSkipKind.Binary
                     cur_sha = match try std.sys.Fs.read_link(abs_p) {
                         .Ok(target) => "symlink:${content_hash_key(target)}",
@@ -1869,6 +1877,7 @@ priv fn gather_changed_files(
             }
 
             files.push(ChangedFile {
+                is_symlink: is_sym,
                 path: move fpath,
                 kind: eff_kind,
                 is_dirty: true,
