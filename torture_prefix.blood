@@ -792,6 +792,71 @@ priv fn torture_watch_gitignore_and_whitespace_claims() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn torture_watch_config_resync() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = "watch config setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_cfg_t20_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        let _fm0 = t_git(repo, ["config", "core.filemode", "false"])?
+        t_write(std.path.join(repo, "task.sh"), "#!/bin/sh\necho ok\n")?
+        t_commit(repo, "base task.sh")?
+        t_worktree(repo, peer, "peer")?
+        let _ch = t_run_cmd(peer, "chmod", ["+x", "task.sh"])?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        let init_r = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let init_ok = init_r.source == "alerts_cache" && init_r.matches.is_empty()
+
+        // false -> true
+        let _fm1 = t_git(repo, ["config", "core.filemode", "true"])?
+        let cyc_on = refresh_watch_indexes(mut state)?
+        let live_on = run_claim_check_par(audit_claim(repo, "", "task.sh"))
+        let cache_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let cli_on_ok = provide { std.sys.Stdio.Capture } {
+            let lc = checked_cli(["claim-check", "--repo", repo.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+            let cc = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+            lc == 1u8 && cc == 1u8
+        }
+        let on_ok = cyc_on.is_some() && cache_on.source == "alerts_cache"
+            && live_on.matches.len() == 1u64 && cache_on.matches.len() == 1u64 && cli_on_ok
+
+        // true -> false
+        let _fm2 = t_git(repo, ["config", "core.filemode", "false"])?
+        let cyc_off = refresh_watch_indexes(mut state)?
+        let live_off = run_claim_check_par(audit_claim(repo, "", "task.sh"))
+        let cache_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let cli_off_ok = provide { std.sys.Stdio.Capture } {
+            let lc = checked_cli(["claim-check", "--repo", repo.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+            let cc = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+            lc == 0u8 && cc == 0u8
+        }
+        let off_ok = cyc_off.is_some() && cache_off.source == "alerts_cache"
+            && live_off.matches.is_empty() && cache_off.matches.is_empty() && cli_off_ok
+
+        // Per-worktree config.worktree override: false -> true -> false
+        let _ext = t_git(repo, ["config", "extensions.worktreeConfig", "true"])?
+        let _ext_sync = refresh_watch_indexes(mut state)?
+        let _wt1 = t_git(peer, ["config", "--worktree", "core.filemode", "true"])?
+        let cyc_wt1 = refresh_watch_indexes(mut state)?
+        let cache_wt1 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let _wt0 = t_git(peer, ["config", "--worktree", "core.filemode", "false"])?
+        let cyc_wt0 = refresh_watch_indexes(mut state)?
+        let cache_wt0 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        let wt_cfg_ok = cyc_wt1.is_some() && cache_wt1.source == "alerts_cache" && cache_wt1.matches.len() == 1u64
+            && cyc_wt0.is_some() && cache_wt0.source == "alerts_cache" && cache_wt0.matches.is_empty()
+
+        detail = "init=$init_ok on=$on_ok off=$off_ok wt_cfg=$wt_cfg_ok"
+        init_ok && on_ok && off_ok && wt_cfg_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -872,10 +937,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
         let (watch_reg_ok, watch_reg_detail) = torture_watch_cache_and_cli_regressions()
         let (p1_ok, p1_detail) = torture_watch_excluded_assets_and_file_to_dir()
         let (gi_ws_ok, gi_ws_detail) = torture_watch_gitignore_and_whitespace_claims()
+        let (cfg_ok, cfg_detail) = torture_watch_config_resync()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail) cfg=($cfg_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok && cfg_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

@@ -920,3 +920,83 @@ test "watch_dynamic_gitignore_and_info_exclude_resync" {
         assert(run_claim_check_par(audit_claim(repo, alerts, "excl")).matches.is_empty())
     }
 }
+
+test "watch_git_config_and_worktree_config_resync" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_cfg_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        let _fm0 = wt_git_ok(repo, ["config", "core.filemode", "false"])?
+        wt_write(std.path.join(repo, "task.sh"), "#!/bin/sh\necho ok\n")?
+        wt_commit(repo, "base task.sh")?
+        wt_add(repo, peer, "peer")?
+
+        let ch_cmd = std.sys.command("chmod")
+        std.sys.arg(mut ch_cmd, "+x")
+        std.sys.arg(mut ch_cmd, std.path.join(peer, "task.sh"))
+        let _ch = std.sys.Process.run_status(ch_cmd)?
+        assert(exit_is_ok(_ch.status))
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+        let init_cached = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(init_cached.source == "alerts_cache" && init_cached.matches.is_empty())
+
+        // Direction 1: core.filemode false -> true
+        let _fm1 = wt_git_ok(repo, ["config", "core.filemode", "true"])?
+        // Even before refresh_watch_indexes runs, watch_current refuses stale cache (zero false clear).
+        let pre_resync = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_resync.matches.len() == 1u64 && pre_resync.matches[0].other_file == "task.sh")
+
+        let cyc_true = refresh_watch_indexes(mut state)?
+        assert(cyc_true.is_some())
+        let live_true = run_claim_check_par(audit_claim(repo, "", "task.sh"))
+        let cached_true = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(cached_true.source == "alerts_cache" && cached_true.matches.len() == 1u64)
+        assert(sets_equal(claim_warning_paths(live_true), claim_warning_paths(cached_true)))
+        let exit_true = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
+        assert(exit_true == 1u8)
+
+        // Direction 2: core.filemode true -> false
+        let _fm2 = wt_git_ok(repo, ["config", "core.filemode", "false"])?
+        let cyc_false = refresh_watch_indexes(mut state)?
+        assert(cyc_false.is_some())
+        let live_false = run_claim_check_par(audit_claim(repo, "", "task.sh"))
+        let cached_false = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(live_false.matches.is_empty() && cached_false.source == "alerts_cache" && cached_false.matches.is_empty())
+        let exit_false = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "task.sh", "--fail-on-conflict", "--json"])
+        }
+        assert(exit_false == 0u8)
+
+        // Per-worktree config.worktree override: false -> true -> false
+        let _ext = wt_git_ok(repo, ["config", "extensions.worktreeConfig", "true"])?
+        let _ext_sync = refresh_watch_indexes(mut state)?
+        let _wt_on = wt_git_ok(peer, ["config", "--worktree", "core.filemode", "true"])?
+        let cyc_wt_on = refresh_watch_indexes(mut state)?
+        assert(cyc_wt_on.is_some())
+        let cached_wt_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(cached_wt_on.source == "alerts_cache" && cached_wt_on.matches.len() == 1u64)
+
+        let _wt_off = wt_git_ok(peer, ["config", "--worktree", "core.filemode", "false"])?
+        let cyc_wt_off = refresh_watch_indexes(mut state)?
+        assert(cyc_wt_off.is_some())
+        let cached_wt_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(cached_wt_off.source == "alerts_cache" && cached_wt_off.matches.is_empty())
+
+        // Unrelated config edit keeps alerts_cache warm after refresh_watch_indexes
+        let _unrel = wt_git_ok(repo, ["config", "user.name", "Config Resync Test"])?
+        let cyc_unrel = refresh_watch_indexes(mut state)?
+        assert(cyc_unrel.is_none())
+        let warm_after = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(warm_after.source == "alerts_cache" && warm_after.matches.is_empty())
+    }
+}
