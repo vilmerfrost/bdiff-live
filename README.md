@@ -17,7 +17,7 @@ A disabled check still exits 0. Conflicts exit 1 only with `--fail-on-conflict`.
 An incomplete scan exits 2. `--handle` takes precedence over `--json`.
 Use `--json` alone for full details. This release pins `bsafe` and `btelemetry` 0.4.0.
 
-Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` to override inference with files or directory prefixes. End a prefix with `/` if the directory exists only on a peer.
+Use `claim-check` with no files for the default `--from-git` scope. It includes committed branch changes since the merge base, staged and unstaged changes, and untracked files. Repeat `--files` to override inference with files or directory prefixes. Path matching uses exact `/` boundaries in both directions, so `--files src` matches peer changes under `src/` even when `src/` exists only on a peer, and never falsely matches `src2/` or `src_other.txt`.
 
 ```sh
 bdiff-live claim-check --json
@@ -26,7 +26,7 @@ bdiff-live claim --hold --files src/
 bdiff-live claim --release
 ```
 
-A hold replaces this checkout’s advisory lease for 30 minutes. If `src` is a directory in the holding checkout, `claim --hold --files src` covers `src/` and future files such as `src/new.txt`. Use the trailing slash to reserve a directory before it exists. Release removes it. Other checkouts see `CLAIM_HELD` until release or expiry. Git status remains independent of leases. `claim-check` and `scan` exit 0 by default, 1 for findings with `--fail-on-conflict`, and 2 for an incomplete check or invalid arguments.
+A hold replaces this checkout’s advisory lease for 30 minutes. Both `claim --hold --files src` and `claim --hold --files src/` reserve `src` and future files such as `src/new.txt` using exact `/` boundaries, even before `src` exists on disk. Release removes it. Other checkouts see `CLAIM_HELD` until release or expiry. Git status remains independent of leases. `claim-check` and `scan` exit 0 by default, 1 for findings with `--fail-on-conflict`, and 2 for an incomplete check or invalid arguments.
 
 Live checks prefer registered worktrees and include recent unmerged local branches without a checkout. Dirty worktrees stay distinct. Clean peers at the same tip share one result with `peer_count`. Claims compare the caller with each peer. Use `scan` for all pairs. Text conflicts rank above file overlaps. For common names such as `main`, `run` and `Refused`, require a matching import or qualified reference. JSON `evidence` carries the local source line. A source-free remote manifest supplies only the file, line and call shape, so common names are suppressed there.
 
@@ -137,7 +137,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (19/19). It creates its own Git fixtures and can run from outside a repository.
+The release gate is `./bdiff-live torture-check --all` (20/20). It creates its own Git fixtures and can run from outside a repository.
 
 ## Build
 

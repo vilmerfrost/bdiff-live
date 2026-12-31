@@ -1,6 +1,18 @@
 # bdiff-live Benchmarks
 
-All real-world benchmarks are **strictly read-only** and anonymized for public-repo hygiene. Measured on macOS (Apple Silicon, Blood `0.0.25` release build `./bdiff-live`).
+All real-world benchmarks are **strictly read-only** and anonymized for public-repo hygiene. Measured on macOS (Apple Silicon, Blood `0.0.28` release build `./bdiff-live`).
+
+## Parallel In-Process Git Index Status Benchmarks (30 Worktrees x 3,000 Files)
+
+Synthetic multi-worktree repository (31 total worktrees including `main`, 3,000 Python files per worktree = 93,000 working-tree files, 10 committed lanes, 5 dirty lanes, 15 clean lanes), measured on macOS Apple Silicon (median of 3 runs):
+
+| Operation | Before (Per-Worktree `git status`) | After (In-Process Index Probe + Scoped Status) | Speedup | Peak RSS |
+|---|---:|---:|---:|---:|
+| `bdiff-live scan --json` | `1,943 ms` | **`180 ms`** | **`10.8x`** | `11.2 MB` |
+| `bdiff-live claim-check --files pkg00/mod00.py --json` | `2,017 ms` | **`132 ms`** | **`15.3x`** | `10.6 MB` |
+| `bdiff-live claim-check --files README.md --json` | `897 ms` | **`101 ms`** | **`8.9x`** | `10.7 MB` |
+| `torture_13_claim_scale` (64 peers live claim) | `1,665 ms` | **`96 ms`** | **`17.3x`** | `17.3 MB` |
+| `torture_9_lockfile_contention_30_worktrees` (30 lanes) | `749 ms` | **`60 ms`** | **`12.5x`** | `< 20 MB` |
 
 ## Real-World Multi-Worktree Scale Benchmarks (Before vs. After)
 
@@ -37,4 +49,4 @@ Peak for the 16-lane scan: `8.8 MB` RSS, `1.6 MB` physical footprint.
 
 ## Adversarial Torture Suite (`./bdiff-live torture-check --all`)
 
-The original nine checks ran in about 5 s with 29 unit and integration tests. The current gate adds a cross-host test for a total of 10 torture checks.
+The full adversarial gate runs `20/20` torture checks (`69/69` unit and integration tests) in `~23 s` on macOS Apple Silicon.

@@ -31,6 +31,20 @@ pub fn run_scan_with_options(
     report
 }
 
+pub fn run_scan_with_options_par(
+    repo_path: str,
+    base_ref: str,
+    base_explicit: bool,
+    opts: ScanOptions,
+) -> ScanReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { ScanError } {
+    let timer = std.time.Timer.start()
+    let disc = discover_worktrees_with_options_par(repo_path, base_ref, base_explicit, opts)?
+    disc.remote = load_remote_lanes(opts.remote_paths, disc.base_ref)?
+    let report = analyze_collisions(disc, 0u64)
+    report.elapsed_ms = timer.elapsed_ms()
+    report
+}
+
 priv fn worktree_counts(report: ScanReport) -> str {
     "worktrees: ${report.stats.total_worktrees} total = ${report.stats.active_worktrees} active + ${report.stats.stale_skipped} stale skipped + ${report.stats.clean_skipped} clean skipped + ${report.stats.filtered_skipped} filtered + ${report.stats.prunable_skipped} unavailable | files: ${report.stats.files_analyzed} | auto-merges: ${report.stats.clean_auto_merges} | alerts: ${report.alerts.len()} | ${report.elapsed_ms} ms\n"
 }
@@ -400,7 +414,7 @@ priv fn run_alerts_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
     }
 }
 
-priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn run_claim_check_cli_inner(args: Vec<str>, parallel: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let handle = args[0] == "claim-check" && args.contains("--handle")
     // Instant exit 0 when BDIFF_OFF=1 or BDIFF_LIVE_OFF=1 (never blocks a claim!)
     // Emit valid JSON when --json is requested so JSON consumers never fail on empty stdout.
@@ -485,6 +499,9 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
             if i + 1 >= args.len() { return usage_error(args) }
             remote_paths.push(args[i + 1].clone())
             i = i + 2
+        } else if arg.starts_with("--merge-remote=") {
+            remote_paths.push(arg[15..arg.len()].clone())
+            i = i + 1
         } else if arg == "--files" || arg == "--file" {
             if i + 1u64 >= args.len() {
                 return usage_error(args)
@@ -544,7 +561,7 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         return 0u8
     }
     if alerts_dir.is_empty() { alerts_dir = default_alerts_dir_for_repo(repo_path) }
-    let res = run_claim_check(ClaimCheckOptions {
+    let opts = ClaimCheckOptions {
         all, include_historical, verbose,
         remote_paths,
         alerts_dir: move alerts_dir,
@@ -554,7 +571,8 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         base_ref: move base_ref,
         base_explicit,
         json_mode,
-    })
+    }
+    let res = if parallel { run_claim_check_par(opts) } else { run_claim_check(opts) }
 
     if hold && res.error.is_empty() && !(strict && res.total_warnings > 0) {
         if !change_lease(checkout(repo_path), res.branch, res.files, false) { return cli_problem(json_mode, "cannot hold claim for empty or unwritable scope") }
@@ -587,6 +605,12 @@ priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys
         }
     }
     if unchecked { 2u8 } else if strict && res.total_warnings > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn run_claim_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    provide { std.tasks.Tasks.Deterministic } {
+        run_claim_check_cli_inner(args, false)
+    }
 }
 
 priv fn run_train_order_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
@@ -801,7 +825,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
         return run_alerts_cli(args)
     }
     if first == "claim-check" || first == "claim" {
-        return run_claim_check_cli(args)
+        return run_claim_check_cli_inner(args, true)
     }
     if first == "train-order" {
         return run_train_order_cli(args)
@@ -859,10 +883,16 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
             if i + 1 >= args.len() { return usage_error(args) }
             host = args[i + 1].clone()
             i = i + 2
+        } else if arg.starts_with("--host=") && exporting {
+            host = arg[7..arg.len()].clone()
+            i = i + 1
         } else if arg == "--merge-remote" && !exporting {
             if i + 1 >= args.len() { return usage_error(args) }
             scan_opts.remote_paths.push(args[i + 1].clone())
             i = i + 2
+        } else if arg.starts_with("--merge-remote=") && !exporting {
+            scan_opts.remote_paths.push(arg[15..arg.len()].clone())
+            i = i + 1
         } else if arg == "--include-lockfiles" {
             scan_opts.include_lockfiles = true
             i = i + 1u64
@@ -991,12 +1021,12 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sy
                 return usage_error(args)
             }
             if host.is_empty() { host = std.sys.Env.hostname() ?? "host" }
-            let disc = discover_worktrees_with_options(repo_path, base_ref, base_explicit, scan_opts)?
+            let disc = discover_worktrees_with_options_par(repo_path, base_ref, base_explicit, scan_opts)?
             if !disc.error.is_empty() { return cli_problem(json_mode, disc.error) }
             write_stdout_str(export_active(disc, host)?)
             return 0u8
         }
-        let report = run_scan_with_options(repo_path, base_ref, base_explicit, scan_opts)?
+        let report = run_scan_with_options_par(repo_path, base_ref, base_explicit, scan_opts)?
         if json_mode {
             write_stdout_str(format_json_report(report))
         } else {

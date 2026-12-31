@@ -1536,6 +1536,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     let c17 = torture_agent_cli()
     let c18 = torture_scoped_tips()
     let c19 = torture_claim_handle()
+    let c20 = torture_prefix_and_fast_status()
     let all_passed = c1.passed
         && c2.passed
         && c3.passed
@@ -1555,11 +1556,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
         && c17.passed
         && c18.passed
         && c19.passed
+        && c20.passed
     TortureReport {
         version: version(),
         all_passed,
         total_elapsed_ms: total_timer.elapsed_ms(),
-        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13, move c14, move c15, move c16, move c17, move c18, move c19],
+        cases: [move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8, move c9, move c10, move c11, move c12, move c13, move c14, move c15, move c16, move c17, move c18, move c19, move c20],
     }
 }
 

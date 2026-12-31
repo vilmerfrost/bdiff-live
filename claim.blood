@@ -209,7 +209,7 @@ priv fn sanitize_claimed_files(
 priv fn collect_alert_matches(
     alerts: Vec<CollisionAlert>,
     excluded: Set<str>,
-    claimed_set: Set<str>,
+    matcher: ClaimMatcher,
     norm_branch: str,
     mut matches: Vec<ClaimHeadsUp>,
     mut seen: Set<str>,
@@ -221,9 +221,9 @@ priv fn collect_alert_matches(
         if !is_same_lane(a.lane_a, "", norm_branch) && !is_same_lane(a.lane_b, "", norm_branch) { continue }
         if a.kind != "TEXT_CONFLICT" || excluded.contains(a.lane_a) || excluded.contains(a.lane_b) { continue }
         if is_secret_fenced_path(a.file_a) || is_secret_fenced_path(a.file_b) { continue }
-        if claimed_set.contains(a.file_b) && !is_same_lane(a.lane_a, "", norm_branch) {
+        if matcher_matches(matcher, a.file_b) && !is_same_lane(a.lane_a, "", norm_branch) {
             text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_b))
-        } else if claimed_set.contains(a.file_a) && !is_same_lane(a.lane_b, "", norm_branch) {
+        } else if matcher_matches(matcher, a.file_a) && !is_same_lane(a.lane_b, "", norm_branch) {
             text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_a))
         }
     }
@@ -238,7 +238,7 @@ priv fn collect_alert_matches(
         let b_self = is_same_lane(a.lane_b, "", norm_branch)
 
         if !a_self && !b_self { continue }
-        if claimed_set.contains(a.file_b) && !a_self {
+        if matcher_matches(matcher, a.file_b) && !a_self {
             push_heads_up(
                 mut matches,
                 mut seen,
@@ -257,7 +257,7 @@ priv fn collect_alert_matches(
                     line: "",
                 },
             )
-        } else if claimed_set.contains(a.file_a) && !b_self {
+        } else if matcher_matches(matcher, a.file_a) && !b_self {
             push_heads_up(
                 mut matches,
                 mut seen,
@@ -381,8 +381,12 @@ pub fn run_claim_check_cached_fs(
         || !watched_heads(ctx, cache)
         || summary.base != cache.base || summary.base_sha != cache.base_sha || summary.repo != cache.repo
         || summary.active_worktrees != cache.lanes.len() || cache.cycle != summary.claim_cycle { return .None }
-    let (clean_files, claimed_set, secret_skipped) = sanitize_claimed_files(opts.files, ctx)
+    let (clean_files, _claimed_set, secret_skipped) = sanitize_claimed_files(opts.files, ctx)
+    let matcher = make_claim_matcher(clean_files, repo_ignore_case(ctx))
     if !prefix_claims(clean_files, cache_repo).is_empty() { return .None }
+    for lp in summary.live_paths {
+        if matcher_matches(matcher, lp) { return .None }
+    }
     for path in clean_files {
         if is_watch_ignored_rel(path) || is_generated_or_minified_path(path) || summary.live_paths.contains(path) { return .None }
         if (try std.sys.Fs.lstat(std.path.join(cache_repo, path))) is .Ok(st) {
@@ -413,7 +417,7 @@ pub fn run_claim_check_cached_fs(
             collect_alert_matches(
                 summary.alerts,
                 excluded,
-                claimed_set,
+                matcher,
                 norm_branch,
                 mut matches,
                 mut seen,
@@ -450,7 +454,7 @@ pub fn run_claim_check_cached_fs(
                     if is_secret_fenced_path(cf) {
                         continue
                     }
-                    if claimed_set.contains(cf) {
+                    if matcher_matches(matcher, cf) {
                         let pair_key = claim_pair(ls.lane, cf)
                         if !text_conflict_pairs.contains(pair_key) {
                             push_heads_up(mut matches, mut seen, direct_overlap(ls, idx))
@@ -541,7 +545,19 @@ pub fn run_claim_check(
 ) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let res = claim_inner(opts)
-    res.elapsed_ms = timer.elapsed_ms()
+    finish_claim_envelope(move res, opts, timer.elapsed_ms())
+}
+
+pub fn run_claim_check_par(
+    opts: ClaimCheckOptions,
+) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let res = claim_inner_par(opts)
+    finish_claim_envelope(move res, opts, timer.elapsed_ms())
+}
+
+priv fn finish_claim_envelope(move res: ClaimCheckResult, opts: ClaimCheckOptions, elapsed_ms: u64) -> ClaimCheckResult {
+    res.elapsed_ms = elapsed_ms
     res.stale_peer_count = res.historical_skipped
     res.severity = if !res.error.is_empty() { "error" } else if res.matches.is_empty() { "none" } else { res.matches[0].severity.clone() }
     let requested = if opts.files.is_empty() { "from-git" } else { "files" }
@@ -550,11 +566,12 @@ pub fn run_claim_check(
     res
 }
 
-priv fn claim_inner(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn claim_prepare_live(opts: ClaimCheckOptions) -> Result<(Checkout, str, str, Vec<str>, Set<str>, u64, ScanOptions, str), ClaimCheckResult>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let raw_branch = strip_branch_prefix(opts.branch)
     let norm_branch = if is_secret_fenced_path(raw_branch) { "" } else { move raw_branch }
     if is_bdiff_off() {
-        return ClaimCheckResult {
+        return .Err(ClaimCheckResult {
             version: version(),
             disabled: true,
             source: "disabled",
@@ -563,53 +580,49 @@ priv fn claim_inner(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys
             secret_files_skipped: 0u64,
             elapsed_us: 0u64,
             matches: [],
-        }
+        })
     }
 
     if !opts.repo_path.is_empty() && !(std.sys.Fs.exists(opts.repo_path) ?? false) {
-        return claim_check_failed(
+        return .Err(claim_check_failed(
             move norm_branch,
             ScanError.InvalidRepo {
                 path: opts.repo_path.clone(),
                 reason: "repository path does not exist",
             },
-        )
+        ))
     }
 
     // Path A: Ultra-fast (<2 ms) read from `bdiff-live watch` alerts cache
     if opts.remote_paths.is_empty() {
-        if run_claim_check_cached_fs(opts) is .Some(cached) { return cached }
+        if run_claim_check_cached_fs(opts) is .Some(cached) { return .Err(move cached) }
     }
     if opts.repo_path.is_empty() {
-        return claim_check_failed(move norm_branch, ScanError.InvalidRepo { path: "", reason: "--repo is required for a live scan" })
+        return .Err(claim_check_failed(move norm_branch, ScanError.InvalidRepo { path: "", reason: "--repo is required for a live scan" }))
     }
 
-    let timer = std.time.Timer.start()
-
-    // Path B: scope live discovery to the claimed paths and their explicit references.
     let ctx = checkout(opts.repo_path)
     let repo = ctx.root.clone()
     norm_branch = claim_branch_for(ctx, norm_branch)
     let (clean_files, claimed_set, secret_skipped) = match try resolve_scope(opts, ctx) {
         .Ok(v) => move v,
-        .Err(e) => return claim_check_failed(move norm_branch, move e),
+        .Err(e) => return .Err(claim_check_failed(move norm_branch, move e)),
     }
 
     if clean_files.is_empty() || repo.is_empty() {
-        return ClaimCheckResult {
+        return .Err(ClaimCheckResult {
             version: version(),
             disabled: false,
             source: "empty",
             branch: move norm_branch,
             files: move clean_files,
             secret_files_skipped: secret_skipped,
-            elapsed_us: timer.elapsed_ns() / 1000u64,
+            elapsed_us: 0u64,
             matches: [],
-        }
+        })
     }
 
-    let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref }
-    // Probe status before applying claim recency. An old index can hide a new edit.
+    let base_ref = if opts.base_ref.is_empty() { "main" } else { opts.base_ref.clone() }
     let scan = default_scan_options()
     scan.local_branches = true
     scan.stream_claim = true
@@ -620,18 +633,27 @@ priv fn claim_inner(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys
     if !opts.base_explicit && norm_branch != base_ref {
         scan.claim_target = if norm_branch.is_empty() { "HEAD" } else { "refs/heads/$norm_branch" }
     }
-    let disc = match (try discover_worktrees_with_options(repo, base_ref, opts.base_explicit, scan)) {
-        .Ok(d) => move d,
-        .Err(e) => return claim_check_failed(move norm_branch, move e),
-    }
+    .Ok((move ctx, move repo, move norm_branch, move clean_files, move claimed_set, secret_skipped, move scan, move base_ref))
+}
 
+priv fn claim_finalize_live(
+    opts: ClaimCheckOptions,
+    ctx: Checkout,
+    move norm_branch: str,
+    move clean_files: Vec<str>,
+    claimed_set: Set<str>,
+    secret_skipped: u64,
+    move disc: DiscoveryResult,
+    elapsed_us: u64,
+) -> ClaimCheckResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let matches = std.mem.replace(mut disc.claim_matches, [])
     let seen = Set.new<str>()
 
     // Append landed paths last so historical output never displaces a live conflict.
     let skipped = disc.stale_skipped
     if opts.include_historical {
-        if (try append_landed_overlaps(disc, claimed_set, norm_branch, mut matches, mut seen)) is .Err(_) {
+        let landed_matcher = make_claim_matcher(clean_files, repo_ignore_case(ctx))
+        if (try append_landed_overlaps(disc, claimed_set, landed_matcher, norm_branch, mut matches, mut seen)) is .Err(_) {
             if !disc.error.is_empty() { disc.error.push(", ") }
             disc.error.push("cannot inspect landed peer history")
         }
@@ -652,9 +674,35 @@ priv fn claim_inner(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys
         branch: move norm_branch,
         files: move clean_files,
         secret_files_skipped: secret_skipped,
-        elapsed_us: timer.elapsed_ns() / 1000u64,
+        elapsed_us,
         matches: move matches,
     }, opts.verbose)
+}
+
+priv fn claim_inner(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let (ctx, repo, norm_branch, clean_files, claimed_set, secret_skipped, scan, base_ref) = match claim_prepare_live(opts) {
+        .Ok(v) => move v,
+        .Err(done) => return done,
+    }
+    let disc = match (try discover_worktrees_with_options(repo, base_ref, opts.base_explicit, scan)) {
+        .Ok(d) => move d,
+        .Err(e) => return claim_check_failed(move norm_branch, move e),
+    }
+    claim_finalize_live(opts, ctx, move norm_branch, move clean_files, claimed_set, secret_skipped, move disc, timer.elapsed_ns() / 1000u64)
+}
+
+priv fn claim_inner_par(opts: ClaimCheckOptions) -> ClaimCheckResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let (ctx, repo, norm_branch, clean_files, claimed_set, secret_skipped, scan, base_ref) = match claim_prepare_live(opts) {
+        .Ok(v) => move v,
+        .Err(done) => return done,
+    }
+    let disc = match (try discover_worktrees_with_options_par(repo, base_ref, opts.base_explicit, scan)) {
+        .Ok(d) => move d,
+        .Err(e) => return claim_check_failed(move norm_branch, move e),
+    }
+    claim_finalize_live(opts, ctx, move norm_branch, move clean_files, claimed_set, secret_skipped, move disc, timer.elapsed_ns() / 1000u64)
 }
 
 pub fn format_claim_check_text(res: ClaimCheckResult) -> str {

@@ -49,6 +49,89 @@ priv fn scope_coverage(requested: str, effective: str, scanned: u64, excluded: u
     }
 }
 
+// Normalize a relative path for structural boundary matching:
+// strip leading "./" and trailing "/" while keeping "." for repo root.
+priv fn normalize_claim_key(path: str) -> str {
+    let s = path.trim()
+    if s.is_empty() { return "" }
+    while s.len() > 2u64 && s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    if s == "./" || s == "." { return "." }
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end < s.len() { s = s[0..end].clone() }
+    if s.is_empty() { return "" }
+    let norm = std.path.normalize(s)
+    let nend = norm.len()
+    while nend > 1u64 && norm.byte(nend - 1u64) == 47u8 {
+        nend = nend - 1u64
+    }
+    if nend < norm.len() { norm[0..nend].clone() } else { move norm }
+}
+
+// Match claim path `p` against peer path `q` using exact `/` boundaries in both
+// directions: `p == q`, `q` inside `p/`, or `p` inside `q/`.
+priv fn claim_relates_path(claim: str, candidate: str, ignore_case: bool) -> bool {
+    let p = normalize_claim_key(claim)
+    let q = normalize_claim_key(candidate)
+    if p.is_empty() || q.is_empty() { return false }
+    if p == "." || q == "." { return true }
+    if ignore_case {
+        p = to_ascii_lower(p)
+        q = to_ascii_lower(q)
+    }
+    if p == q { return true }
+    if q.len() > p.len() && q.starts_with(p) && q.byte(p.len()) == 47u8 { return true }
+    if p.len() > q.len() && p.starts_with(q) && p.byte(q.len()) == 47u8 { return true }
+    false
+}
+
+priv struct ClaimMatcher {
+    ignore_case: bool = false,
+    has_root: bool = false,
+    norm_paths: Set<str> = Set.new(),
+    claim_ancestors: Set<str> = Set.new(),
+}
+
+priv fn make_claim_matcher(paths: Vec<str>, ignore_case: bool) -> ClaimMatcher {
+    let m = ClaimMatcher { ignore_case }
+    for raw in paths {
+        let key = normalize_claim_key(raw)
+        if key.is_empty() { continue }
+        if key == "." {
+            m.has_root = true
+            m.norm_paths.insert(".")
+            continue
+        }
+        let stored = if ignore_case { to_ascii_lower(key) } else { move key }
+        m.norm_paths.insert(stored.clone())
+        for i in 0..stored.len() {
+            if stored.byte(i) == 47u8 && i > 0u64 {
+                m.claim_ancestors.insert(stored[0..i].clone())
+            }
+        }
+    }
+    m
+}
+
+priv fn matcher_matches(m: ClaimMatcher, candidate: str) -> bool {
+    if m.norm_paths.is_empty() { return false }
+    let q = normalize_claim_key(candidate)
+    if q.is_empty() { return false }
+    if m.has_root || q == "." { return true }
+    let key = if m.ignore_case { to_ascii_lower(q) } else { move q }
+    if m.norm_paths.contains(key) || m.claim_ancestors.contains(key) { return true }
+    for i in 0..key.len() {
+        if key.byte(i) == 47u8 && i > 0u64 {
+            if m.norm_paths.contains(key[0..i]) { return true }
+        }
+    }
+    false
+}
+
 // Expanding only the caller's directory would miss files added solely on a peer.
 priv fn prefix_claims(paths: Vec<str>, root: str) -> Set<str> needs { std.sys.Fs } {
     let prefixes = Set.new<str>()

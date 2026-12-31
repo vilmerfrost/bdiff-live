@@ -57,7 +57,7 @@ priv fn lease_matches(ctx: Checkout, files: Vec<str>, mut matches: Vec<ClaimHead
         if info.kind != .Dir { return }
     } else { return }
     let caller = lease_key(ctx)
-    let prefixes = prefix_claims(files, ctx.root)
+    let ignore_case = repo_ignore_case(ctx)
     for entry in std.sys.Fs.list(dir) ?? [] {
         if !entry.name.ends_with(".json") || entry.name == "$caller.json" { continue }
         let body = read_disk_text_safe_bounded(std.path.join(dir, entry.name), 1048576) ?? ""
@@ -66,7 +66,7 @@ priv fn lease_matches(ctx: Checkout, files: Vec<str>, mut matches: Vec<ClaimHead
             for path in lease.paths {
                 if is_secret_fenced_path(path) { continue }
                 for file in files {
-                    if path != file && !within_prefix(path, prefixes) && !(path.ends_with("/") && file.starts_with(path)) && path != "." { continue }
+                    if !claim_relates_path(path, file, ignore_case) { continue }
                     push_heads_up(mut matches, mut seen, ClaimHeadsUp {
                         kind: "CLAIM_HELD", detector: "lease", severity: "warning", other_lane: lease.branch.clone(),
                         other_file: path.clone(), other_line: 0, claimed_file: file.clone(), claimed_line: 0,

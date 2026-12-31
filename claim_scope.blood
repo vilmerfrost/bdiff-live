@@ -8,6 +8,7 @@ priv fn historical_tip(tip_secs: i64, now: i64) -> bool {
 priv struct ClaimScope {
     prefixes: Set<str> = Set.new(),
     paths: Set<str> = Set.new(),
+    matcher: ClaimMatcher = ClaimMatcher {},
     consumers: Vec<(str, str)> = [],
 }
 
@@ -29,21 +30,35 @@ priv fn make_claim_scope(repo: str, candidates: Vec<RawWorktree>, opts: ScanOpti
         scope.paths.insert(path.clone())
         if is_contract_relevant_path(path) { sources.push(path.clone()) }
     }
+    let ignore_case = repo_ignore_case(checkout(repo))
+    scope.matcher = make_claim_matcher(opts.claim_paths, ignore_case)
     scope.prefixes = prefix_claims(opts.claim_paths, primary)
     scope.consumers = load_claimed_contents(sources, primary, repo)
     scope
 }
 
-// Plain file claims let Git prune entire subtrees. Source claims can also overlap
-// via imports. Test those paths against the claimant before reading any peer blob.
+// Plain file claims let Git prune entire subtrees. Include ancestor prefixes so
+// file-vs-directory conflicts on an ancestor path are never pruned away.
 priv fn append_claim_paths(mut args: Vec<str>, scope: ClaimScope) {
-    if scope.paths.is_empty() || scope.paths.contains(".") || scope.paths.len() > 512 || !scope.consumers.is_empty() { return }
+    if scope.paths.is_empty() || scope.matcher.has_root || scope.matcher.ignore_case || !scope.consumers.is_empty() { return }
+    let specs = Set.new<str>()
+    for raw in scope.paths.items_view() {
+        let norm = normalize_claim_key(raw)
+        if norm.is_empty() || norm == "." { return }
+        specs.insert(norm.clone())
+        for i in 0..norm.len() {
+            if norm.byte(i) == 47u8 && i > 0u64 {
+                specs.insert(norm[0..i].clone())
+            }
+        }
+    }
+    if specs.is_empty() || specs.len() > 512 { return }
     args.push("--")
-    for path in scope.paths.items_view() { args.push(":(top,literal)$path") }
+    for path in specs.items_view() { args.push(":(top,literal)$path") }
 }
 
 priv fn claim_path_matches(scope: ClaimScope, path: str) -> bool {
-    if scope.paths.is_empty() || scope.paths.contains(path) || within_prefix(path, scope.prefixes) { return true }
+    if scope.paths.is_empty() || matcher_matches(scope.matcher, path) { return true }
     if scope.consumers.is_empty() || !is_contract_relevant_path(path) { return false }
     let stem = stem_of_path(path)
     if stem.is_empty() { return false }

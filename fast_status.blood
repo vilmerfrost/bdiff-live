@@ -1,0 +1,334 @@
+namespace bdiff_live
+
+// Direct in-process Git index (v2/v3) + lstat + directory probe.
+// Proves clean worktrees in-process with zero `git status` spawns, and narrows
+// dirty/untracked worktrees to exact suspect pathspecs for scoped `git status`.
+// Any staged change (TREE != head_tree), unsupported index feature, corrupt
+// index, unreadable path, or large suspect set falls back to full `git status`.
+
+priv const FAST_STATUS_MAX_INDEX_BYTES: u64 = 33554432u64
+priv const FAST_STATUS_MAX_SUSPECTS: u64 = 128u64
+
+priv enum FastProbeResult {
+    Clean,
+    Suspects(Vec<str>),
+    NeedFullStatus,
+}
+
+priv struct FastProbeTask {
+    wt_path: str,
+    head_tree: str,
+}
+
+priv struct IndexEntryMeta {
+    path: str,
+    kind_tag: u8,
+    mode: u64,
+    fsize: u64,
+    mtime_ns: i64,
+    ctime_s: u64,
+    ctime_ns: i64,
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 24u64)
+        | (b[off + 1u64].to_u64() << 16u64)
+        | (b[off + 2u64].to_u64() << 8u64)
+        | b[off + 3u64].to_u64()
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 8u64) | b[off + 1u64].to_u64()
+}
+
+priv fn hex_20(data: [u8], start: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0..20u64 {
+        let v = data[start + i].to_u64()
+        out.push_byte(digits.byte((v >> 4u64) & 15u64))
+        out.push_byte(digits.byte(v & 15u64))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fast_status_gitdir(wt_path: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = std.path.join(wt_path, ".git")
+    let st = match try std.sys.Fs.lstat(dot_git) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if st.kind is .Dir {
+        return .Some(move dot_git)
+    }
+    if st.kind is .File {
+        let ptr = (read_disk_text_safe_bounded(dot_git, 8192u64) ?? "").trim()
+        if ptr.starts_with("gitdir: ") {
+            let raw = ptr[8..ptr.len()].trim()
+            if !raw.is_empty() {
+                return .Some(resolve_at(wt_path, raw))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_tree_ext_root_sha(data: [u8], start: u64, end: u64) -> Option<str> {
+    if start >= end || data[start] != 0u8 {
+        return .None
+    }
+    let pos = start + 1u64
+    let nl = pos
+    while nl < end && data[nl] != 10u8 {
+        nl = nl + 1u64
+    }
+    if nl <= pos || nl + 21u64 > end {
+        return .None
+    }
+    // Negative entry_count (e.g. "-1") means the root cache-tree is invalidated.
+    if data[pos] == 45u8 {
+        return .None
+    }
+    .Some(hex_20(data, nl + 1u64))
+}
+
+priv fn record_suspect(mut suspects: Vec<str>, mut seen: Set<str>, path: str) -> bool {
+    if seen.insert(path.clone()) {
+        suspects.push(path.clone())
+    }
+    suspects.len() <= FAST_STATUS_MAX_SUSPECTS
+}
+
+priv fn register_ancestors(path: str, mut tracked_dirs: Set<str>) {
+    let i = path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            let dir = path[0..i]
+            if tracked_dirs.contains(dir) {
+                return
+            }
+            tracked_dirs.insert(dir.clone())
+        }
+    }
+}
+
+priv fn parse_index_verified(data: [u8], head_tree_sha: str) -> Option<Vec<IndexEntryMeta>> {
+    if data.len < 32u64 {
+        return .None
+    }
+    if data[0] != 68u8 || data[1] != 73u8 || data[2] != 82u8 || data[3] != 67u8 {
+        return .None
+    }
+    let ver = read_u32_be(data, 4u64)
+    if ver != 2u64 && ver != 3u64 {
+        return .None
+    }
+    let count = read_u32_be(data, 8u64)
+    let limit = data.len - 20u64
+    let entries: Vec<IndexEntryMeta> = Vec.with_capacity(count)
+
+    let pos: u64 = 12u64
+    for _ in 0..count {
+        if pos + 62u64 > limit {
+            return .None
+        }
+        let ctime_s = read_u32_be(data, pos)
+        let ctime_ns = read_u32_be(data, pos + 4u64)
+        let mtime_s = read_u32_be(data, pos + 8u64)
+        let mtime_ns = read_u32_be(data, pos + 12u64)
+        let mode = read_u32_be(data, pos + 24u64)
+        let fsize = read_u32_be(data, pos + 36u64)
+        let flags = read_u16_be(data, pos + 60u64)
+        // assume-unchanged (0x8000) or non-zero merge stage (0x3000) -> let git status decide
+        if (flags & 0xB000u64) != 0u64 {
+            return .None
+        }
+        let p = pos + 62u64
+        if ver == 3u64 && (flags & 0x4000u64) != 0u64 {
+            if p + 2u64 > limit {
+                return .None
+            }
+            let ext_flags = read_u16_be(data, p)
+            // skip-worktree (0x4000) or intent-to-add (0x2000)
+            if (ext_flags & 0x6000u64) != 0u64 {
+                return .None
+            }
+            p = p + 2u64
+        }
+        let kind_tag: u8 = if mode == 33188u64 || mode == 33261u64 {
+            1u8
+        } else if mode == 40960u64 {
+            2u8
+        } else {
+            // Submodule (0160000) or non-standard mode -> full git status
+            return .None
+        }
+        let nul = p
+        while nul < limit && data[nul] != 0u8 {
+            nul = nul + 1u64
+        }
+        if nul >= limit || nul == p {
+            return .None
+        }
+        let path = match try std.text.from_utf8_slice(data[p..nul]) {
+            .Ok(s) => move s,
+            .Err(_) => return .None,
+        }
+        let entry_len = (nul + 1u64) - pos
+        let pad = (8u64 - (entry_len % 8u64)) % 8u64
+        pos = nul + 1u64 + pad
+
+        entries.push(IndexEntryMeta {
+            path: move path,
+            kind_tag,
+            mode,
+            fsize,
+            mtime_ns: mtime_s.to_i64() * 1_000_000_000i64 + mtime_ns.to_i64(),
+            ctime_s,
+            ctime_ns: ctime_s.to_i64() * 1_000_000_000i64 + ctime_ns.to_i64(),
+        })
+    }
+
+    // Verify TREE root SHA == head_tree_sha BEFORE doing any filesystem lstat() calls.
+    let root_tree: Option<str> = .None
+    while pos + 8u64 <= limit {
+        let e0 = data[pos]
+        let e1 = data[pos + 1u64]
+        let e2 = data[pos + 2u64]
+        let e3 = data[pos + 3u64]
+        let elen = read_u32_be(data, pos + 4u64)
+        let estart = pos + 8u64
+        let eend = estart + elen
+        if eend > limit {
+            return .None
+        }
+        // "TREE"
+        if e0 == 84u8 && e1 == 82u8 && e2 == 69u8 && e3 == 69u8 {
+            root_tree = parse_tree_ext_root_sha(data, estart, eend)
+        }
+        // Split index ("link") or sparse directory ("sdir") -> full git status
+        if (e0 == 108u8 && e1 == 105u8 && e2 == 110u8 && e3 == 107u8)
+            || (e0 == 115u8 && e1 == 100u8 && e2 == 105u8 && e3 == 114u8)
+        {
+            return .None
+        }
+        pos = eend
+    }
+    if pos != limit || root_tree != .Some(head_tree_sha.clone()) {
+        return .None
+    }
+    .Some(move entries)
+}
+
+priv fn probe_worktree_fast(wt_path: str, head_tree_sha: str) -> FastProbeResult needs { std.sys.Fs } {
+    if wt_path.is_empty() || head_tree_sha.len() != 40u64 {
+        return FastProbeResult.NeedFullStatus
+    }
+    let gitdir = match fast_status_gitdir(wt_path) {
+        .Some(g) => move g,
+        .None => return FastProbeResult.NeedFullStatus,
+    }
+    let idx_path = std.path.join(gitdir, "index")
+    let idx_st = match try std.sys.Fs.lstat(idx_path) {
+        .Ok(s) => s,
+        .Err(_) => return FastProbeResult.NeedFullStatus,
+    }
+    if !(idx_st.kind is .File) || idx_st.len < 32u64 || idx_st.len > FAST_STATUS_MAX_INDEX_BYTES {
+        return FastProbeResult.NeedFullStatus
+    }
+    let idx_mtime_ns = idx_st.modified.ns
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(idx_path, FAST_STATUS_MAX_INDEX_BYTES) {
+        .Ok(b) => move b,
+        .Err(_) => return FastProbeResult.NeedFullStatus,
+    }
+    let index_entries = match parse_index_verified(raw.view_of(), head_tree_sha) {
+        .Some(v) => move v,
+        .None => return FastProbeResult.NeedFullStatus,
+    }
+
+    let tracked_files: Map<str, u8> = Map.new()
+    let tracked_dirs: Set<str> = Set.new()
+    tracked_dirs.insert("")
+    let suspects: Vec<str> = []
+    let suspect_seen: Set<str> = Set.new()
+
+    for item in index_entries {
+        tracked_files.insert(item.path.clone(), item.kind_tag)
+        register_ancestors(item.path, mut tracked_dirs)
+
+        let full = std.path.join(wt_path, item.path)
+        let unchanged = match try std.sys.Fs.lstat(full) {
+            .Ok(st) => {
+                let kind_ok = if item.kind_tag == 1u8 { st.kind is .File } else { st.kind is .Symlink }
+                let size_ok = item.kind_tag == 2u8 || st.len == item.fsize
+                let mode_ok = item.kind_tag == 2u8 || st.mode == 0u16 || (((st.mode & 0x49u16) != 0u16) == (item.mode == 33261u64))
+                let mtime_ok = st.modified.ns == item.mtime_ns && (idx_mtime_ns <= 0i64 || item.mtime_ns < idx_mtime_ns)
+                let ctime_ok = st.changed.ns <= 0i64 || item.ctime_s == 0u64 || st.changed.ns == item.ctime_ns
+                kind_ok && size_ok && mode_ok && mtime_ok && ctime_ok
+            },
+            .Err(_) => false,
+        }
+        if !unchanged {
+            if !record_suspect(mut suspects, mut suspect_seen, item.path) {
+                return FastProbeResult.NeedFullStatus
+            }
+        }
+    }
+
+    // Walk every tracked directory to catch untracked files, untracked dirs, or type flips.
+    for dir in tracked_dirs.items_view() {
+        let entries = if dir.is_empty() {
+            match try std.sys.Fs.list(wt_path) {
+                .Ok(v) => move v,
+                .Err(_) => return FastProbeResult.NeedFullStatus,
+            }
+        } else {
+            match try std.sys.Fs.list(std.path.join(wt_path, dir)) {
+                .Ok(v) => move v,
+                .Err(_) => return FastProbeResult.NeedFullStatus,
+            }
+        }
+        for entry in entries {
+            if dir.is_empty() && entry.name == ".git" {
+                continue
+            }
+            let rel = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            if entry.kind is .Dir {
+                if !tracked_dirs.contains(rel) {
+                    if !record_suspect(mut suspects, mut suspect_seen, rel) {
+                        return FastProbeResult.NeedFullStatus
+                    }
+                }
+            } else {
+                let expected = tracked_files.lookup(rel) ?? 0u8
+                let ok = (expected == 1u8 && entry.kind is .File) || (expected == 2u8 && entry.kind is .Symlink)
+                if !ok {
+                    if !record_suspect(mut suspects, mut suspect_seen, rel) {
+                        return FastProbeResult.NeedFullStatus
+                    }
+                }
+            }
+        }
+    }
+
+    if suspects.is_empty() {
+        FastProbeResult.Clean
+    } else {
+        FastProbeResult.Suspects(move suspects)
+    }
+}
+
+priv fn probe_worktrees_seq(tasks: Vec<FastProbeTask>) -> Vec<FastProbeResult> needs { std.sys.Fs } {
+    let out: Vec<FastProbeResult> = Vec.with_capacity(tasks.len())
+    for t in tasks {
+        out.push(probe_worktree_fast(t.wt_path, t.head_tree))
+    }
+    out
+}
+
+priv fn probe_worktrees_par(tasks: Vec<FastProbeTask>) -> Vec<FastProbeResult> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(tasks.view_of(), |t| -> FastProbeResult {
+        probe_worktree_fast(t.wt_path, t.head_tree)
+    })
+}

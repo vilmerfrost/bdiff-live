@@ -1,0 +1,188 @@
+namespace bdiff_live
+
+// Torture #20 and unit tests for structural directory-prefix / ancestor claim
+// matching (including peer-only directories without trailing slashes, exact `/`
+// boundary controls, symlink/case normalization) and fast in-process index status.
+
+test "claim_relates_path_structural_boundaries" {
+    assert normalize_claim_key("./src/") == "src"
+    assert normalize_claim_key("././a/b//") == "a/b"
+    assert normalize_claim_key(".") == "."
+    assert normalize_claim_key("./") == "."
+
+    // Directory prefix match when claim has no trailing slash
+    assert claim_relates_path("src", "src/foo.blood", false)
+    assert claim_relates_path("src/", "src/foo.blood", false)
+    assert claim_relates_path("./src", "src/sub/bar.blood", false)
+    assert claim_relates_path("a/b", "a/b/c.blood", false)
+    assert claim_relates_path("a/b/", "a/b/c/d.blood", false)
+
+    // Ancestor match (claim nested under peer ancestor path)
+    assert claim_relates_path("src/sub/file.blood", "src/sub", false)
+    assert claim_relates_path("src/sub/file.blood", "src", false)
+    assert claim_relates_path("src/sub", "src/sub/file.blood", false)
+
+    // Exact `/` boundary negative controls
+    assert !claim_relates_path("src", "src2/foo.blood", false)
+    assert !claim_relates_path("src", "src_extra/foo.blood", false)
+    assert !claim_relates_path("src", "src_other.txt", false)
+    assert !claim_relates_path("src/foo", "src/foobar.blood", false)
+    assert !claim_relates_path("src", "other/src/foo.blood", false)
+
+    // Case-sensitivity controls
+    assert !claim_relates_path("SRC", "src/foo.blood", false)
+    assert claim_relates_path("SRC", "src/foo.blood", true)
+    assert claim_relates_path("Src/Sub/File.blood", "src/sub", true)
+    assert !claim_relates_path("SRC", "src2/foo.blood", true)
+
+    // ClaimMatcher O(depth) checks
+    let m = make_claim_matcher(["./src", "a/b/file.blood"], false)
+    assert matcher_matches(m, "src/foo.blood")
+    assert matcher_matches(m, "src/nested/bar.blood")
+    assert matcher_matches(m, "a/b")
+    assert matcher_matches(m, "a")
+    assert !matcher_matches(m, "src2/foo.blood")
+    assert !matcher_matches(m, "src_other.txt")
+    assert !matcher_matches(m, "a/other.blood")
+}
+
+test "fast_status_probe_clean_dirty_staged_untracked_and_fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_fast_status_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "a.txt"), "one\n")?
+        t_write(std.path.join(repo, "b.txt"), "two\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+
+        let tree = t_git(peer, ["rev-parse", "HEAD^{tree}"])?.trim()
+        // Backdate files and refresh index (without --no-optional-locks) so mtime < index_mtime.
+        let idx = std.path.join(checkout(peer).dir, "index")
+        let _touch_file = t_run_cmd(peer, "touch", ["-t", "202001010000", std.path.join(peer, "a.txt")])?
+        let _touch_b = t_run_cmd(peer, "touch", ["-t", "202001010000", std.path.join(peer, "b.txt")])?
+        let _refresh = t_run_cmd(peer, "git", ["update-index", "--refresh"])?
+        assert probe_worktree_fast(peer, tree) is FastProbeResult.Clean
+
+        // Untracked file inside new directory -> Suspects(["src"])
+        std.sys.Fs.make_dir_all(std.path.join(peer, "src"))?
+        t_write(std.path.join(peer, "src/foo.blood"), "pub fn f() -> i64 { 1 }\n")?
+        let untracked = probe_worktree_fast(peer, tree)
+        assert untracked is FastProbeResult.Suspects(items) && items.contains("src")
+        std.sys.Fs.remove(std.path.join(peer, "src/foo.blood"))?
+        std.sys.Fs.remove(std.path.join(peer, "src"))?
+
+        // Unstaged edit -> Suspects(["a.txt"])
+        t_write(std.path.join(peer, "a.txt"), "changed line\n")?
+        let dirty = probe_worktree_fast(peer, tree)
+        assert dirty is FastProbeResult.Suspects(items) && items.contains("a.txt")
+
+        // Staged edit invalidates TREE vs HEAD -> NeedFullStatus
+        let _stage = t_git(peer, ["add", "a.txt"])?
+        assert probe_worktree_fast(peer, tree) is FastProbeResult.NeedFullStatus
+
+        // Corrupt index -> NeedFullStatus
+        t_write(idx, "broken")?
+        assert probe_worktree_fast(peer, tree) is FastProbeResult.NeedFullStatus
+    }
+}
+
+priv fn torture_prefix_and_fast_status() -> TortureCaseResult
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let detail = "fixture setup"
+    let passed: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_prefix_fast_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("wt_a")?
+        let peer = tmp.join("wt_b")?
+        let alias = tmp.join("wt_a_link")?
+        let non_git = tmp.join("not_a_repo")?
+        let alerts_dir = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(non_git)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "README.md"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        std.sys.Fs.symlink(repo, alias)?
+
+        // Peer creates UNTRACKED src/foo.blood + negative controls src2/foo.blood & src_other.txt.
+        // Note: `src/` does NOT exist locally in wt_a!
+        std.sys.Fs.make_dir_all(std.path.join(peer, "src"))?
+        t_write(std.path.join(peer, "src/foo.blood"), "pub fn f() -> i64 { 1 }\n")?
+        std.sys.Fs.make_dir_all(std.path.join(peer, "src2"))?
+        t_write(std.path.join(peer, "src2/foo.blood"), "pub fn g() -> i64 { 2 }\n")?
+        t_write(std.path.join(peer, "src_other.txt"), "unrelated\n")?
+
+        let untracked_hit = run_claim_check_par(audit_claim(repo, "", "src"))
+        let untracked_ok = untracked_hit.error.is_empty() && untracked_hit.matches.len() == 1
+            && untracked_hit.matches[0].other_file == "src/foo.blood"
+        let dot_slash_ok = run_claim_check_par(audit_claim(repo, "", "./src")).matches.len() == 1
+        let trail_slash_ok = run_claim_check_par(audit_claim(repo, "", "src/")).matches.len() == 1
+        let neg_sr = run_claim_check_par(audit_claim(repo, "", "sr")).matches.is_empty()
+        let neg_extra = run_claim_check_par(audit_claim(repo, "", "src_extra")).matches.is_empty()
+        let sym_ok = run_claim_check_par(audit_claim(repo, "", std.path.join(alias, "src"))).matches.len() == 1
+
+        // Peer commits src/foo.blood, then modifies it (tracked/committed + tracked/dirty).
+        t_commit(peer, "add peer src")?
+        let committed_hit = run_claim_check_par(audit_claim(repo, "", "src"))
+        let committed_ok = committed_hit.error.is_empty() && committed_hit.matches.len() == 1
+            && committed_hit.matches[0].other_file == "src/foo.blood"
+        t_write(std.path.join(peer, "src/foo.blood"), "pub fn f() -> i64 { 42 }\n")?
+        let modified_hit = run_claim_check_par(audit_claim(repo, "", "src"))
+        let modified_ok = modified_hit.error.is_empty() && modified_hit.matches.len() == 1
+            && modified_hit.matches[0].other_file == "src/foo.blood"
+
+        // Watch alerts_cache parity: claim-check --files src via warm watch cache matches src/foo.blood.
+        let (_wstate, _wcycle) = watch_state_init(repo, "main", true, alerts_dir)?
+        let cached_hit = run_claim_check_par(audit_claim(repo, alerts_dir, "src"))
+        let cache_ok = cached_hit.error.is_empty() && cached_hit.source == "alerts_cache"
+            && cached_hit.matches.len() == 1 && cached_hit.matches[0].other_file == "src/foo.blood"
+
+        // Bidirectional nested subdir and ancestor path checks + peer-only lease without slash.
+        std.sys.Fs.make_dir_all(std.path.join(peer, "a/b"))?
+        t_write(std.path.join(peer, "a/b/file.blood"), "pub fn sub() -> i64 { 3 }\n")?
+        std.sys.Fs.make_dir_all(std.path.join(peer, "x"))?
+        t_write(std.path.join(peer, "x/y"), "ancestor file\n")?
+        let sub_ok = run_claim_check_par(audit_claim(repo, "", "a/b")).matches.len() == 1
+        let anc_hit = run_claim_check_par(audit_claim(repo, "", "x/y/file.blood"))
+        let anc_ok = anc_hit.matches.len() == 1 && anc_hit.matches[0].other_file == "x/y"
+
+        let lease_and_cli_ok = provide { std.sys.Stdio.Capture } {
+            let h_code = run_claim_check_cli(["claim", "--hold", "--repo", peer.clone(), "--files", "future_dir"])
+            let held = run_claim_check_par(audit_claim(repo, "", "future_dir/new.blood"))
+            let not_held = run_claim_check_par(audit_claim(repo, "", "future_dir2/new.blood"))
+            let r_code = run_claim_check_cli(["claim", "--release", "--repo", peer.clone()])
+            let strict_hit = run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", "src", "--fail-on-conflict", "--json"])
+            let non_git_scan = checked_cli(["scan", "--repo", non_git.clone(), "--json"])
+            let non_git_claim = checked_cli(["claim-check", "--repo", non_git.clone(), "--files", "src", "--json"])
+            let bad_rep = checked_cli(["scan", "--repo", repo.clone(), "--repo", repo.clone()])
+            h_code == 0u8 && r_code == 0u8 && held.matches.len() == 1 && held.matches[0].kind == "CLAIM_HELD"
+                && not_held.matches.is_empty() && strict_hit == 1u8
+                && non_git_scan == 2u8 && non_git_claim == 2u8 && bad_rep == 2u8
+        }
+
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok"
+        untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok
+    }
+    TortureCaseResult {
+        id: "torture_20_prefix_and_fast_status",
+        name: "Peer-only directory-prefix claims, ancestor boundaries and fast index status",
+        passed: passed ?? false,
+        elapsed_ms: timer.elapsed_ms(),
+        detail,
+    }
+}
+
+test "audit_prefix_and_fast_status" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let result = torture_prefix_and_fast_status()
+        if !result.passed { std.sys.Stdio.eprintln(result.detail) }
+        assert result.passed
+    }
+}

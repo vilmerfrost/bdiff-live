@@ -3,7 +3,7 @@ namespace bdiff_live
 // A landed tip has no outstanding diff. Compare its own commit with its
 // first parent, never with today's base (which includes unrelated later edits).
 priv fn append_landed_overlaps(
-    disc: DiscoveryResult, paths: Set<str>, branch: str,
+    disc: DiscoveryResult, paths: Set<str>, matcher: ClaimMatcher, branch: str,
     mut matches: Vec<ClaimHeadsUp>, mut seen: Set<str>,
 ) needs { std.sys.Process } fails { ScanError } {
     let heads = Set.new<str>()
@@ -18,7 +18,7 @@ priv fn append_landed_overlaps(
         }
     }
     let changes = Map.new<str, Vec<DiffTreeEntry>>()
-    diff_heads(disc.repo_path, pairs, ClaimScope { paths: paths.clone() }, mut changes)?
+    diff_heads(disc.repo_path, pairs, ClaimScope { paths: paths.clone(), matcher: matcher.clone() }, mut changes)?
     for wt in disc.all_worktrees {
         if !wt.clean_landed || is_same_lane(wt.lane_name, wt.branch, branch) { continue }
         if changes.remove(wt.head_sha) is .Some(files) {
