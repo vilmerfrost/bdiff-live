@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status** — The `20/20` torture gate (`69/69` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
+- **Status** — The `20/20` torture gate (`71/71` unit and integration tests) covers active exports, remote scans and claims, migration collisions, manifest keys, landed peers and bounded claims, packed refs across 120 lanes, cache validity, partial failures, agent diagnostics, peer-only directory-prefix matching and parallel in-process Git index status probing.
 
 ### Changes in 1.8.0
 
@@ -78,7 +78,7 @@
 | `torture_17_agent_cli` | PASS | Shared default, unknown lane, symlinked absolute path, committed ranges and exit 2 diagnostics. |
 | `torture_18_scoped_tips` | PASS | 99 peers, 2,048 unrelated paths, grouped tips, qualified calls, Git scope, coverage, cache reuse and a 512 MiB RSS limit. |
 | `torture_19_claim_handle` | PASS | Decode conflict, invalid repository and disabled receipts. Check strict exits and exclude home paths and sensitive labels. |
-| `torture_20_prefix_and_fast_status` | PASS | Peer-only directory claims without trailing slashes (untracked, committed, dirty, watch cache, symlinked checkouts), exact `/` boundary negative controls, nested subdirs and ancestor paths, non-Git refusal and flag hygiene, and fast index status probing. |
+| `torture_20_prefix_and_fast_status` | PASS | Peer-only directory claims without trailing slashes (untracked, committed, dirty, watch cache, symlinked checkouts), exact `/` boundary negative controls, nested subdirs and ancestor paths, leaf vs ancestor symlink normalization (including peer-worktree symlinks), repeated `core.ignorecase` + worktreeConfig overrides, retargeted tracked symlinks, non-Git refusal and flag hygiene, and fast index status probing. |
 
 ### Scale & 154-Worktree Hardening Fixes Landed
 - **Pure-object-DB `git diff-tree` + content-addressed blob pool (`worktrees.blood`):** Replace per-worktree `git diff --name-status` (which re-statted 154 working trees and read `270k+` duplicate committed files from disk) with deduplicated `git diff-tree --stdin -r --no-renames -z` + `blobs: Map<str, str>` keyed by git blob SHA / content hash.

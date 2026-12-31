@@ -90,6 +90,175 @@ test "fast_status_probe_clean_dirty_staged_untracked_and_fallback" {
     }
 }
 
+test "git_config_ignorecase_last_wins_and_worktree_override" {
+    let (ic1, wt1) = scan_git_config_flags("[core]\n\tignorecase = false\n\tignorecase = true\n")
+    assert ic1 == .Some(true) && wt1 == .None
+
+    let (ic2, wt2) = scan_git_config_flags("[core]\n\tignorecase = true\n[branch \"main\"]\n\tremote = origin\n[core]\n\tignorecase = false # override\n")
+    assert ic2 == .Some(false) && wt2 == .None
+
+    let (ic3, wt3) = scan_git_config_flags("[core \"sub\"]\n\tignorecase = true\n[extensions]\n\tworktreeConfig = true ; enabled\n")
+    assert ic3 == .None && wt3 == .Some(true)
+
+    let (ic4, _wt4) = scan_git_config_flags("[core]\n\tignorecase\n")
+    assert ic4 == .Some(true)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_cfg_ic_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "a.txt"), "base\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+
+        let _c1 = t_git(repo, ["config", "core.ignorecase", "false"])?
+        assert !repo_ignore_case(checkout(repo))
+        let _c2 = t_git(repo, ["config", "--add", "core.ignorecase", "true"])?
+        assert repo_ignore_case(checkout(repo))
+        let _c3 = t_git(repo, ["config", "--add", "core.ignorecase", "false"])?
+        assert !repo_ignore_case(checkout(repo))
+
+        let _c4 = t_git(repo, ["config", "extensions.worktreeConfig", "true"])?
+        let _c5 = t_git(peer, ["config", "--worktree", "core.ignorecase", "true"])?
+        assert !repo_ignore_case(checkout(repo))
+        assert repo_ignore_case(checkout(peer))
+    }
+}
+
+test "symlink_claim_normalization_and_retargeted_symlink" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_sym_claim_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alias = tmp.join("repo_alias")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        t_write(std.path.join(repo, "alt.py"), "x = 1\n")?
+        t_write(std.path.join(repo, "new_target.py"), "x = 2\n")?
+        t_write(std.path.join(repo, "src/a.py"), "y = 1\n")?
+        std.sys.Fs.symlink("alt.py", std.path.join(repo, "ln"))?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        std.sys.Fs.symlink(repo, alias)?
+        std.sys.Fs.symlink("src", std.path.join(repo, "dirlink"))?
+        std.sys.Fs.symlink("../peer/src", std.path.join(repo, "peerlink"))?
+
+        let ctx = checkout(repo)
+        // Leaf symlink stays "ln" for relative, absolute, and aliased paths.
+        assert normalize_claimed_rel("ln", ctx) == "ln"
+        assert normalize_claimed_rel(std.path.join(repo, "ln"), ctx) == "ln"
+        assert normalize_claimed_rel(std.path.join(alias, "ln"), ctx) == "ln"
+        // Directory symlink traversal inside repo and into sibling peer worktree.
+        assert normalize_claimed_rel("dirlink/a.py", ctx) == "src/a.py"
+        assert normalize_claimed_rel(std.path.join(repo, "dirlink/a.py"), ctx) == "src/a.py"
+        assert normalize_claimed_rel("dirlink/", ctx) == "src"
+        assert normalize_claimed_rel("peerlink/a.py", ctx) == "src/a.py"
+        assert normalize_claimed_rel(std.path.join(repo, "peerlink/a.py"), ctx) == "src/a.py"
+        assert normalize_claimed_rel("peerlink/", ctx) == "src"
+        assert normalize_claimed_rel(alias, ctx) == "."
+
+        // Clean up untracked symlinks in repo so only peer's retargeted tracked symlink is dirty.
+        std.sys.Fs.remove(std.path.join(repo, "dirlink"))?
+        std.sys.Fs.remove(std.path.join(repo, "peerlink"))?
+
+        // Retargeted tracked symlink must appear in scan and claim-check (dirty AND committed).
+        let _retarget = t_run_cmd(peer, "ln", ["-sfn", "new_target.py", std.path.join(peer, "ln")])?
+        let scan_dirty = run_scan(repo, "main", true)?
+        assert scan_dirty.stats.active_worktrees == 1u64
+        let claim_rel = run_claim_check_par(audit_claim(repo, "", "ln"))
+        let claim_abs = run_claim_check_par(audit_claim(repo, "", std.path.join(repo, "ln")))
+        assert claim_rel.matches.len() == 1u64 && claim_rel.matches[0].other_file == "ln"
+        assert claim_abs.matches.len() == 1u64 && claim_abs.matches[0].other_file == "ln"
+
+        t_commit(peer, "retarget ln")?
+        let scan_committed = run_scan(repo, "main", true)?
+        assert scan_committed.stats.active_worktrees == 1u64
+        let claim_committed = run_claim_check_par(audit_claim(repo, "", std.path.join(repo, "ln")))
+        assert claim_committed.matches.len() == 1u64 && claim_committed.matches[0].other_file == "ln"
+    }
+}
+
+priv fn torture_prefix_qa_regressions() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = "qa setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_qa_reg_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("wt_a")?
+        let peer = tmp.join("wt_b")?
+        let alias = tmp.join("wt_a_alias")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, "alt.py"), "v = 1\n")?
+        t_write(std.path.join(repo, "new_target.py"), "v = 2\n")?
+        std.sys.Fs.symlink("alt.py", std.path.join(repo, "ln"))?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+        std.sys.Fs.symlink(repo, alias)?
+
+        // 1. Absolute leaf symlink claim must not dereference `ln -> alt.py`.
+        std.sys.Fs.remove(std.path.join(peer, "ln"))?
+        let leaf_rel = run_claim_check_par(audit_claim(repo, "", "ln"))
+        let leaf_abs = run_claim_check_par(audit_claim(repo, "", std.path.join(repo, "ln")))
+        let leaf_alias = run_claim_check_par(audit_claim(repo, "", std.path.join(alias, "ln")))
+        let leaf_cli_abs = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", std.path.join(repo, "ln"), "--fail-on-conflict", "--json"])
+        }
+        let bug1_ok = leaf_rel.matches.len() == 1u64 && leaf_abs.matches.len() == 1u64
+            && leaf_alias.matches.len() == 1u64 && leaf_abs.matches[0].other_file == "ln"
+            && leaf_cli_abs == 1u8
+
+        // 2. Relative symlink into peer worktree (`peerlink -> ../wt_b/src`) matches peer's `src/a.py`.
+        std.sys.Fs.make_dir_all(std.path.join(peer, "src"))?
+        t_write(std.path.join(peer, "src/a.py"), "def f(): return 1\n")?
+        std.sys.Fs.symlink("../wt_b/src", std.path.join(repo, "peerlink"))?
+        let peerlink_rel_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", "peerlink/a.py", "--fail-on-conflict", "--json"])
+        }
+        let peerlink_abs_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", std.path.join(repo, "peerlink/a.py"), "--fail-on-conflict", "--json"])
+        }
+        let bug2_ok = peerlink_rel_cli == 1u8 && peerlink_abs_cli == 1u8
+
+        // 3. Repeated `core.ignorecase` uses last value, plus worktreeConfig override.
+        let _ic_false = t_git(repo, ["config", "core.ignorecase", "false"])?
+        let _ic_true = t_git(repo, ["config", "--add", "core.ignorecase", "true"])?
+        let ic_hit_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", "SRC", "--fail-on-conflict", "--json"])
+        }
+        let _ic_false2 = t_git(repo, ["config", "--add", "core.ignorecase", "false"])?
+        let ic_miss_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", "SRC", "--fail-on-conflict", "--json"])
+        }
+        let _wt_cfg_on = t_git(repo, ["config", "extensions.worktreeConfig", "true"])?
+        let _wt_ic_true = t_git(repo, ["config", "--worktree", "core.ignorecase", "true"])?
+        let ic_wt_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", "SRC", "--fail-on-conflict", "--json"])
+        }
+        let bug3_ok = ic_hit_cli == 1u8 && ic_miss_cli == 0u8 && ic_wt_cli == 1u8
+
+        // 4. Retargeted tracked symlink (`ln -sfn new_target.py ln`) appears in `scan` and `claim-check`.
+        std.sys.Fs.remove(std.path.join(repo, "peerlink"))?
+        std.sys.Fs.remove(std.path.join(peer, "src/a.py"))?
+        std.sys.Fs.remove(std.path.join(peer, "src"))?
+        let _retarget = t_run_cmd(peer, "ln", ["-sfn", "new_target.py", std.path.join(peer, "ln")])?
+        let scan_rep = run_scan(repo, "main", true)?
+        let retarget_cli = provide { std.sys.Stdio.Capture } {
+            run_claim_check_cli(["claim-check", "--repo", repo.clone(), "--files", std.path.join(repo, "ln"), "--fail-on-conflict", "--json"])
+        }
+        let bug4_ok = scan_rep.stats.active_worktrees == 1u64 && retarget_cli == 1u8
+
+        detail = "leaf_sym=$bug1_ok peerlink=$bug2_ok ignorecase=$bug3_ok retarget=$bug4_ok"
+        bug1_ok && bug2_ok && bug3_ok && bug4_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -166,9 +335,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
                 && non_git_scan == 2u8 && non_git_claim == 2u8 && bad_rep == 2u8
         }
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok"
+        let (qa_ok, qa_detail) = torture_prefix_qa_regressions()
+
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

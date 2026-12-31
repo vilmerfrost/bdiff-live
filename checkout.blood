@@ -62,28 +62,90 @@ priv fn checkout(path: str) -> Checkout needs { std.sys.Fs } {
     Checkout { root: caller.clone(), dir: "", common: "", caller: move caller }
 }
 
-priv fn repo_ignore_case(ctx: Checkout) -> bool needs { std.sys.Fs } {
-    if ctx.common.is_empty() { return false }
-    let body = read_disk_text_safe_bounded(std.path.join(ctx.common, "config"), 65536) ?? ""
-    let in_core = false
+priv fn strip_git_config_comment(raw: str) -> str {
+    let in_quotes = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+            continue
+        }
+        if b == 34u8 {
+            in_quotes = !in_quotes
+            continue
+        }
+        if !in_quotes && (b == 35u8 || b == 59u8) {
+            return raw[0..i].trim()
+        }
+    }
+    raw.trim()
+}
+
+priv fn parse_git_config_bool(raw: str) -> Option<bool> {
+    let val = strip_git_config_comment(raw)
+    if val.len() >= 2u64 && val.byte(0u64) == 34u8 && val.byte(val.len() - 1u64) == 34u8 {
+        val = val[1..(val.len() - 1u64)].trim()
+    }
+    let lower = to_ascii_lower(val)
+    if lower == "true" || lower == "yes" || lower == "on" || lower == "1" {
+        return .Some(true)
+    }
+    if lower == "false" || lower == "no" || lower == "off" || lower == "0" || lower.is_empty() {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn scan_git_config_flags(body: str) -> (Option<bool>, Option<bool>) {
+    let ignore_case: Option<bool> = .None
+    let worktree_config: Option<bool> = .None
+    let section = ""
     for raw in body.lines() {
         let line = raw.trim()
         if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
         if line.starts_with("[") {
-            let lower = to_ascii_lower(line)
-            in_core = lower == "[core]" || lower.starts_with("[core ")
+            if (try line.find("]")) is .Ok(close) {
+                section = to_ascii_lower(line[1..close].trim())
+            } else {
+                section = ""
+            }
             continue
         }
-        if !in_core { continue }
+        if section != "core" && section != "extensions" { continue }
+        let key = ""
+        let parsed: Option<bool> = .None
         if (try line.find("=")) is .Ok(eq) {
-            let key = to_ascii_lower(line[0..eq].trim())
-            if key == "ignorecase" {
-                let val = to_ascii_lower(line[(eq + 1u64)..line.len()].trim())
-                return val == "true" || val == "yes" || val == "on" || val == "1"
-            }
+            key = to_ascii_lower(line[0..eq].trim())
+            parsed = parse_git_config_bool(line[(eq + 1u64)..line.len()])
+        } else {
+            key = to_ascii_lower(strip_git_config_comment(line))
+            parsed = .Some(true)
+        }
+        if section == "core" && key == "ignorecase" {
+            if parsed is .Some(b) { ignore_case = .Some(b) }
+        } else if section == "extensions" && key == "worktreeconfig" {
+            if parsed is .Some(b) { worktree_config = .Some(b) }
         }
     }
-    false
+    (ignore_case, worktree_config)
+}
+
+priv fn repo_ignore_case(ctx: Checkout) -> bool needs { std.sys.Fs } {
+    if ctx.common.is_empty() { return false }
+    let body = read_disk_text_safe_bounded(std.path.join(ctx.common, "config"), 65536) ?? ""
+    let (ignore_case, worktree_config) = scan_git_config_flags(body)
+    let result = ignore_case ?? false
+    if worktree_config == .Some(true) && !ctx.dir.is_empty() {
+        let wt_body = read_disk_text_safe_bounded(std.path.join(ctx.dir, "config.worktree"), 65536) ?? ""
+        let (wt_ignore_case, _wt_ext) = scan_git_config_flags(wt_body)
+        if wt_ignore_case is .Some(b) { result = b }
+    }
+    result
 }
 
 priv fn claim_branch_for(ctx: Checkout, branch: str) -> str needs { std.sys.Fs } {
@@ -95,33 +157,67 @@ priv fn claim_branch_for(ctx: Checkout, branch: str) -> str needs { std.sys.Fs }
     ""
 }
 
+priv fn resolve_claimed_abs(abs_path: str, trailing_slash: bool, ctx: Checkout) -> Option<str> needs { std.sys.Fs } {
+    if ctx.common.is_empty() { return .None }
+    let parent = std.path.parent(abs_path) ?? ""
+    let leaf = path_basename(abs_path)
+    if !parent.is_empty() && parent != abs_path && !leaf.is_empty() && leaf != "." && leaf != ".." {
+        let resolved_parent = resolve_longest_ancestor(parent)
+        let owner_parent = checkout(resolved_parent)
+        if owner_parent.common == ctx.common {
+            let joined = std.path.join(resolved_parent, leaf)
+            let follow_dir_symlink = if trailing_slash {
+                match try std.sys.Fs.lstat(joined) {
+                    .Ok(st) => {
+                        if st.kind is .Symlink {
+                            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(joined)) {
+                                .Ok(target_st) => target_st.kind is .Dir,
+                                .Err(_) => false,
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+            if !follow_dir_symlink {
+                return .Some(std.path.relative(owner_parent.root, joined))
+            }
+        }
+    }
+    let resolved = resolve_longest_ancestor(abs_path)
+    let owner = checkout(resolved)
+    if owner.common == ctx.common {
+        return .Some(std.path.relative(owner.root, owner.caller))
+    }
+    .None
+}
+
 priv fn normalize_claimed_rel(raw: str, ctx: Checkout) -> str needs { std.sys.Fs } {
+    let trailing_slash = raw.ends_with("/")
     let path = std.path.normalize(raw)
     if path.starts_with("/") {
-        let resolved = resolve_longest_ancestor(path)
-        let owner = checkout(resolved)
-        if !ctx.common.is_empty() && owner.common == ctx.common {
-            return std.path.relative(owner.root, owner.caller)
+        if resolve_claimed_abs(path, trailing_slash, ctx) is .Some(rel) {
+            return move rel
         }
-    } else if ctx.caller != ctx.root {
+        return path
+    }
+    if ctx.caller != ctx.root {
         let local = std.path.join(ctx.caller, path)
         if !is_secret_fenced_path(local) && !(std.sys.Fs.exists(std.path.join(ctx.root, path)) ?? false)
             && (std.sys.Fs.exists(local) ?? false) {
-            return std.path.relative(ctx.root, local)
+            path = std.path.relative(ctx.root, local)
         }
     }
-    // Resolve symlinked parent directories inside the repo while keeping regular symlink targets intact.
-    if !path.starts_with("/") && !ctx.root.is_empty() && path != "." && !path.starts_with("..") {
+    // Resolve symlinked ancestor directories symmetrically for relative paths
+    // (including symlinks targeting peer worktrees) while keeping leaf symlinks intact.
+    if !ctx.root.is_empty() && path != "." && !path.is_empty() && !path.starts_with("..") {
         let abs = std.path.join(ctx.root, path)
-        let is_direct_symlink = match try std.sys.Fs.lstat(abs) {
-            .Ok(st) => st.kind is .Symlink,
-            .Err(_) => false,
-        }
-        if !is_direct_symlink {
-            let resolved = resolve_longest_ancestor(abs)
-            if resolved.starts_with("${ctx.root}/") {
-                return std.path.relative(ctx.root, resolved)
-            }
+        if resolve_claimed_abs(abs, trailing_slash, ctx) is .Some(rel) {
+            return move rel
         }
     }
     path

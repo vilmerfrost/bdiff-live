@@ -166,6 +166,7 @@ priv struct DiffTreeEntry {
     kind: FileChangeKind,
     old_sha: str,
     new_sha: str,
+    is_symlink: bool = false,
 }
 
 pub fn resolve_blob_content(blobs: Map<str, str>, sha: str, inline_opt: Option<str>) -> Option<str> {
@@ -531,16 +532,17 @@ priv fn parse_diff_tree_raw(stdout: str, scope: ClaimScope) -> Vec<DiffTreeEntry
         if s4 + 1 >= path_sep || path_sep + 1u64 >= line_end {
             continue
         }
-        // Skip submodules (160000) and symlinks (120000) without allocating any strings!
+        // Skip submodules (160000) without allocating any strings; keep symlinks (120000) as path-only!
         let m1_start = line_start + 1u64
         let m2_start = s1 + 1u64
-        if (s1 - m1_start == 6u64 && stdout.byte(m1_start) == 49u8
-                && (stdout.byte(m1_start + 1u64) == 54u8 || stdout.byte(m1_start + 1u64) == 50u8))
-            || (s2 - m2_start == 6u64 && stdout.byte(m2_start) == 49u8
-                && (stdout.byte(m2_start + 1u64) == 54u8 || stdout.byte(m2_start + 1u64) == 50u8))
-        {
+        let m1_sub = s1 - m1_start == 6u64 && stdout.byte(m1_start) == 49u8 && stdout.byte(m1_start + 1u64) == 54u8
+        let m2_sub = s2 - m2_start == 6u64 && stdout.byte(m2_start) == 49u8 && stdout.byte(m2_start + 1u64) == 54u8
+        if m1_sub || m2_sub {
             continue
         }
+        let m1_sym = s1 - m1_start == 6u64 && stdout.byte(m1_start) == 49u8 && stdout.byte(m1_start + 1u64) == 50u8
+        let m2_sym = s2 - m2_start == 6u64 && stdout.byte(m2_start) == 49u8 && stdout.byte(m2_start + 1u64) == 50u8
+        let is_symlink = m1_sym || m2_sym
         if !claim_path_matches(scope, stdout[(path_sep + 1u64)..line_end]) { continue }
         let st_byte = stdout.byte(s4 + 1u64)
         let kind = if st_byte == 65u8 {
@@ -566,6 +568,7 @@ priv fn parse_diff_tree_raw(stdout: str, scope: ClaimScope) -> Vec<DiffTreeEntry
             kind,
             old_sha: move old_sha,
             new_sha: move new_sha,
+            is_symlink,
         })
     }
     out
@@ -1689,7 +1692,7 @@ priv fn gather_changed_files(
                         secret_files_skipped = secret_files_skipped + 1u64
                         continue
                     }
-                    let skip_kind = if pcls == 2u8 {
+                    let skip_kind = if item.is_symlink || pcls == 2u8 {
                         FileSkipKind.Binary
                     } else if pcls == 3u8 {
                         lockfiles_skipped = lockfiles_skipped + 1u64
@@ -1764,7 +1767,7 @@ priv fn gather_changed_files(
                 if !(eff_kind is .Deleted) {
                     match try std.sys.Fs.lstat(abs_p) {
                         .Ok(st) => {
-                            if !(st.kind is std.sys.FileKind.File) {
+                            if !(st.kind is std.sys.FileKind.File) && !(st.kind is std.sys.FileKind.Symlink) {
                                 continue
                             }
                         },
@@ -1792,7 +1795,7 @@ priv fn gather_changed_files(
                 if !(eff_kind is .Deleted) {
                     match try std.sys.Fs.lstat(abs_p) {
                         .Ok(st) => {
-                            if !(st.kind is std.sys.FileKind.File) {
+                            if !(st.kind is std.sys.FileKind.File) && !(st.kind is std.sys.FileKind.Symlink) {
                                 continue
                             }
                         },
@@ -1822,10 +1825,16 @@ priv fn gather_changed_files(
                     .Ok(s) => s,
                     .Err(_) => continue,
                 }
-                if !(st.kind is std.sys.FileKind.File) {
+                if st.kind is std.sys.FileKind.Symlink {
+                    // Never follow symlinks (broken/loop symlinks stay safe); track target hash as path-only.
+                    skip_kind = FileSkipKind.Binary
+                    cur_sha = match try std.sys.Fs.read_link(abs_p) {
+                        .Ok(target) => "symlink:${content_hash_key(target)}",
+                        .Err(_) => "dirty-symlink:$ai:$fpath",
+                    }
+                } else if !(st.kind is std.sys.FileKind.File) {
                     continue
-                }
-                if st.len > opts.max_file_bytes {
+                } else if st.len > opts.max_file_bytes {
                     oversized_files_skipped = oversized_files_skipped + 1u64
                     skip_kind = FileSkipKind.Oversized
                     cur_sha = "dirty-oversized:$ai:$fpath"

@@ -33,7 +33,7 @@ priv fn cached_diff_heads(mut disc: DiscoveryResult, pairs: Vec<(str, str)>, sco
         return
     }
     let key = std.hash.Fnv64.new()
-    key.update(std.bytes.of_str(if scope.matcher.ignore_case { "v2:ic\0" } else { "v2:cs\0" }))
+    key.update(std.bytes.of_str(if scope.matcher.ignore_case { "v3:ic\0" } else { "v3:cs\0" }))
     for path in scope.matcher.norm_paths.items_view() { key.update(std.bytes.of_str("p$path\0")) }
     for prefix in scope.prefixes.items_view() { key.update(std.bytes.of_str("d$prefix\0")) }
     for (path, body) in scope.consumers {
