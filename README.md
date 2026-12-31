@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/vilmerfrost/bdiff-live.svg)](https://bloodpkg.org/pkg/vilmerfrost/bdiff-live/)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
   <img src="logo/wordmark-light.svg" alt="bdiff-live" height="56">
