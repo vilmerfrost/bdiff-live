@@ -3,7 +3,7 @@ namespace bdiff_live
 // Release torture checks and their unit entry points.
 
 priv fn torture_agent_cli() -> TortureCaseResult
-    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let timer = std.time.Timer.start()
     let detail = "fixture setup"
     let passed: Option<bool> = try {

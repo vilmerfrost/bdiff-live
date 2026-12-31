@@ -496,7 +496,7 @@ pub fn compute_train_order(
 priv fn try_train_order_from_alerts_dir(
     opts: TrainOrderOptions,
     timer: std.time.Timer,
-) -> Option<TrainOrderReport> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<TrainOrderReport> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if opts.alerts_dir.is_empty() {
         return .None
     }

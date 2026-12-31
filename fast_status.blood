@@ -62,9 +62,9 @@ priv fn fast_status_gitdir(wt_path: str) -> Option<str> needs { std.sys.Fs } {
         return .Some(move dot_git)
     }
     if st.kind is .File {
-        let ptr = (read_disk_text_safe_bounded(dot_git, 8192u64) ?? "").trim()
+        let ptr = strip_trailing_line_endings(read_disk_text_safe_bounded(dot_git, 8192u64) ?? "")
         if ptr.starts_with("gitdir: ") {
-            let raw = ptr[8..ptr.len()].trim()
+            let raw = ptr[8..ptr.len()].clone()
             if !raw.is_empty() {
                 return .Some(resolve_at(wt_path, raw))
             }

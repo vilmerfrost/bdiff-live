@@ -45,6 +45,7 @@ test "cli_contract_bdiff_live" {
                 (["claim-check", "--files"], "--files"),
                 (["claim-check", "--files", ","], "--files"),
                 (["claim-check", "--files", " , , "], "--files"),
+                (["claim-check", "--files", "AGENTS.md", "--files", ","], "--files"),
                 (["claim-check", "--files", "--json"], "--files"),
                 (["claim-check", "--json", "--json"], "--json"),
                 (["claim-check", "--verbose", "--verbose"], "--verbose"),
@@ -59,6 +60,10 @@ test "cli_contract_bdiff_live" {
             }
             let missing = cli_probe(["claim-check", "--repo", "missing-checkout", "--files", "a.txt"], 2u8)?
             assert !missing.contains("Try bdiff-live")
+            let missing_watch = cli_run(["watch", "--repo", "missing-checkout", "--once", "--json"], std.sys.Env.var("HOME") ?? "", ["BLOODTOOLS_TELEMETRY=0"])?
+            assert cli_code(missing_watch) == 2u8
+            let mw_out = std.text.from_utf8_lossy(missing_watch.stdout)
+            assert mw_out.contains("\"error\"") && mw_out.contains("\"severity\":\"error\"")
             assert cli_probe(["scan"], 0u8)?.contains(" total = ")
             assert cli_probe(["export-active"], 0u8)?.contains("worktrees")
             assert cli_probe(["claim-check", "--files", "AGENTS.md", "--json"], 0u8)?.contains("matches")

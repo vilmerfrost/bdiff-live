@@ -1515,7 +1515,7 @@ pub fn run_torture_lockfile_contention_30_worktrees() -> TortureCaseResult needs
     }
 }
 
-pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let total_timer = std.time.Timer.start()
     let c1 = run_torture_merge_base_math()
     let c2 = run_torture_sneaky_python()
@@ -1565,7 +1565,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.os.Libc, std.sys.Pr
     }
 }
 
-pub fn run_torture_cli(json_mode: bool) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn run_torture_cli(json_mode: bool) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let report = run_all_torture_checks()
     if json_mode {
         let body = std.json.encode(report)

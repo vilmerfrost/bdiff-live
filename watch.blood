@@ -89,6 +89,8 @@ pub struct WatchSummaryFile {
     pub common: str = "",
     pub registry_ns: i64 = 0,
     pub config_stamp: str = "",
+    pub exclude_files: Vec<str> = [],
+    pub watcher_pid: i64 = 0,
     pub complete: bool = false,
     pub claim_cycle: u64 = 0,
     pub version: str,
@@ -201,6 +203,7 @@ pub struct CachedWorktree {
     pub last_alert_sig: str,
     pub files: Map<str, CachedFile>,
     pub live_paths: Set<str> = Set.new(),
+    pub ignored_untracked: Set<str> = Set.new(),
 }
 
 pub struct WatchState {
@@ -209,8 +212,11 @@ pub struct WatchState {
     pub common: str,
     pub registry_ns: i64,
     pub exclude_stamp: str = "",
+    pub exclude_files: Vec<str> = [],
+    pub external_exclude_stamp: str = "",
     pub common_config_stamp: str = "",
     pub config_stamp: str = "",
+    pub watcher_pid: i64 = 0,
     pub complete: bool = true,
     pub claim_cycle: u64 = 0,
     pub last_event_sig: str = "",
@@ -361,10 +367,20 @@ priv fn is_gitignore_rel(rel_path: str) -> bool {
 
 priv fn config_file_stamp(path: str) -> str needs { std.sys.Fs } {
     if path.is_empty() { return "" }
-    match try std.sys.Fs.lstat(path) {
+    let target = match try std.sys.Fs.lstat(path) {
         .Ok(st) => {
-            let body = read_disk_text_safe_bounded(path, 65536u64) ?? ""
-            "1:${st.modified.ns}:${st.len}:${content_hash_key(body)}"
+            if st.kind is std.sys.FileKind.Symlink {
+                std.sys.Fs.resolve(path) ?? path.clone()
+            } else {
+                path.clone()
+            }
+        },
+        .Err(_) => return "0",
+    }
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            let body = read_disk_text_safe_bounded(target, 65536u64) ?? ""
+            "1:${target}:${st.modified.ns}:${st.len}:${content_hash_key(body)}"
         },
         .Err(_) => "0",
     }
@@ -385,11 +401,140 @@ priv fn worktree_config_stamp(git_dir: str) -> str needs { std.sys.Fs } {
     config_file_stamp(std.path.join(git_dir, "config.worktree"))
 }
 
-priv fn combined_config_stamp(common: str) -> str needs { std.sys.Fs } {
+priv fn resolve_git_excludes_for_dir(dir: str) -> Option<str> needs { std.sys.Process } {
+    if dir.is_empty() { return .None }
+    let cmd = git_path_cmd(dir, ["config", "--path", "--get", "core.excludesFile"])
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if exit_is_ok(out.status) {
+                .Some(strip_trailing_line_endings(out.stdout))
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn push_unique_watch_path(mut seen: Set<str>, mut out: Vec<str>, raw_path: str) {
+    if raw_path.is_empty() || is_secret_fenced_path(raw_path) { return }
+    let norm = std.path.normalize(raw_path)
+    if norm.is_empty() || is_secret_fenced_path(norm) { return }
+    if seen.insert(norm.clone()) {
+        out.push(move norm)
+    }
+}
+
+priv fn resolve_watch_exclude_files(
+    repo_path: str,
+    common: str,
+    wt_paths: Vec<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+
+    if std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(gcg) {
+        if !gcg.is_empty() {
+            push_unique_watch_path(mut seen, mut out, gcg)
+        }
+    } else {
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+            if !xdg.is_empty() {
+                push_unique_watch_path(mut seen, mut out, std.path.join(xdg, "git/config"))
+            }
+        }
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                push_unique_watch_path(mut seen, mut out, std.path.join(home, ".config/git/config"))
+                push_unique_watch_path(mut seen, mut out, std.path.join(home, ".gitconfig"))
+            }
+        }
+    }
+
+    let default_ignore = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(xdg) => if !xdg.is_empty() {
+            std.path.join(xdg, "git/ignore")
+        } else {
+            match std.sys.Env.var("HOME") {
+                .Some(home) => if !home.is_empty() { std.path.join(home, ".config/git/ignore") } else { "" },
+                .None => "",
+            }
+        },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => if !home.is_empty() { std.path.join(home, ".config/git/ignore") } else { "" },
+            .None => "",
+        },
+    }
+
+    let any_unset = false
+    match resolve_git_excludes_for_dir(repo_path) {
+        .Some(p) => {
+            if !p.is_empty() {
+                if p.starts_with("/") {
+                    push_unique_watch_path(mut seen, mut out, p)
+                } else {
+                    push_unique_watch_path(mut seen, mut out, std.path.join(repo_path, p))
+                    for wt in wt_paths {
+                        if !wt.is_empty() {
+                            push_unique_watch_path(mut seen, mut out, std.path.join(wt, p))
+                        }
+                    }
+                }
+            }
+        },
+        .None => { any_unset = true },
+    }
+
+    let has_wt_cfg = !common.is_empty() && (
+        (std.sys.Fs.exists(std.path.join(common, "config.worktree")) ?? false)
+        || ((try std.sys.Fs.list(std.path.join(common, "worktrees"))) is .Ok(_))
+    )
+    if has_wt_cfg {
+        for wt in wt_paths {
+            if wt.is_empty() || wt == repo_path { continue }
+            let wt_gd = checkout(wt).dir
+            if wt_gd.is_empty() || !(std.sys.Fs.exists(std.path.join(wt_gd, "config.worktree")) ?? false) {
+                continue
+            }
+            match resolve_git_excludes_for_dir(wt) {
+                .Some(p) => {
+                    if !p.is_empty() {
+                        let resolved = if p.starts_with("/") { p } else { std.path.join(wt, p) }
+                        push_unique_watch_path(mut seen, mut out, resolved)
+                    }
+                },
+                .None => { any_unset = true },
+            }
+        }
+    }
+
+    if any_unset && !default_ignore.is_empty() {
+        push_unique_watch_path(mut seen, mut out, default_ignore)
+    }
+
+    out.sort()
+    out
+}
+
+priv fn external_exclude_stamp(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    if paths.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    for p in paths {
+        buf.push_str(p)
+        buf.push_byte(61u8)
+        buf.push_str(config_file_stamp(p))
+        buf.push_byte(10u8)
+    }
+    content_hash_key(buf.to_str() ?? "")
+}
+
+priv fn combined_config_stamp(common: str, exclude_files: Vec<str>) -> str needs { std.sys.Fs } {
     if common.is_empty() { return "" }
     let buf = std.bytes.Bytes.with_capacity(256u64)
     buf.push_str("c=")
     buf.push_str(common_config_stamp(common))
+    buf.push_str("\nx=")
+    buf.push_str(common_exclude_stamp(common))
     buf.push_str("\nm=")
     buf.push_str(worktree_config_stamp(common))
     let wt_root = std.path.join(common, "worktrees")
@@ -408,6 +553,10 @@ priv fn combined_config_stamp(common: str) -> str needs { std.sys.Fs } {
             buf.push_byte(61u8)
             buf.push_str(worktree_config_stamp(wt_dir))
         }
+    }
+    if !exclude_files.is_empty() {
+        buf.push_str("\ne=")
+        buf.push_str(external_exclude_stamp(exclude_files))
     }
     content_hash_key(buf.to_str() ?? "")
 }
@@ -802,6 +951,8 @@ priv fn persist_watch_alerts(
         landed_lanes, live_paths: state.live_paths.clone(),
         common: state.common.clone(), registry_ns: state.registry_ns,
         config_stamp: state.config_stamp.clone(),
+        exclude_files: state.exclude_files.clone(),
+        watcher_pid: state.watcher_pid,
         complete: state.complete, claim_cycle: state.claim_cycle,
         version: version(),
         repo: state.repo_path.clone(),
@@ -977,13 +1128,13 @@ pub fn watch_state_init(
     base_ref: str,
     base_explicit: bool,
     alerts_dir: str,
-) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
     watch_snapshot(repo_path, base_ref, base_explicit, alerts_dir, 0)?
 }
 
 priv fn watch_snapshot(
     repo_path: str, base_ref: str, base_explicit: bool, alerts_dir: str, cycle: u64,
-) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+) -> (WatchState, WatchCycleResult) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
     let timer = std.time.Timer.start()
     // The claim cache must include dirty paths even when an index is old.
     let opts = default_scan_options()
@@ -994,7 +1145,6 @@ priv fn watch_snapshot(
     let registry_ns = registry_mtime(ctx.common)
     let exclude_stamp = common_exclude_stamp(ctx.common)
     let common_cfg_stamp = common_config_stamp(ctx.common)
-    let all_cfg_stamp = combined_config_stamp(ctx.common)
     let blobs = Map.new<str, str>()
     let disc = try {
         discover_worktrees_with_options(repo_path, base_ref, base_explicit, opts)?
@@ -1003,6 +1153,15 @@ priv fn watch_snapshot(
     }
 
     if !disc.error.is_empty() { fail WatchError.Scan(ScanError.GitFailed { message: disc.error.clone() }) }
+    let wt_paths_for_excl: Vec<str> = Vec.with_capacity(disc.all_worktrees.len())
+    for kw in disc.all_worktrees {
+        if !kw.path.is_empty() {
+            wt_paths_for_excl.push(kw.path.clone())
+        }
+    }
+    let excl_files = resolve_watch_exclude_files(repo_path, ctx.common, wt_paths_for_excl)
+    let ext_excl_stamp = external_exclude_stamp(excl_files)
+    let all_cfg_stamp = combined_config_stamp(ctx.common, excl_files)
     let live_paths = Set.new<str>()
     let complete = true
     let canonical_repo = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
@@ -1108,7 +1267,10 @@ priv fn watch_snapshot(
         live_paths: live_paths.items_view().to_vec(),
         repo_path: ctx.root.clone(),
         common: move ctx.common, registry_ns, exclude_stamp: move exclude_stamp,
-        common_config_stamp: move common_cfg_stamp, config_stamp: move all_cfg_stamp, complete, blobs: move blobs,
+        exclude_files: move excl_files, external_exclude_stamp: move ext_excl_stamp,
+        common_config_stamp: move common_cfg_stamp, config_stamp: move all_cfg_stamp,
+        watcher_pid: std.sys.Process.pid().to_i64(),
+        complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
         base_ref: disc.base_ref.clone(),
         base_sha: disc.base_sha.clone(),
@@ -1253,6 +1415,7 @@ priv fn resync_worktree_from_index(
     wt_idx: u64,
     force_git: bool,
 ) -> bool needs { std.sys.Process, std.sys.Fs } {
+    state.worktrees[wt_idx].ignored_untracked = Set.new()
     let git_dir = state.worktrees[wt_idx].git_dir.clone()
     let new_mtime = wt_index_mtime_ns(git_dir)
     state.worktrees[wt_idx].index_mtime_ns = new_mtime
@@ -1409,8 +1572,18 @@ priv fn resync_worktree_from_index(
     true
 }
 
+priv fn watch_worktree_paths(state: WatchState) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(state.worktrees.len())
+    for wt in state.worktrees {
+        if !wt.path.is_empty() {
+            out.push(wt.path.clone())
+        }
+    }
+    out
+}
+
 priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
     let timer = std.time.Timer.start()
     let reparsed: u64 = 0u64
     let first_lane = ""
@@ -1424,11 +1597,6 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     if cfg_changed {
         state.common_config_stamp = move cur_cfg
     }
-    let cur_all_cfg = combined_config_stamp(state.common)
-    let all_cfg_changed = cur_all_cfg != state.config_stamp
-    if all_cfg_changed {
-        state.config_stamp = move cur_all_cfg
-    }
     let wt_cfg_flags: Vec<bool> = Vec.with_capacity(state.worktrees.len())
     let any_wt_cfg_changed = false
     for wi in 0..state.worktrees.len() {
@@ -1440,13 +1608,28 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
         }
         wt_cfg_flags.push(wt_cfg_changed)
     }
-    let resync_all_cfg = cfg_changed || (all_cfg_changed && !any_wt_cfg_changed)
+    let cur_ext_excl = external_exclude_stamp(state.exclude_files)
+    let ext_excl_changed = cur_ext_excl != state.external_exclude_stamp
+    if cfg_changed || any_wt_cfg_changed || ext_excl_changed {
+        state.exclude_files = resolve_watch_exclude_files(
+            state.repo_path,
+            state.common,
+            watch_worktree_paths(state),
+        )
+        state.external_exclude_stamp = external_exclude_stamp(state.exclude_files)
+    }
+    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    if all_cfg_changed {
+        state.config_stamp = move cur_all_cfg
+    }
+    let resync_all_cfg = cfg_changed || ext_excl_changed || (all_cfg_changed && !any_wt_cfg_changed)
     for wi in 0..state.worktrees.len() {
         let gd = state.worktrees[wi].git_dir
         let idx_changed = !gd.is_empty() && wt_index_mtime_ns(gd) != state.worktrees[wi].index_mtime_ns
         let wt_cfg_changed = wt_cfg_flags[wi]
         if excl_changed || resync_all_cfg || wt_cfg_changed || idx_changed {
-            if resync_worktree_from_index(mut state, wi, resync_all_cfg || wt_cfg_changed) {
+            if resync_worktree_from_index(mut state, wi, resync_all_cfg || wt_cfg_changed || excl_changed) {
                 reparsed = reparsed + 1u64
                 if first_lane.is_empty() {
                     first_lane = state.worktrees[wi].lane_name.clone()
@@ -1455,9 +1638,17 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
         }
     }
     if reparsed == 0u64 {
-        if cfg_changed || any_wt_cfg_changed || all_cfg_changed {
+        if cfg_changed || any_wt_cfg_changed || all_cfg_changed || ext_excl_changed || excl_changed {
             let elapsed_ns = timer.elapsed_ns()
-            let trigger_file = if cfg_changed { ".git/config" } else { ".git/config.worktree" }
+            let trigger_file = if cfg_changed {
+                ".git/config"
+            } else if ext_excl_changed {
+                "core.excludesFile"
+            } else if excl_changed {
+                ".git/info/exclude"
+            } else {
+                ".git/config.worktree"
+            }
             persist_watch_alerts(
                 mut state,
                 "config_resync",
@@ -1478,7 +1669,7 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     let elapsed_ns = timer.elapsed_ns()
     let elapsed_ms = elapsed_ns / 1000000u64
     let elapsed_us = elapsed_ns / 1000u64
-    let ev_name = if cfg_changed || any_wt_cfg_changed || all_cfg_changed { "config_resync" } else { "index_resync" }
+    let ev_name = if cfg_changed || any_wt_cfg_changed || all_cfg_changed || ext_excl_changed { "config_resync" } else { "index_resync" }
     persist_watch_alerts(mut state, ev_name, first_lane, "", reparsed, elapsed_ms, elapsed_us, false)?
     .Some(WatchCycleResult {
         cycle: state.cycle,
@@ -1497,7 +1688,7 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
 // Git ref updates can arrive without a watched source event. Recompute the
 // merge bases and alerts together, preserving root IDs used for overflow events.
 priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
     let tip = local_tip(checkout(state.repo_path), state.base_ref)
     if tip.is_empty() {
         let (_, sha) = try {
@@ -1914,6 +2105,7 @@ priv fn update_single_file_impl(
             // or hold newly created descendants; FIFOs/sockets drop cleanly.
             if !(st.kind is std.sys.FileKind.File) {
                 if st.kind is std.sys.FileKind.Dir {
+                    let _ = state.worktrees[wt_idx].ignored_untracked.remove(rel_path)
                     return sync_dir_in_cache(
                         mut state,
                         wt_idx,
@@ -1930,6 +2122,10 @@ priv fn update_single_file_impl(
                 return removed.is_some() || rem_live
             }
             if st.len > MAX_TEXT_FILE_BYTES {
+                if !have_cached && probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) is SinglePathGitState.Clean {
+                    return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                        || state.worktrees[wt_idx].live_paths.remove(rel_path)
+                }
                 state.complete = false
                 let add_live = state.worktrees[wt_idx].live_paths.insert(rel_path.clone())
                 return state.worktrees[wt_idx].files.remove(rel_path).is_some() || add_live
@@ -1939,6 +2135,11 @@ priv fn update_single_file_impl(
     }
 
     let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
+    let cur_idx_mtime = wt_index_mtime_ns(wt_git_dir)
+    if !have_cached && cur_idx_mtime == wt_idx_mtime && state.worktrees[wt_idx].ignored_untracked.contains(rel_path) {
+        let rem_live = state.worktrees[wt_idx].live_paths.remove(rel_path)
+        return pruned_kids || rem_live
+    }
 
     let disk_exec = match file_stat {
         .Some(st) => (st.mode & 0x40u16) != 0u16,
@@ -1963,6 +2164,11 @@ priv fn update_single_file_impl(
             )
             return self_changed || pruned_kids
         }
+        if !have_cached && probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) is SinglePathGitState.Clean {
+            return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                || state.worktrees[wt_idx].live_paths.remove(rel_path)
+                || pruned_kids
+        }
         // Keep readers on live discovery when text was unavailable.
         state.complete = false
         let add_live = state.worktrees[wt_idx].live_paths.insert(rel_path.clone())
@@ -1972,7 +2178,6 @@ priv fn update_single_file_impl(
     let rem_live = state.worktrees[wt_idx].live_paths.remove(rel_path)
 
     // Fast path: duplicate filesystem event with identical content, mode, and index state -> skip re-parse!
-    let cur_idx_mtime = wt_index_mtime_ns(wt_git_dir)
     if have_cached && !cached_deleted && cached_skip is FileSkipKind.None
         && cur_opt == cached_cur && disk_exec == cached_exec && cur_idx_mtime == wt_idx_mtime {
         return pruned_kids || rem_live
@@ -1982,6 +2187,32 @@ priv fn update_single_file_impl(
         move cached_base
     } else {
         load_single_base_blob(mut state, merge_base, rel_path)
+    }
+
+    // Because the OS watcher runs with gitignore=false (so tracked files matched by .gitignore
+    // always emit events), verify newly-seen untracked files not in merge_base against Git once
+    // and cache genuinely ignored untracked paths until index/gitignore/config resyncs.
+    if !have_cached && base_opt.is_none() {
+        match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
+            .Clean => {
+                if cur_idx_mtime == wt_idx_mtime {
+                    let _ = state.worktrees[wt_idx].ignored_untracked.insert(rel_path.clone())
+                }
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some() || pruned_kids || rem_live
+            },
+            .Dirty(kind) => {
+                let updated = build_cached_file(mut state.blobs, rel_path, kind, true, .None, cur_opt)
+                updated.disk_exec = disk_exec
+                state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                return true
+            },
+            .Committed(kind) => {
+                let updated = build_cached_file(mut state.blobs, rel_path, kind, false, .None, cur_opt)
+                updated.disk_exec = disk_exec
+                state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
+                return true
+            },
+        }
     }
 
     // When disk bytes equal merge_base, NEVER assume clean without checking mode and staged index!
@@ -2044,7 +2275,7 @@ priv fn update_single_file_impl(
 pub fn watch_state_apply_events(
     mut state: WatchState,
     events: Vec<watch.Event>,
-) -> WatchCycleResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+) -> WatchCycleResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
     if worktrees_head_changed(state) {
         if refresh_watch_base(mut state)? is .Some(cyc) {
             return cyc
@@ -2067,7 +2298,8 @@ pub fn watch_state_apply_events(
     let resync_all_worktrees = false
     let cfg_changed = false
     let cur_excl = common_exclude_stamp(state.common)
-    if cur_excl != state.exclude_stamp {
+    let excl_changed = cur_excl != state.exclude_stamp
+    if excl_changed {
         state.exclude_stamp = move cur_excl
         resync_all_worktrees = true
     }
@@ -2077,11 +2309,6 @@ pub fn watch_state_apply_events(
         resync_all_worktrees = true
         cfg_changed = true
     }
-    let cur_all_cfg = combined_config_stamp(state.common)
-    let all_cfg_changed = cur_all_cfg != state.config_stamp
-    if all_cfg_changed {
-        state.config_stamp = move cur_all_cfg
-    }
     for wi in 0..state.worktrees.len() {
         let wt_cfg = worktree_config_stamp(state.worktrees[wi].git_dir)
         if wt_cfg != state.worktrees[wi].worktree_config_stamp {
@@ -2089,7 +2316,25 @@ pub fn watch_state_apply_events(
             config_wts.insert(wi)
         }
     }
-    if all_cfg_changed && !cfg_changed && config_wts.is_empty() {
+    let cur_ext_excl = external_exclude_stamp(state.exclude_files)
+    let ext_excl_changed = cur_ext_excl != state.external_exclude_stamp
+    if ext_excl_changed {
+        resync_all_worktrees = true
+    }
+    if cfg_changed || !config_wts.is_empty() || ext_excl_changed {
+        state.exclude_files = resolve_watch_exclude_files(
+            state.repo_path,
+            state.common,
+            watch_worktree_paths(state),
+        )
+        state.external_exclude_stamp = external_exclude_stamp(state.exclude_files)
+    }
+    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    if all_cfg_changed {
+        state.config_stamp = move cur_all_cfg
+    }
+    if all_cfg_changed && !cfg_changed && config_wts.is_empty() && !excl_changed {
         resync_all_worktrees = true
         cfg_changed = true
     }
@@ -2160,11 +2405,17 @@ pub fn watch_state_apply_events(
 
     if resync_all_worktrees {
         for wi in 0..state.worktrees.len() {
-            if resync_worktree_from_index(mut state, wi, cfg_changed || config_wts.contains(wi)) {
+            if resync_worktree_from_index(mut state, wi, cfg_changed || config_wts.contains(wi) || ext_excl_changed || excl_changed) {
                 files_reparsed = files_reparsed + 1u64
                 if first_lane.is_empty() {
                     first_lane = state.worktrees[wi].lane_name.clone()
-                    first_file = if cfg_changed { ".git/config" } else { ".git/info/exclude" }
+                    first_file = if cfg_changed {
+                        ".git/config"
+                    } else if ext_excl_changed {
+                        "core.excludesFile"
+                    } else {
+                        ".git/info/exclude"
+                    }
                 }
             }
         }
@@ -2212,8 +2463,16 @@ pub fn watch_state_apply_events(
     // If every event in the batch was secret-fenced, ignored, or a no-op duplicate: zero work & zero leaks!
     if files_reparsed == 0u64 {
         let elapsed_ns = timer.elapsed_ns()
-        if cfg_changed || !config_wts.is_empty() || all_cfg_changed {
-            let trigger_file = if cfg_changed { ".git/config" } else { ".git/config.worktree" }
+        if cfg_changed || !config_wts.is_empty() || all_cfg_changed || ext_excl_changed || excl_changed {
+            let trigger_file = if cfg_changed {
+                ".git/config"
+            } else if ext_excl_changed {
+                "core.excludesFile"
+            } else if excl_changed {
+                ".git/info/exclude"
+            } else {
+                ".git/config.worktree"
+            }
             persist_watch_alerts(
                 mut state,
                 "config_resync",
@@ -2341,15 +2600,45 @@ pub fn format_watch_cycle_line(res: WatchCycleResult) -> str {
     out.to_str() ?? ""
 }
 
+priv fn close_signal_watcher(move sw_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move sw_opt is .Some(sw) {
+        let _closed = try std.sys.Signals.close(move sw)
+    }
+}
+
+priv fn signal_watcher_fired(sw_opt: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match sw_opt {
+        .Some(sw) => match try std.sys.Signals.try_recv(sw) {
+            .Ok(.Some(_)) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
 pub fn run_watch_daemon(
     opts: WatchOptions,
-) -> WatchRunSummary needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { WatchError } {
-    let (state, init_res) = watch_state_init(
+) -> WatchRunSummary needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals } fails { WatchError } {
+    // Open SIGTERM/SIGINT watcher BEFORE publishing initial snapshot/heartbeat so even an immediate
+    // signal right after startup resets heartbeat to "0" cleanly.
+    let sig_watcher: Option<std.sys.SignalWatcher> = if opts.once {
+        .None
+    } else {
+        try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
+    }
+    let init_pair = try watch_state_init(
         opts.repo_path,
         opts.base_ref,
         opts.base_explicit,
         opts.alerts_dir,
-    )?
+    )
+    let (state, init_res) = match move init_pair {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            close_signal_watcher(move sig_watcher)
+            fail e
+        },
+    }
 
     if opts.json_mode {
         let line = std.json.encode(init_res)
@@ -2359,7 +2648,8 @@ pub fn run_watch_daemon(
         let _w = try std.sys.Stdio.write_out(format_watch_cycle_line(init_res))
     }
 
-    if opts.once {
+    if opts.once || signal_watcher_fired(sig_watcher) {
+        close_signal_watcher(move sig_watcher)
         write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "0")?
         return WatchRunSummary {
             version: version(),
@@ -2378,15 +2668,20 @@ pub fn run_watch_daemon(
         }
     }
 
+    // Keep OS-level .gitignore filtering disabled so tracked files matched by .gitignore
+    // always emit change events; untracked gitignored paths are filtered in watch_state_apply_events.
     let cfg = watch.Config {
         ignore: watch_ignore_patterns(),
         coalesce_ms: opts.debounce_ms,
-        gitignore: true,
+        gitignore: false,
     }
-    let watcher = try {
-        watch.Watch.open(move cfg)?
-    } catch {
-        e => fail WatchError.Io { message: "failed to open filesystem watcher: $e" }
+    let watcher = match try watch.Watch.open(move cfg) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            close_signal_watcher(move sig_watcher)
+            let _hb = try write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "0")
+            fail WatchError.Io { message: "failed to open filesystem watcher: $e" }
+        },
     }
 
     for wi in 0..state.worktrees.len() {
@@ -2404,6 +2699,9 @@ pub fn run_watch_daemon(
     let loop_err: Option<WatchError> = .None
 
     while true {
+        if signal_watcher_fired(sig_watcher) {
+            break
+        }
         if (try publish_heartbeat(state)) is .Err(e) {
             loop_err = .Some(move e)
             break
@@ -2417,15 +2715,18 @@ pub fn run_watch_daemon(
                 break
             }
             let rem = opts.timeout_ms - spent
-            std.num.min(rem, 200u64)
+            std.num.min(rem, 100u64)
         } else {
-            200u64
+            100u64
         }
 
         let batch: Vec<watch.Event> = []
         let nb_res = try watcher.next_batch(mut batch, wait_ms)
         if nb_res is .Err(e) {
             loop_err = .Some(WatchError.Io { message: "watcher poll failed: $e" })
+            break
+        }
+        if signal_watcher_fired(sig_watcher) {
             break
         }
 
@@ -2504,37 +2805,6 @@ pub fn run_watch_daemon(
         }
 
         if !batch.is_empty() {
-            let batch_touched_gitignore = for ev in batch {
-                if ev.path.ends_with("/.gitignore") || ev.path == ".gitignore" {
-                    break true
-                }
-            } else {
-                false
-            }
-            if batch_touched_gitignore {
-                let new_cfg = watch.Config {
-                    ignore: watch_ignore_patterns(),
-                    coalesce_ms: opts.debounce_ms,
-                    gitignore: true,
-                }
-                match try watch.Watch.open(move new_cfg) {
-                    .Ok(nw) => {
-                        watcher.close()
-                        watcher = move nw
-                        state.root_id_to_wt = Map.new()
-                        for wi in 0..state.worktrees.len() {
-                            let root_path = state.worktrees[wi].canonical_path.clone()
-                            if watcher.attach(root_path) is .Some(rid) {
-                                state.root_id_to_wt.insert(rid, wi)
-                            } else { state.complete = false }
-                        }
-                    },
-                    .Err(e) => {
-                        loop_err = .Some(WatchError.Io { message: "failed to reopen filesystem watcher: $e" })
-                        break
-                    },
-                }
-            }
             let apply_res = try watch_state_apply_events(mut state, batch)
             match move apply_res {
                 .Ok(cyc) => {
@@ -2560,6 +2830,7 @@ pub fn run_watch_daemon(
     }
 
     watcher.close()
+    close_signal_watcher(move sig_watcher)
     write_atomic_str(std.path.join(state.alerts_dir, "heartbeat"), "0")?
     if loop_err is .Some(err) {
         fail err

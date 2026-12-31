@@ -265,7 +265,7 @@ test "watch_live_fsevents_kernel_event_and_alerts_query" {
         let cfg = watch.Config {
             ignore: watch_ignore_patterns(),
             coalesce_ms: 50u64,
-            gitignore: true,
+            gitignore: false,
         }
         let watcher = watch.Watch.open(move cfg)?
         defer { watch.Watch.close(move watcher) }
@@ -481,7 +481,12 @@ test "claim_check_rejects_empty_parsed_files_selector" {
             ["claim-check", "--repo", repo.clone(), "--files", " , , ", "--fail-on-conflict", "--json"],
             ["claim-check", "--repo", repo.clone(), "--files=,", "--json"],
             ["claim-check", "--repo", repo.clone(), "--file", " , ", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files", "a.txt", "--files", ",", "--fail-on-conflict", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files", "a.txt,", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files", ",a.txt", "--json"],
+            ["claim-check", "--repo", repo.clone(), "--files", "a.txt,,b.txt", "--json"],
             ["claim", "--hold", "--repo", repo.clone(), "--files", ",", "--json"],
+            ["claim", "--hold", "--repo", repo.clone(), "--files", "a.txt", "--files", ",", "--json"],
         ]
         for args in cases {
             provide { std.sys.Stdio.Capture } {
@@ -492,6 +497,16 @@ test "claim_check_rejects_empty_parsed_files_selector" {
                 assert(out.contains("\"error\""))
                 assert(err.contains("--files"))
             }
+        }
+        // `watch --repo missing --once --json` must exit 2 with structured JSON matching scan/claim-check.
+        provide { std.sys.Stdio.Capture } {
+            let missing_repo = tmp.join("missing-watch-repo")?
+            let code = checked_cli(["watch", "--repo", missing_repo, "--once", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert(code == 2u8)
+            assert(out.contains("\"error\"") && out.contains("\"severity\":\"error\""))
+            assert(!err.is_empty())
         }
         // Fenced-only selector is valid CLI input (still reports 0 conflicts + skipped secret).
         provide { std.sys.Stdio.Capture } {
@@ -1067,5 +1082,295 @@ test "watch_worktree_config_pre_poll_invalidation" {
         assert(cyc_unrel.is_none())
         let post_unrel = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
         assert(post_unrel.source == "alerts_cache" && post_unrel.matches.is_empty())
+    }
+}
+
+test "watch_tracked_file_matched_by_gitignore_live_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_tracked_gi_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "f"), "original\n")?
+        wt_commit(repo, "track f")?
+        wt_add(repo, peer, "peer")?
+
+        // Exact P1 #1 repro: `f` is already tracked; ignore `f` (and untracked `u`) in peer/.gitignore,
+        // start live OS watcher, then modify `peer/f` and create untracked ignored `peer/u`.
+        wt_write(std.path.join(peer, ".gitignore"), "f\nu\n")?
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+
+        let cfg = watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: false,
+        }
+        let watcher = watch.Watch.open(move cfg)?
+        defer { watch.Watch.close(move watcher) }
+        for wt in state.worktrees {
+            let _rid = watcher.attach(wt.canonical_path)
+        }
+
+        // Untracked ignored file `u` must NOT trigger a false conflict
+        wt_write(std.path.join(peer, "u"), "ignored content\n")?
+        // Tracked file `f` matched by `.gitignore` MUST trigger a conflict matching live
+        wt_write(std.path.join(peer, "f"), "changed\n")?
+
+        let detected = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_f = run_claim_check_par(audit_claim(repo, alerts, "f"))
+            if r_f.source == "alerts_cache" && r_f.matches.len() == 1u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        assert(detected)
+
+        let live_f = run_claim_check_par(audit_claim(repo, "", "f"))
+        let cached_f = run_claim_check_par(audit_claim(repo, alerts, "f"))
+        assert(live_f.matches.len() == 1u64 && cached_f.source == "alerts_cache" && cached_f.matches.len() == 1u64)
+
+        let cached_u = run_claim_check_par(audit_claim(repo, alerts, "u"))
+        assert(cached_u.source == "alerts_cache" && cached_u.matches.is_empty())
+
+        let cli_ok = provide { std.sys.Stdio.Capture } {
+            let c_live = checked_cli(["claim-check", "--repo", repo.clone(), "--files", "f", "--fail-on-conflict", "--json"])
+            let c_cache = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "f", "--fail-on-conflict", "--json"])
+            let c_u = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "u", "--fail-on-conflict", "--json"])
+            c_live == 1u8 && c_cache == 1u8 && c_u == 0u8
+        }
+        assert(cli_ok)
+
+        // Reverting `peer/f` clears back to clean alerts_cache
+        wt_write(std.path.join(peer, "f"), "original\n")?
+        let cleared = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_f = run_claim_check_par(audit_claim(repo, alerts, "f"))
+            if r_f.source == "alerts_cache" && r_f.matches.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        assert(cleared)
+    }
+}
+
+test "watch_external_core_excludes_file_resync_and_invalidation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_ext_excl_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        let excl = tmp.join("exclude")?
+        let excl2 = tmp.join("exclude2")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "keep.txt"), "base\n")?
+        wt_commit(repo, "base")?
+        wt_add(repo, peer, "peer")?
+
+        // Exact P1 #2 repro: configure external core.excludesFile ignoring `g`, create `peer/g`, start watch.
+        let _cfg = wt_git_ok(repo, ["config", "core.excludesFile", excl.clone()])?
+        wt_write(excl, "g\n")?
+        wt_write(std.path.join(peer, "g"), "content\n")?
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+        let init_r = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(init_r.source == "alerts_cache" && init_r.matches.is_empty())
+
+        // Truncate external exclude file (`: > exclude`): immediate pre-poll invalidation -> live_scan exit 1.
+        wt_write(excl, "")?
+        let pre_trunc = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(pre_trunc.source == "live_scan" && pre_trunc.matches.len() == 1u64)
+        let pre_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "g", "--fail-on-conflict", "--json"])
+        }
+        assert(pre_code == 1u8)
+
+        // Post-poll resync: alerts_cache warms back up reporting `g` (exit 1).
+        let cyc_trunc = refresh_watch_indexes(mut state)?
+        assert(cyc_trunc.is_some())
+        let post_trunc = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(post_trunc.source == "alerts_cache" && post_trunc.matches.len() == 1u64)
+
+        // Re-ignore `g` in external exclude file -> immediate pre-poll clear + warm post-poll clear.
+        wt_write(excl, "g\n")?
+        let pre_reign = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(pre_reign.source == "live_scan" && pre_reign.matches.is_empty())
+        let cyc_reign = refresh_watch_indexes(mut state)?
+        assert(cyc_reign.is_some())
+        let post_reign = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(post_reign.source == "alerts_cache" && post_reign.matches.is_empty())
+
+        // Switch core.excludesFile to a second file while watching, then truncate the second file.
+        wt_write(excl2, "g\n")?
+        let _cfg2 = wt_git_ok(repo, ["config", "core.excludesFile", excl2.clone()])?
+        let _cyc_sw = refresh_watch_indexes(mut state)?
+        let warm2 = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(warm2.source == "alerts_cache" && warm2.matches.is_empty())
+
+        wt_write(excl2, "")?
+        let pre_trunc2 = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(pre_trunc2.source == "live_scan" && pre_trunc2.matches.len() == 1u64)
+        let cyc_trunc2 = refresh_watch_indexes(mut state)?
+        assert(cyc_trunc2.is_some())
+        let post_trunc2 = run_claim_check_par(audit_claim(repo, alerts, "g"))
+        assert(post_trunc2.source == "alerts_cache" && post_trunc2.matches.len() == 1u64)
+    }
+}
+
+test "watch_dead_pid_and_signal_shutdown_invalidates_snapshot" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_pid_sig_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "keep.txt"), "base\n")?
+        wt_commit(repo, "base")?
+        wt_add(repo, peer, "peer")?
+
+        let (_state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(pid_is_alive(std.sys.Process.pid().to_i64()))
+        let warm = run_claim_check_par(audit_claim(repo, alerts, "h"))
+        assert(warm.source == "alerts_cache" && warm.matches.is_empty())
+
+        // Obtain a guaranteed-dead PID from an already-exited subshell.
+        let pid_out = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", r#"echo $$"#],
+            cwd: repo.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let dead_pid = std.num.parse_i64(pid_out.stdout.trim()) ?? 0i64
+        assert(dead_pid > 0i64 && !pid_is_alive(dead_pid))
+
+        // Simulate SIGKILL / ungraceful watcher exit: heartbeat is still fresh, but watcher_pid is dead!
+        let sum_path = std.path.join(alerts, "summary.json")
+        let summary = std.json.decode<WatchSummaryFile>(std.sys.Fs.read_text(sum_path)?)?
+        assert(summary.watcher_pid == std.sys.Process.pid().to_i64())
+        summary.watcher_pid = dead_pid
+        wt_write(sum_path, std.json.encode(summary))?
+        wt_write(std.path.join(peer, "h"), "content\n")?
+
+        // Immediate claim-check MUST reject stale snapshot and fall back to live_scan exit 1 (0s stale window).
+        let after_dead = run_claim_check_par(audit_claim(repo, alerts, "h"))
+        assert(after_dead.source == "live_scan" && after_dead.matches.len() == 1u64)
+        let exit_dead = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts.clone(), "--files", "h", "--fail-on-conflict", "--json"])
+        }
+        assert(exit_dead == 1u8)
+
+        // Suspenders: SIGTERM and SIGINT in run_watch_daemon cleanly exit and reset heartbeat to "0".
+        for sig in [std.sys.Signal.Term, std.sys.Signal.Int] {
+            let sig_alerts = tmp.join("sig-alerts-${sig.number()}")?
+            provide { std.sys.Signals.Test, std.sys.Stdio.Capture } {
+                std.sys.Signals.Test.inject(sig)
+                let _sum = run_watch_daemon(WatchOptions {
+                    repo_path: repo.clone(),
+                    base_ref: "main",
+                    base_explicit: true,
+                    alerts_dir: sig_alerts.clone(),
+                    debounce_ms: 50u64,
+                    once: false,
+                    max_cycles: 0u64,
+                    timeout_ms: 5_000u64,
+                    json_mode: true,
+                })?
+            }
+            let hb = (std.sys.Fs.read_text(std.path.join(sig_alerts, "heartbeat")) ?? "").trim()
+            assert(hb == "0")
+        }
+    }
+}
+
+test "worktree_trailing_space_path_all_commands_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_wt_trail_sp_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let side = tmp.join("side ")?
+        let alerts = tmp.join("alerts")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "shared.py"), "def f():\n    return 1\n")?
+        wt_commit(repo, "base")?
+
+        let _wt = wt_git_ok(repo, ["worktree", "add", "-qb", "side", "../side "])?
+        assert(std.sys.Fs.exists(side)?)
+
+        // Verify raw porcelain -z parser preserves the exact trailing space.
+        let raw_out = wt_git_ok(repo, ["worktree", "list", "--porcelain", "-z"])?
+        let parsed = parse_worktree_porcelain(raw_out)
+        assert(parsed.len() == 2u64)
+        let saw_space_wt = for w in parsed {
+            if w.path.ends_with("/side ") { break true }
+        } else {
+            false
+        }
+        assert(saw_space_wt)
+
+        // Create overlapping edits in both `repo` and `side ` + a peer-only file in `side `.
+        wt_write(std.path.join(repo, "shared.py"), "def f():\n    return 10\n")?
+        wt_write(std.path.join(side, "shared.py"), "def f():\n    return 20\n")?
+        wt_write(std.path.join(side, "only_side.txt"), "peer edit\n")?
+
+        // 1. `scan` sees 0 prunable_skipped and detects the TEXT_CONFLICT!
+        let report = run_scan(repo, "main", true)?
+        assert(report.stats.prunable_skipped == 0u64)
+        assert(report.stats.active_worktrees == 2u64)
+        assert(!report.alerts.is_empty())
+
+        // 2. `claim-check` (live AND cached) detects both `shared.py` and `only_side.txt`!
+        let live_claim = run_claim_check_par(audit_claim(repo, "", "only_side.txt"))
+        assert(live_claim.error.is_empty() && live_claim.matches.len() == 1u64)
+
+        let (_st, _init) = watch_state_init(repo, "main", true, alerts)?
+        let cached_claim = run_claim_check_par(audit_claim(repo, alerts, "only_side.txt"))
+        assert(cached_claim.source == "alerts_cache" && cached_claim.matches.len() == 1u64)
+
+        // 3. `watch --once` exits 0 and records both worktrees + alert in summary.json!
+        let once_alerts = tmp.join("alerts-once")?
+        let watch_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["watch", "--repo", repo.clone(), "--alerts-dir", once_alerts.clone(), "--once", "--json"])
+        }
+        assert(watch_code == 0u8)
+        let q = query_alerts(once_alerts, "", "")?
+        assert(!q.alerts.is_empty())
+        let scan_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", repo.clone(), "--fail-on-conflict", "--json"])
+        }
+        let claim_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--files", "only_side.txt", "--fail-on-conflict", "--json"])
+        }
+        assert(scan_code == 1u8 && claim_code == 1u8)
     }
 }

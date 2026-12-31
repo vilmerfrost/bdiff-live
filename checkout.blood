@@ -37,6 +37,19 @@ priv fn resolve_at(folder: str, raw: str) -> str needs { std.sys.Fs } {
     resolve_longest_ancestor(path)
 }
 
+priv fn strip_trailing_line_endings(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
 priv fn checkout(path: str) -> Checkout needs { std.sys.Fs } {
     let caller = resolve_longest_ancestor(path)
     let root = caller.clone()
@@ -46,10 +59,10 @@ priv fn checkout(path: str) -> Checkout needs { std.sys.Fs } {
             let dir = std.sys.Fs.resolve(marker) ?? marker.clone()
             let common = dir.clone()
             if st.kind is .File {
-                let ptr = (read_disk_text_safe_bounded(marker, 8192) ?? "").trim()
+                let ptr = strip_trailing_line_endings(read_disk_text_safe_bounded(marker, 8192) ?? "")
                 if ptr.starts_with("gitdir: ") {
-                    dir = resolve_at(root, ptr[8..ptr.len()].trim())
-                    let rel = (read_disk_text_safe_bounded(std.path.join(dir, "commondir"), 8192) ?? "").trim()
+                    dir = resolve_at(root, ptr[8..ptr.len()].clone())
+                    let rel = strip_trailing_line_endings(read_disk_text_safe_bounded(std.path.join(dir, "commondir"), 8192) ?? "")
                     common = if rel.is_empty() { dir.clone() } else { resolve_at(dir, rel) }
                 }
             }
@@ -281,11 +294,20 @@ priv fn watched_heads(ctx: Checkout, cache: ClaimCacheFile) -> bool needs { std.
     true
 }
 
-priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn pid_is_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0i64 { return false }
+    match try std.sys.Process.kill(pid.to_u64(), 0i32) {
+        .Ok(_) => true,
+        .Err(err) => err.name() == "EPERM",
+    }
+}
+
+priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !summary.complete || summary.version != version() || ctx.common.is_empty()
         || summary.common != ctx.common || summary.registry_ns != registry_mtime(ctx.common)
-        || summary.config_stamp != combined_config_stamp(ctx.common)
-        || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha { return false }
+        || summary.config_stamp != combined_config_stamp(ctx.common, summary.exclude_files)
+        || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha
+        || !pid_is_alive(summary.watcher_pid) { return false }
     let stamp = std.sys.Fs.read_text(std.path.join(dir, "heartbeat")) ?? ""
     let ms = std.num.parse_u64(stamp) ?? 0u64
     let now = now_wall_ms()

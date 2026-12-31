@@ -137,7 +137,7 @@ Remote lanes use `host:lane` labels. Shared remote paths generate `FILE_OVERLAP`
 
 `MIGRATION_COLLISION` reports a shared 14-digit prefix on new SQL migrations or changes to the same table in ALTER, DROP or CREATE TABLE statements, including `TEMPORARY`, `UNLOGGED` and `IF [NOT] EXISTS` forms and every table of a `DROP TABLE a, b` list. A backslash before a quote ends a string in some databases and not in others, so such files are read both ways. `MANIFEST_CONTENTION` compares changed keys with different resulting values in the same file, including the scanned repository’s ci/gate.toml, `ci/gate-inputs.d/*.toml`, `pyproject.toml`, `package.json` scripts and dependencies, and `package.blood` fields and named dependencies.
 
-The release gate is `./bdiff-live torture-check --all` (20/20). It creates its own Git fixtures and can run from outside a repository.
+The release gate is `./bdiff-live torture-check --all` (`20/20`, `86/86` unit and integration tests). It creates its own Git fixtures and can run from outside a repository.
 
 ## Build
 

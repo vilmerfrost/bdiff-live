@@ -347,10 +347,10 @@ priv fn cache_base_current(opts: ClaimCheckOptions, branch: str, ctx: Checkout, 
     target == cache.base || local_tip(ctx, target) == cache.base_sha
 }
 
-// Thread-safe, zero-subprocess alerts-cache reader (`needs { Fs, Clock }` only — safe inside `fork` workers!).
+// Thread-safe, zero-subprocess alerts-cache reader (`needs { Fs, Clock, Process }` for `kill(pid, 0)` liveness — safe inside `fork` workers!).
 pub fn run_claim_check_cached_fs(
     opts: ClaimCheckOptions,
-) -> Option<ClaimCheckResult> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<ClaimCheckResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let raw_branch = strip_branch_prefix(opts.branch)
     let norm_branch = if is_secret_fenced_path(raw_branch) { "" } else { move raw_branch }
     if opts.files.is_empty() || opts.include_historical || opts.alerts_dir.is_empty() {

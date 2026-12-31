@@ -353,7 +353,7 @@ priv fn content_hash_key(text: str) -> str {
 
 priv fn parse_worktree_porcelain(stdout: str) -> Vec<RawWorktree> {
     let result: Vec<RawWorktree> = []
-    let lines = stdout.lines()
+    let records = if stdout.contains("\0") { stdout.split("\0") } else { stdout.lines() }
     let has_cur = false
     let cur_path = ""
     let cur_head = ""
@@ -362,9 +362,9 @@ priv fn parse_worktree_porcelain(stdout: str) -> Vec<RawWorktree> {
     let cur_prunable = false
     let cur_detached = false
 
-    for raw_line in lines {
-        let line = raw_line.trim()
-        if line.is_empty() {
+    for raw_rec in records {
+        let rec = if stdout.contains("\0") { raw_rec.clone() } else { strip_trailing_line_endings(raw_rec) }
+        if rec.is_empty() {
             if has_cur {
                 result.push(RawWorktree {
                     path: cur_path.clone(),
@@ -382,7 +382,7 @@ priv fn parse_worktree_porcelain(stdout: str) -> Vec<RawWorktree> {
                 cur_prunable = false
                 cur_detached = false
             }
-        } else if line.starts_with("worktree ") {
+        } else if rec.starts_with("worktree ") {
             if has_cur {
                 result.push(RawWorktree {
                     path: cur_path.clone(),
@@ -394,26 +394,27 @@ priv fn parse_worktree_porcelain(stdout: str) -> Vec<RawWorktree> {
                 })
             }
             has_cur = true
-            cur_path = line[9..line.len()].clone()
+            // Preserve exact bytes after "worktree " (including trailing spaces in directory paths).
+            cur_path = rec[9..rec.len()].clone()
             cur_head = ""
             cur_branch = ""
             cur_bare = false
             cur_prunable = false
             cur_detached = false
-        } else if line.starts_with("HEAD ") {
-            cur_head = line[5..line.len()].clone()
-        } else if line.starts_with("branch ") {
-            let full_ref = line[7..line.len()].clone()
+        } else if rec.starts_with("HEAD ") {
+            cur_head = rec[5..rec.len()].trim()
+        } else if rec.starts_with("branch ") {
+            let full_ref = rec[7..rec.len()].clone()
             if full_ref.starts_with("refs/heads/") {
                 cur_branch = full_ref[11..full_ref.len()].clone()
             } else {
                 cur_branch = move full_ref
             }
-        } else if line == "bare" {
+        } else if rec == "bare" {
             cur_bare = true
-        } else if line.starts_with("prunable") {
+        } else if rec.starts_with("prunable") {
             cur_prunable = true
-        } else if line == "detached" {
+        } else if rec == "detached" {
             cur_detached = true
         }
     }
@@ -1027,9 +1028,9 @@ priv fn worktree_gitdir_index_mtime(wt_path: str) -> i64 needs { std.sys.Fs } {
             if st.kind is std.sys.FileKind.File {
                 let txt_opt: Option<str> = try std.sys.Fs.read_text(dot_git)
                 if txt_opt is .Some(txt) {
-                    let t = txt.trim()
+                    let t = strip_trailing_line_endings(txt)
                     if t.starts_with("gitdir: ") {
-                        let raw_gd = t[8..t.len()].trim()
+                        let raw_gd = t[8..t.len()].clone()
                         let gd = if raw_gd.starts_with("/") {
                             raw_gd
                         } else {
@@ -1106,12 +1107,12 @@ priv fn discover_wave1(
 
     // Wave 1 (single parallel batch!):
     //   Slot 0: resolve base commit SHA
-    //   Slot 1: list all worktrees (`git worktree list --porcelain`)
+    //   Slot 1: list all worktrees (`git worktree list --porcelain -z`)
     //   Slot 2: collect all local branches already merged into base (`for-each-ref --merged`)
     //   Slot 3: collect committer timestamps and tree SHAs for all local branches (`for-each-ref`)
     let wave1_cmds: Vec<std.sys.Command> = [
         git_cmd(repo_path, ["rev-parse", "--verify", "$requested_base^{commit}"]),
-        git_path_cmd(repo_path, ["worktree", "list", "--porcelain"]),
+        git_path_cmd(repo_path, ["worktree", "list", "--porcelain", "-z"]),
         git_cmd(repo_path, ["for-each-ref", "--merged=$requested_base", "--format=%(objectname)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--format=%(objectname) %(committerdate:unix) %(tree) %(refname:strip=2)", "refs/heads"]),
         git_cmd(repo_path, ["for-each-ref", "--contains=$requested_base", "--format=%(objectname)", "refs/heads"]),

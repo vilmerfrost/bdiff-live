@@ -353,7 +353,7 @@ priv fn torture_prefix_qa_regressions() -> (bool, str)
 }
 
 priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
-    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let detail = "watch regression setup"
     let ok: Option<bool> = try {
         let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_reg_")?
@@ -384,7 +384,7 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
         let cfg = watch.Config {
             ignore: watch_ignore_patterns(),
             coalesce_ms: 50u64,
-            gitignore: true,
+            gitignore: false,
         }
         let watcher = watch.Watch.open(move cfg)?
         defer { watch.Watch.close(move watcher) }
@@ -496,7 +496,7 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
 }
 
 priv fn torture_watch_excluded_assets_and_file_to_dir() -> (bool, str)
-    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let detail = "excluded/file-to-dir setup"
     let ok: Option<bool> = try {
         let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_p1_")?
@@ -545,7 +545,7 @@ priv fn torture_watch_excluded_assets_and_file_to_dir() -> (bool, str)
         let cfg = watch.Config {
             ignore: watch_ignore_patterns(),
             coalesce_ms: 50u64,
-            gitignore: true,
+            gitignore: false,
         }
         let watcher = watch.Watch.open(move cfg)?
         defer { watch.Watch.close(move watcher) }
@@ -667,7 +667,7 @@ priv fn torture_watch_excluded_assets_and_file_to_dir() -> (bool, str)
 }
 
 priv fn torture_watch_gitignore_and_whitespace_claims() -> (bool, str)
-    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let detail = "gitignore/whitespace setup"
     let ok: Option<bool> = try {
         let tmp = std.r#test.TempDir.with_prefix("bdiff_t20_gi_ws_")?
@@ -691,7 +691,7 @@ priv fn torture_watch_gitignore_and_whitespace_claims() -> (bool, str)
         let cfg = watch.Config {
             ignore: watch_ignore_patterns(),
             coalesce_ms: 50u64,
-            gitignore: true,
+            gitignore: false,
         }
         let watcher = watch.Watch.open(move cfg)?
         defer { watch.Watch.close(move watcher) }
@@ -793,7 +793,7 @@ priv fn torture_watch_gitignore_and_whitespace_claims() -> (bool, str)
 }
 
 priv fn torture_watch_config_resync() -> (bool, str)
-    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let detail = "watch config setup"
     let ok: Option<bool> = try {
         let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_cfg_t20_")?
@@ -873,8 +873,249 @@ priv fn torture_watch_config_resync() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn resolve_bdiff_live_bin() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if (try std.sys.Process.self_path()) is .Ok(sp) {
+        let base = path_basename(sp)
+        if base == "bdiff-live" || base == "bdiff-live.exe" {
+            return .Some(move sp)
+        }
+    }
+    if std.sys.Fs.exists("./bdiff-live") ?? false {
+        return .Some(std.sys.Fs.resolve("./bdiff-live") ?? "./bdiff-live")
+    }
+    .None
+}
+
+priv struct SignalExitSpec {
+    bin: str,
+    repo: str,
+    peer: str,
+    alerts: str,
+    sig_name: str,
+    probe_file: str,
+    expect_hb_zero: bool,
+}
+
+priv fn torture_watch_signal_exit_bin(
+    spec: SignalExitSpec,
+) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
+    let ok: Option<bool> = try {
+        let script = r#"
+set -u
+bin="$1"; repo="$2"; alerts="$3"; sig="$4"; probe="$5"
+wp=""
+trap 'if [ -n "$wp" ]; then kill -9 "$wp" 2>/dev/null || true; wait "$wp" 2>/dev/null || true; fi' EXIT
+"$bin" watch --repo "$repo" --alerts-dir "$alerts" --debounce-ms 50 --json >/dev/null 2>&1 &
+wp=$!
+ready=0
+i=0
+while [ "$i" -lt 80 ]; do
+  if [ -s "$alerts/summary.json" ] && [ -s "$alerts/heartbeat" ]; then
+    hb=$(cat "$alerts/heartbeat" 2>/dev/null || true)
+    if [ -n "$hb" ] && [ "$hb" != "0" ]; then ready=1; break; fi
+  fi
+  sleep 0.05
+  i=$((i + 1))
+done
+if [ "$ready" -ne 1 ]; then exit 3; fi
+before=$("$bin" claim-check --repo "$repo" --alerts-dir "$alerts" --files "$probe" --json 2>/dev/null)
+case "$before" in
+  *'"source":"alerts_cache"'*) ;;
+  *) exit 4 ;;
+esac
+kill "-$sig" "$wp" 2>/dev/null || true
+wait "$wp" 2>/dev/null || true
+wp=""
+exit 0
+"#
+        let run_cmd = std.sys.Command {
+            program: "/bin/sh",
+            args: [
+                "-c",
+                script,
+                "sh",
+                spec.bin.clone(),
+                spec.repo.clone(),
+                spec.alerts.clone(),
+                spec.sig_name.clone(),
+                spec.probe_file.clone(),
+            ],
+            cwd: spec.repo.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 15_000_000_000u64,
+        }
+        let out = std.sys.Process.run_status(run_cmd)?
+        if !exit_is_ok(out.status) {
+            return false
+        }
+        let hb_ok = if spec.expect_hb_zero {
+            ((std.sys.Fs.read_text(std.path.join(spec.alerts, "heartbeat")) ?? "").trim()) == "0"
+        } else {
+            true
+        }
+        t_write(std.path.join(spec.peer, spec.probe_file), "content after signal\n")?
+        let after = run_claim_check_par(audit_claim(spec.repo, spec.alerts, spec.probe_file))
+        let cli_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", spec.repo.clone(), "--alerts-dir", spec.alerts.clone(), "--files", spec.probe_file.clone(), "--fail-on-conflict", "--json"])
+        }
+        let _rm = try std.sys.Fs.remove(std.path.join(spec.peer, spec.probe_file))
+        hb_ok && after.source == "live_scan" && after.matches.len() == 1u64 && cli_code == 1u8
+    }
+    ok ?? false
+}
+
+priv fn torture_watch_cold_stress_6_regressions() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
+    let detail = "cold stress 6 setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_t20_cs6_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+
+        // 1. P1 #1: tracked file matched by .gitignore under live OS watch
+        let r1 = tmp.join("r1")?
+        let p1 = tmp.join("p1")?
+        let a1 = tmp.join("a1")?
+        std.sys.Fs.make_dir_all(r1)?
+        t_init_repo(r1)?
+        t_write(std.path.join(r1, "f"), "base\n")?
+        t_commit(r1, "track f")?
+        t_worktree(r1, p1, "peer1")?
+        t_write(std.path.join(p1, ".gitignore"), "f\nign_u\n")?
+        let (st1, _i1) = watch_state_init(r1, "main", true, a1)?
+        let w1 = watch.Watch.open(watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: false,
+        })?
+        defer { watch.Watch.close(move w1) }
+        for wt in st1.worktrees { let _rid = w1.attach(wt.canonical_path) }
+        t_write(std.path.join(p1, "ign_u"), "ignored\n")?
+        t_write(std.path.join(p1, "f"), "changed\n")?
+        let p1_ok = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = w1.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() { let _c = watch_state_apply_events(mut st1, batch)? }
+            let rf = run_claim_check_par(audit_claim(r1, a1, "f"))
+            let ru = run_claim_check_par(audit_claim(r1, a1, "ign_u"))
+            if rf.source == "alerts_cache" && rf.matches.len() == 1u64
+                && ru.source == "alerts_cache" && ru.matches.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        let p1_cli = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", r1.clone(), "--alerts-dir", a1.clone(), "--files", "f", "--fail-on-conflict", "--json"]) == 1u8
+        }
+
+        // 2. P1 #2: external core.excludesFile truncation under live watch
+        let r2 = tmp.join("r2")?
+        let p2 = tmp.join("p2")?
+        let a2 = tmp.join("a2")?
+        let excl = tmp.join("exclude")?
+        std.sys.Fs.make_dir_all(r2)?
+        t_init_repo(r2)?
+        t_write(std.path.join(r2, "keep.txt"), "base\n")?
+        t_commit(r2, "base")?
+        t_worktree(r2, p2, "peer2")?
+        let _ecfg = t_git(r2, ["config", "core.excludesFile", excl.clone()])?
+        t_write(excl, "g\n")?
+        t_write(std.path.join(p2, "g"), "content\n")?
+        let (st2, _i2) = watch_state_init(r2, "main", true, a2)?
+        let p2_init = run_claim_check_par(audit_claim(r2, a2, "g"))
+        t_write(excl, "")?
+        let p2_pre = run_claim_check_par(audit_claim(r2, a2, "g"))
+        let p2_cyc = refresh_watch_indexes(mut st2)?
+        let p2_post = run_claim_check_par(audit_claim(r2, a2, "g"))
+        let p2_ok = p2_init.source == "alerts_cache" && p2_init.matches.is_empty()
+            && p2_pre.source == "live_scan" && p2_pre.matches.len() == 1u64
+            && p2_cyc.is_some() && p2_post.source == "alerts_cache" && p2_post.matches.len() == 1u64
+
+        // 3. P1 #3: immediate post-SIGTERM, post-SIGINT, and post-SIGKILL invalidation (0s stale window)
+        let r3 = tmp.join("r3")?
+        let p3 = tmp.join("p3")?
+        std.sys.Fs.make_dir_all(r3)?
+        t_init_repo(r3)?
+        t_write(std.path.join(r3, "keep.txt"), "base\n")?
+        t_commit(r3, "base")?
+        t_worktree(r3, p3, "peer3")?
+        let p3_ok = match resolve_bdiff_live_bin() {
+            .Some(bin) => {
+                let term_ok = torture_watch_signal_exit_bin(SignalExitSpec {
+                    bin: bin.clone(), repo: r3.clone(), peer: p3.clone(), alerts: tmp.join("a3-term")?,
+                    sig_name: "TERM", probe_file: "h_term", expect_hb_zero: true,
+                })
+                let int_ok = torture_watch_signal_exit_bin(SignalExitSpec {
+                    bin: bin.clone(), repo: r3.clone(), peer: p3.clone(), alerts: tmp.join("a3-int")?,
+                    sig_name: "INT", probe_file: "h_int", expect_hb_zero: true,
+                })
+                let kill_ok = torture_watch_signal_exit_bin(SignalExitSpec {
+                    bin: bin.clone(), repo: r3.clone(), peer: p3.clone(), alerts: tmp.join("a3-kill")?,
+                    sig_name: "KILL", probe_file: "h_kill", expect_hb_zero: false,
+                })
+                term_ok && int_ok && kill_ok
+            },
+            .None => {
+                let a3 = tmp.join("a3-dead")?
+                let (_st3, _i3) = watch_state_init(r3, "main", true, a3)?
+                let pid_out = std.sys.Process.run_status(std.sys.Command {
+                    program: "/bin/sh",
+                    args: ["-c", r#"echo $$"#],
+                    cwd: r3.clone(),
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 5_000_000_000u64,
+                })?
+                let dead_pid = std.num.parse_i64(pid_out.stdout.trim()) ?? 0i64
+                let sp = std.path.join(a3, "summary.json")
+                let sum = std.json.decode<WatchSummaryFile>(std.sys.Fs.read_text(sp)?)?
+                sum.watcher_pid = dead_pid
+                t_write(sp, std.json.encode(sum))?
+                t_write(std.path.join(p3, "h_dead"), "content\n")?
+                let after = run_claim_check_par(audit_claim(r3, a3, "h_dead"))
+                dead_pid > 0i64 && after.source == "live_scan" && after.matches.len() == 1u64
+            },
+        }
+
+        // 4. P1 #4: trailing whitespace worktree path (`../side `) across claim-check, scan, watch --once
+        let r4 = tmp.join("r4")?
+        let side = tmp.join("side ")?
+        let a4 = tmp.join("a4")?
+        std.sys.Fs.make_dir_all(r4)?
+        t_init_repo(r4)?
+        t_write(std.path.join(r4, "shared.py"), "x = 1\n")?
+        t_commit(r4, "base")?
+        let _wt4 = t_git(r4, ["worktree", "add", "-qb", "side", "../side "])?
+        t_write(std.path.join(r4, "shared.py"), "x = 2\n")?
+        t_write(std.path.join(side, "shared.py"), "x = 3\n")?
+        let scan4 = run_scan(r4, "main", true)?
+        let p4_cli = provide { std.sys.Stdio.Capture } {
+            let c_claim = checked_cli(["claim-check", "--repo", r4.clone(), "--files", "shared.py", "--fail-on-conflict", "--json"])
+            let c_scan = checked_cli(["scan", "--repo", r4.clone(), "--fail-on-conflict", "--json"])
+            let c_watch = checked_cli(["watch", "--repo", r4.clone(), "--alerts-dir", a4.clone(), "--once", "--json"])
+            c_claim == 1u8 && c_scan == 1u8 && c_watch == 0u8
+        }
+        let q4 = query_alerts(a4, "", "")?
+        let p4_ok = scan4.stats.prunable_skipped == 0u64 && !scan4.alerts.is_empty() && p4_cli && !q4.alerts.is_empty()
+
+        // 5. Q5 CLI hygiene: `--files ,`, `--files f --files ,`, and `watch --repo missing --once --json` exit 2
+        let q5_ok = provide { std.sys.Stdio.Capture } {
+            let c_comma = checked_cli(["claim-check", "--repo", r4.clone(), "--files", ",", "--json"])
+            let c_mixed = checked_cli(["claim-check", "--repo", r4.clone(), "--files", "shared.py", "--files", ",", "--json"])
+            let c_watch_miss = checked_cli(["watch", "--repo", tmp.join("missing-repo")?, "--once", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            c_comma == 2u8 && c_mixed == 2u8 && c_watch_miss == 2u8 && out.contains("\"severity\":\"error\"")
+        }
+
+        detail = "p1=${p1_ok && p1_cli} p2=$p2_ok p3=$p3_ok p4=$p4_ok q5=$q5_ok"
+        p1_ok && p1_cli && p2_ok && p3_ok && p4_ok && q5_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
-    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
     let detail = "fixture setup"
     let passed: Option<bool> = try {
@@ -954,10 +1195,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
         let (p1_ok, p1_detail) = torture_watch_excluded_assets_and_file_to_dir()
         let (gi_ws_ok, gi_ws_detail) = torture_watch_gitignore_and_whitespace_claims()
         let (cfg_ok, cfg_detail) = torture_watch_config_resync()
+        let (cs6_ok, cs6_detail) = torture_watch_cold_stress_6_regressions()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail) cfg=($cfg_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail) cfg=($cfg_detail) cs6=($cs6_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok && cfg_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok && cfg_ok && cs6_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

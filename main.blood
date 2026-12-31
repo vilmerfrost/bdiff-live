@@ -138,7 +138,7 @@ priv fn default_alerts_dir_for_repo(repo_path: str) -> str needs { std.sys.Fs, s
     std.path.join(clean_tmp, "bdiff-live-alerts-$h")
 }
 
-priv fn run_watch_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn run_watch_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let repo_path = "."
     let base_ref = "main"
     let base_explicit = false
@@ -300,25 +300,12 @@ priv fn run_watch_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, 
         let _summary = run_watch_daemon(opts)?
         0u8
     } catch {
-        WatchError.Scan(ScanError.InvalidRepo { path, reason }) => {
-            std.sys.Stdio.eprintln("bdiff-live watch: invalid repo '$path': $reason")
-            1u8
-        },
-        WatchError.Scan(ScanError.InvalidBase { base_ref, reason }) => {
-            std.sys.Stdio.eprintln("bdiff-live watch: invalid base '$base_ref': $reason")
-            1u8
-        },
-        WatchError.Scan(ScanError.GitFailed { message }) => {
-            std.sys.Stdio.eprintln("bdiff-live watch: $message")
-            1u8
-        },
+        WatchError.Scan(err) => cli_problem(json_mode, claim_check_failed("", move err).error),
         WatchError.InvalidAlertsDir { path, reason } => {
-            std.sys.Stdio.eprintln("bdiff-live watch: invalid --alerts-dir '$path': $reason")
-            2u8
+            cli_problem(json_mode, "invalid --alerts-dir '$path': $reason")
         },
         WatchError.Io { message } => {
-            std.sys.Stdio.eprintln("bdiff-live watch: $message")
-            1u8
+            cli_problem(json_mode, message)
         },
     }
 }
@@ -559,17 +546,21 @@ priv fn run_claim_check_cli_inner(args: Vec<str>, parallel: bool) -> u8 needs { 
     }
 
     if files_explicit {
-        let has_nonempty_path = false
+        let has_empty_item = files.is_empty()
         for raw in files {
+            if raw.trim().is_empty() {
+                has_empty_item = true
+                break
+            }
             for part in raw.split(",") {
-                if !part.trim().is_empty() {
-                    has_nonempty_path = true
+                if part.trim().is_empty() {
+                    has_empty_item = true
                     break
                 }
             }
-            if has_nonempty_path { break }
+            if has_empty_item { break }
         }
-        if !has_nonempty_path {
+        if has_empty_item {
             std.sys.Stdio.eprintln("bdiff-live ${args[0]}: empty --files selector")
             return usage_error(args)
         }
@@ -825,7 +816,7 @@ priv fn write_text_report_streaming(report: ScanReport) needs { std.sys.Stdio } 
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     if args.is_empty() {
         write_stdout_str(usage_text())
         return 0u8
@@ -1078,7 +1069,7 @@ priv fn usage_error(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     2u8
 }
 
-priv fn checked_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn checked_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     if args.len() > 1 && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") && args[1] != "--help" {
         std.sys.Stdio.eprintln("unexpected version argument ${args[1]}")
         return usage_error(args)
