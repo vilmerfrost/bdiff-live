@@ -198,6 +198,7 @@ pub struct CachedWorktree {
     pub alert_file_rel: str,
     pub last_alert_sig: str,
     pub files: Map<str, CachedFile>,
+    pub live_paths: Set<str> = Set.new(),
 }
 
 pub struct WatchState {
@@ -335,6 +336,38 @@ pub fn watch_ignore_patterns() -> Vec<str> {
         "secrets.yaml",
         "secrets.yml",
     ]
+}
+
+priv fn is_git_internal_rel(rel_path: str) -> bool {
+    if rel_path.is_empty() || rel_path == ".git" {
+        return true
+    }
+    for seg in rel_path.split("/") {
+        if seg == ".git" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_state_live_paths(mut state: WatchState) {
+    let merged = Set.new<str>()
+    for wi in 0..state.worktrees.len() {
+        for lp in state.worktrees[wi].live_paths.items_view() {
+            if !is_secret_fenced_path(lp) {
+                merged.insert(lp.clone())
+            }
+        }
+    }
+    state.live_paths = merged.items_view().to_vec()
+}
+
+priv fn sets_equal(a: Set<str>, b: Set<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.items_view() {
+        if !b.contains(k) { return false }
+    }
+    true
 }
 
 pub fn is_watch_ignored_rel(rel_path: str) -> bool {
@@ -702,6 +735,7 @@ priv fn persist_watch_alerts(
         write_atomic_str(std.path.join(state.alerts_dir, "claim_cache.json"), std.json.encode(claim_cache))?
     }
 
+    sync_state_live_paths(mut state)
     let summary = WatchSummaryFile {
         landed_lanes, live_paths: state.live_paths.clone(),
         common: state.common.clone(), registry_ns: state.registry_ns,
@@ -922,8 +956,25 @@ priv fn watch_snapshot(
         let wt_head_raw = read_wt_head_raw(wt_git_dir)
         let wt_idx_ns = wt_index_mtime_ns(wt_git_dir)
         let f_map: Map<str, CachedFile> = Map.new()
+        let wt_live_paths: Set<str> = Set.new()
         if active_by_lane.get_view(kw.lane_name) is .Some(ai) {
             for cf in disc.active[ai].files {
+                if is_watch_ignored_rel(cf.path)
+                    || is_generated_or_minified_path(cf.path)
+                    || (!cf.is_symlink && !(cf.skip_kind is .None))
+                {
+                    // Excluded assets use live claims. Retain the dirty signal even
+                    // when the only fresh edit on an old lane is an asset, and track
+                    // every skipped path so bare prefix claims (e.g. `--files pkg`)
+                    // fall back to live discovery identically to `live_scan`.
+                    if cf.is_dirty { tip_secs = 0 }
+                    if cf.skip_kind is .Oversized { complete = false }
+                    if !is_secret_fenced_path(cf.path) && !is_git_internal_rel(cf.path) {
+                        wt_live_paths.insert(cf.path.clone())
+                        live_paths.insert(cf.path.clone())
+                    }
+                    continue
+                }
                 if cf.is_symlink {
                     let sym_sha = cf.current_sha.clone()
                     if !(cf.kind is .Deleted) && !kw.path.is_empty() {
@@ -934,16 +985,6 @@ priv fn watch_snapshot(
                     let cfile = build_symlink_cached_file(cf.path, cf.kind, cf.is_dirty, cf.base_sha, sym_sha)
                     f_map.insert(cf.path.clone(), move cfile)
                     files_parsed = files_parsed + 1u64
-                    continue
-                }
-                if !(cf.skip_kind is .None) {
-                    // Ignored assets use live claims. Retain the dirty signal even
-                    // when the only fresh edit on an old lane is an asset.
-                    if cf.is_dirty { tip_secs = 0 }
-                    if cf.skip_kind is .Oversized { complete = false }
-                    if cf.skip_kind is .Binary && !is_likely_binary_path(cf.path) {
-                        live_paths.insert(cf.path.clone())
-                    }
                     continue
                 }
                 let base_c = resolve_blob_content(disc.blobs, cf.base_sha, cf.base_content)
@@ -976,6 +1017,7 @@ priv fn watch_snapshot(
             alert_file_rel: move alert_rel,
             last_alert_sig: "",
             files: move f_map,
+            live_paths: move wt_live_paths,
         })
     }
 
@@ -1151,10 +1193,11 @@ priv fn resync_worktree_from_index(
     let commits_ahead = state.worktrees[wt_idx].commits_ahead
 
     if !commits_ahead && probe_worktree_fast(wt_path, head_tree) is FastProbeResult.Clean {
-        if state.worktrees[wt_idx].files.is_empty() {
+        if state.worktrees[wt_idx].files.is_empty() && state.worktrees[wt_idx].live_paths.is_empty() {
             return false
         }
         state.worktrees[wt_idx].files = Map.new()
+        state.worktrees[wt_idx].live_paths = Set.new()
         return true
     }
 
@@ -1180,10 +1223,14 @@ priv fn resync_worktree_from_index(
     for d in dirty { dirty_map.insert(d.path.clone(), d.clone()) }
 
     let new_map: Map<str, CachedFile> = Map.new()
+    let new_live: Set<str> = Set.new()
     for item in ahead {
         let rel = item.0.clone()
-        if dirty_map.contains(rel) || is_secret_fenced_path(rel)
-            || is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) { continue }
+        if dirty_map.contains(rel) || is_secret_fenced_path(rel) || is_git_internal_rel(rel) { continue }
+        if is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) {
+            new_live.insert(rel.clone())
+            continue
+        }
         if state.worktrees[wt_idx].files.get_view(rel) is .Some(ex) {
             if !ex.is_dirty {
                 new_map.insert(rel.clone(), ex.to_owned())
@@ -1211,9 +1258,13 @@ priv fn resync_worktree_from_index(
                         let cf = build_cached_file(mut state.blobs, rel, item.1, false, base_opt, .Some(move txt))
                         cf.disk_exec = (st.mode & 0x40u16) != 0u16
                         new_map.insert(rel.clone(), move cf)
-                    } else { state.complete = false }
+                    } else {
+                        state.complete = false
+                        new_live.insert(rel.clone())
+                    }
                 } else if st.kind is std.sys.FileKind.File {
                     state.complete = false
+                    new_live.insert(rel.clone())
                 }
             },
             .Err(_) => (),
@@ -1222,16 +1273,29 @@ priv fn resync_worktree_from_index(
 
     for d in dirty {
         let rel = d.path.clone()
-        if is_secret_fenced_path(rel) || is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) { continue }
+        if is_secret_fenced_path(rel) || is_git_internal_rel(rel) { continue }
+        if is_watch_ignored_rel(rel) || is_generated_or_minified_path(rel) {
+            state.worktrees[wt_idx].tip_secs = 0
+            new_live.insert(rel.clone())
+            continue
+        }
         let abs_p = std.path.join(wt_path, rel)
         let base_opt: Option<str> = if state.worktrees[wt_idx].files.get_view(rel) is .Some(ex) {
             if ex.base_loaded { state.blobs.lookup(ex.base_sha) } else { load_single_base_blob(mut state, merge_base, rel) }
         } else {
             load_single_base_blob(mut state, merge_base, rel)
         }
+        if d.kind is .Deleted {
+            if base_opt.is_some() {
+                new_map.insert(rel.clone(), build_cached_file(mut state.blobs, rel, .Deleted, true, base_opt, .None))
+            } else {
+                new_map.insert(rel.clone(), build_symlink_cached_file(rel, .Deleted, true, "$merge_base:$rel", ""))
+            }
+            continue
+        }
         match try std.sys.Fs.lstat(abs_p) {
             .Err(_) => {
-                if base_opt.is_some() || d.kind is .Deleted {
+                if base_opt.is_some() {
                     new_map.insert(rel.clone(), build_cached_file(mut state.blobs, rel, .Deleted, true, base_opt, .None))
                 }
             },
@@ -1246,6 +1310,7 @@ priv fn resync_worktree_from_index(
                 } else if st.kind is std.sys.FileKind.File {
                     if st.len > MAX_TEXT_FILE_BYTES {
                         state.complete = false
+                        new_live.insert(rel.clone())
                         continue
                     }
                     match read_disk_text_safe(abs_p) {
@@ -1255,17 +1320,22 @@ priv fn resync_worktree_from_index(
                             cf.disk_exec = (st.mode & 0x40u16) != 0u16
                             new_map.insert(rel.clone(), move cf)
                         },
-                        .None => { state.complete = false },
+                        .None => {
+                            state.complete = false
+                            new_live.insert(rel.clone())
+                        },
                     }
                 }
             },
         }
     }
 
-    if cached_files_equal(state.worktrees[wt_idx].files, new_map) {
+    if cached_files_equal(state.worktrees[wt_idx].files, new_map)
+        && sets_equal(state.worktrees[wt_idx].live_paths, new_live) {
         return false
     }
     state.worktrees[wt_idx].files = move new_map
+    state.worktrees[wt_idx].live_paths = move new_live
     true
 }
 
@@ -1439,7 +1509,11 @@ priv fn update_missing_file_in_cache(
             state.worktrees[wt_idx].files.insert(rel_path.clone(), move updated)
             true
         },
-        .Clean => state.worktrees[wt_idx].files.remove(rel_path).is_some(),
+        .Clean => {
+            let rem_f = state.worktrees[wt_idx].files.remove(rel_path).is_some()
+            let rem_l = state.worktrees[wt_idx].live_paths.remove(rel_path)
+            rem_f || rem_l
+        },
     }
 }
 
@@ -1454,6 +1528,12 @@ priv fn prune_missing_children_in_cache(
     for k in state.worktrees[wt_idx].files.keys_view() {
         if k.starts_with(prefix) {
             to_check.push(k.clone())
+        }
+    }
+    let live_to_check: Vec<str> = []
+    for lp in state.worktrees[wt_idx].live_paths.items_view() {
+        if lp.starts_with(prefix) {
+            live_to_check.push(lp.clone())
         }
     }
     let any_changed = false
@@ -1475,7 +1555,144 @@ priv fn prune_missing_children_in_cache(
             }
         }
     }
+    if !live_to_check.is_empty() {
+        let merge_base = state.worktrees[wt_idx].merge_base.clone()
+        let commits_ahead = state.worktrees[wt_idx].commits_ahead
+        for child_lp in live_to_check {
+            let child_abs = std.path.join(wt_path, child_lp)
+            if (try std.sys.Fs.lstat(child_abs)) is .Err(_) {
+                if probe_single_path_git_state(wt_path, merge_base, commits_ahead, child_lp) is SinglePathGitState.Clean {
+                    if state.worktrees[wt_idx].live_paths.remove(child_lp) {
+                        any_changed = true
+                    }
+                }
+            }
+        }
+    }
     any_changed
+}
+
+priv fn sync_dir_in_cache(
+    mut state: WatchState,
+    wt_idx: u64,
+    dir_rel: str,
+    have_cached: bool,
+    move cached_base: Option<str>,
+    cached_deleted: bool,
+    cached_dirty: bool,
+    recurse_dir: bool,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let commits_ahead = state.worktrees[wt_idx].commits_ahead
+    let pruned = prune_missing_children_in_cache(mut state, wt_idx, dir_rel)
+    let prefix = "$dir_rel/"
+    let self_dirty = false
+    let children_changed = false
+    let spec = ":(top,literal)$dir_rel"
+    let st_cmd = git_path_cmd(
+        wt_path,
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all", "--", spec],
+    )
+    if (try std.sys.Process.run_status(st_cmd)) is .Ok(st_out) {
+        if exit_is_ok(st_out.status) {
+            for ent in parse_status_porcelain(st_out.stdout, ClaimScope {}) {
+                if ent.path == dir_rel {
+                    self_dirty = true
+                    continue
+                }
+                if !recurse_dir || !ent.path.starts_with(prefix) {
+                    continue
+                }
+                if is_secret_fenced_path(ent.path) {
+                    state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+                    continue
+                }
+                if is_git_internal_rel(ent.path) {
+                    continue
+                }
+                if is_watch_ignored_rel(ent.path) || is_generated_or_minified_path(ent.path) {
+                    state.worktrees[wt_idx].tip_secs = 0
+                    let rem_f = state.worktrees[wt_idx].files.remove(ent.path).is_some()
+                    let add_l = state.worktrees[wt_idx].live_paths.insert(ent.path.clone())
+                    if rem_f || add_l {
+                        children_changed = true
+                    }
+                } else if update_single_file_impl(mut state, wt_idx, ent.path, watch.Kind.Update, false) {
+                    children_changed = true
+                }
+            }
+        }
+    }
+    // Preserve tracked ancestor deletion (` D one`) when a tracked file is replaced by a directory.
+    let self_changed = if self_dirty || commits_ahead {
+        if is_watch_ignored_rel(dir_rel) || is_generated_or_minified_path(dir_rel) {
+            let rem_f = state.worktrees[wt_idx].files.remove(dir_rel).is_some()
+            let add_l = if self_dirty {
+                state.worktrees[wt_idx].tip_secs = 0
+                state.worktrees[wt_idx].live_paths.insert(dir_rel.clone())
+            } else {
+                let merge_base = state.worktrees[wt_idx].merge_base.clone()
+                match probe_single_path_git_state(wt_path, merge_base, commits_ahead, dir_rel) {
+                    .Clean => state.worktrees[wt_idx].live_paths.remove(dir_rel),
+                    .Dirty(_) => {
+                        state.worktrees[wt_idx].tip_secs = 0
+                        state.worktrees[wt_idx].live_paths.insert(dir_rel.clone())
+                    },
+                    .Committed(_) => state.worktrees[wt_idx].live_paths.insert(dir_rel.clone()),
+                }
+            }
+            rem_f || add_l
+        } else {
+            update_missing_file_in_cache(
+                mut state,
+                wt_idx,
+                dir_rel,
+                have_cached,
+                move cached_base,
+                cached_deleted,
+                cached_dirty,
+            )
+        }
+    } else {
+        let rem_f = state.worktrees[wt_idx].files.remove(dir_rel).is_some()
+        let rem_l = state.worktrees[wt_idx].live_paths.remove(dir_rel)
+        rem_f || rem_l
+    }
+    pruned || children_changed || self_changed
+}
+
+priv fn update_excluded_asset_in_cache(
+    mut state: WatchState,
+    wt_idx: u64,
+    rel_path: str,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if is_secret_fenced_path(rel_path) {
+        state.total_secret_events_blocked = state.total_secret_events_blocked + 1u64
+        return false
+    }
+    if is_git_internal_rel(rel_path) {
+        return false
+    }
+    let wt_path = state.worktrees[wt_idx].path.clone()
+    let merge_base = state.worktrees[wt_idx].merge_base.clone()
+    let commits_ahead = state.worktrees[wt_idx].commits_ahead
+    let abs_path = std.path.join(wt_path, rel_path)
+    if (try std.sys.Fs.lstat(abs_path)) is .Ok(st) {
+        if st.kind is std.sys.FileKind.Dir {
+            return sync_dir_in_cache(mut state, wt_idx, rel_path, false, .None, false, false, true)
+        }
+    }
+    let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
+    let rem_f = state.worktrees[wt_idx].files.remove(rel_path).is_some()
+    let live_changed = match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
+        .Clean => state.worktrees[wt_idx].live_paths.remove(rel_path),
+        .Dirty(_) => {
+            state.worktrees[wt_idx].tip_secs = 0
+            state.worktrees[wt_idx].live_paths.insert(rel_path.clone())
+        },
+        .Committed(_) => state.worktrees[wt_idx].live_paths.insert(rel_path.clone()),
+    }
+    pruned_kids || rem_f || live_changed
 }
 
 priv fn update_single_file_in_cache(
@@ -1483,6 +1700,16 @@ priv fn update_single_file_in_cache(
     wt_idx: u64,
     rel_path: str,
     ev_kind: watch.Kind,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    update_single_file_impl(mut state, wt_idx, rel_path, ev_kind, true)
+}
+
+priv fn update_single_file_impl(
+    mut state: WatchState,
+    wt_idx: u64,
+    rel_path: str,
+    ev_kind: watch.Kind,
+    recurse_dir: bool,
 ) -> bool needs { std.sys.Process, std.sys.Fs } {
     let _ = ev_kind
     // Double-enforce secret fence before ANY stat/read/git operation
@@ -1540,13 +1767,15 @@ priv fn update_single_file_in_cache(
         },
         .Ok(st) => {
             if st.kind is std.sys.FileKind.Symlink {
+                let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
+                let rem_live = state.worktrees[wt_idx].live_paths.remove(rel_path)
                 // Never follow symlinks (broken/loop symlinks stay safe); track target via read_link + Git status.
                 let sym_sha = match try std.sys.Fs.read_link(abs_path) {
                     .Ok(target) => "symlink:${content_hash_key(target)}",
                     .Err(_) => "dirty-symlink:$wt_idx:$rel_path",
                 }
                 if have_cached && cached_skip is FileSkipKind.Binary && cached_cur_sha == sym_sha && cached_dirty {
-                    return false
+                    return pruned_kids || rem_live
                 }
                 match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
                     .Dirty(kind) => {
@@ -1562,27 +1791,39 @@ priv fn update_single_file_in_cache(
                         return true
                     },
                     .Clean => {
-                        return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                        return state.worktrees[wt_idx].files.remove(rel_path).is_some() || pruned_kids || rem_live
                     },
                 }
             }
-            // Skip directories, FIFOs, sockets, and oversized files safely
+            // Directories may replace a deleted tracked file (`rm one && mkdir one`)
+            // or hold newly created descendants; FIFOs/sockets drop cleanly.
             if !(st.kind is std.sys.FileKind.File) {
-                let pruned = if st.kind is std.sys.FileKind.Dir {
-                    prune_missing_children_in_cache(mut state, wt_idx, rel_path)
-                } else {
-                    false
+                if st.kind is std.sys.FileKind.Dir {
+                    return sync_dir_in_cache(
+                        mut state,
+                        wt_idx,
+                        rel_path,
+                        have_cached,
+                        move cached_base,
+                        cached_deleted,
+                        cached_dirty,
+                        recurse_dir,
+                    )
                 }
                 let removed = state.worktrees[wt_idx].files.remove(rel_path)
-                return removed.is_some() || pruned
+                let rem_live = state.worktrees[wt_idx].live_paths.remove(rel_path)
+                return removed.is_some() || rem_live
             }
             if st.len > MAX_TEXT_FILE_BYTES {
                 state.complete = false
-                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                let add_live = state.worktrees[wt_idx].live_paths.insert(rel_path.clone())
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some() || add_live
             }
             file_stat = .Some(st)
         },
     }
+
+    let pruned_kids = prune_missing_children_in_cache(mut state, wt_idx, rel_path)
 
     let disk_exec = match file_stat {
         .Some(st) => (st.mode & 0x40u16) != 0u16,
@@ -1596,7 +1837,7 @@ priv fn update_single_file_in_cache(
     if cur_opt.is_none() {
         if (try std.sys.Fs.lstat(abs_path)) is .Err(_) {
             // File vanished right between lstat and read
-            return update_missing_file_in_cache(
+            let self_changed = update_missing_file_in_cache(
                 mut state,
                 wt_idx,
                 rel_path,
@@ -1605,17 +1846,21 @@ priv fn update_single_file_in_cache(
                 cached_deleted,
                 cached_dirty,
             )
+            return self_changed || pruned_kids
         }
         // Keep readers on live discovery when text was unavailable.
         state.complete = false
-        return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+        let add_live = state.worktrees[wt_idx].live_paths.insert(rel_path.clone())
+        return state.worktrees[wt_idx].files.remove(rel_path).is_some() || pruned_kids || add_live
     }
+
+    let rem_live = state.worktrees[wt_idx].live_paths.remove(rel_path)
 
     // Fast path: duplicate filesystem event with identical content, mode, and index state -> skip re-parse!
     let cur_idx_mtime = wt_index_mtime_ns(wt_git_dir)
     if have_cached && !cached_deleted && cached_skip is FileSkipKind.None
         && cur_opt == cached_cur && disk_exec == cached_exec && cur_idx_mtime == wt_idx_mtime {
-        return false
+        return pruned_kids || rem_live
     }
 
     let base_opt: Option<str> = if have_cached {
@@ -1637,11 +1882,11 @@ priv fn update_single_file_in_cache(
             false
         }
         if proven_clean {
-            return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+            return state.worktrees[wt_idx].files.remove(rel_path).is_some() || pruned_kids || rem_live
         }
         match probe_single_path_git_state(wt_path, merge_base, commits_ahead, rel_path) {
             .Clean => {
-                return state.worktrees[wt_idx].files.remove(rel_path).is_some()
+                return state.worktrees[wt_idx].files.remove(rel_path).is_some() || pruned_kids || rem_live
             },
             .Dirty(kind) => {
                 let updated = build_cached_file(mut state.blobs, rel_path, kind, true, base_opt, cur_opt)
@@ -1725,7 +1970,7 @@ pub fn watch_state_apply_events(
             continue
         }
 
-        if is_watch_ignored_rel(rel_path) || is_generated_or_minified_path(rel_path) {
+        if is_git_internal_rel(rel_path) {
             events_ignored = events_ignored + 1u64
             continue
         }
@@ -1744,13 +1989,20 @@ pub fn watch_state_apply_events(
     }
 
     for item in dedup_keys {
-        let changed = update_single_file_in_cache(mut state, item.0, item.1, item.2)
+        let excluded_asset = is_watch_ignored_rel(item.1) || is_generated_or_minified_path(item.1)
+        let changed = if excluded_asset {
+            update_excluded_asset_in_cache(mut state, item.0, item.1)
+        } else {
+            update_single_file_in_cache(mut state, item.0, item.1, item.2)
+        }
         if changed {
             files_reparsed = files_reparsed + 1u64
             if first_lane.is_empty() {
                 first_lane = state.worktrees[item.0].lane_name.clone()
                 first_file = item.1.clone()
             }
+        } else if excluded_asset {
+            events_ignored = events_ignored + 1u64
         }
     }
 

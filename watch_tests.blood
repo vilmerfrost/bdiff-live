@@ -622,3 +622,189 @@ test "watch_unlink_tracked_and_untracked_symlink_parity" {
         assert(dropped_sym.source == "alerts_cache" && dropped_sym.matches.is_empty())
     }
 }
+
+priv fn claim_warning_paths(res: ClaimCheckResult) -> Set<str> {
+    let s = Set.new<str>()
+    for m in res.matches {
+        s.insert(m.other_file.clone())
+    }
+    s
+}
+
+test "watch_cached_prefix_claims_detect_excluded_assets_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_excl_prefix_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts_pre = tmp.join("alerts-pre")?
+        let alerts_live = tmp.join("alerts-live")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, ".gitignore"), "*.ign.tmp\n")?
+        wt_write(std.path.join(repo, "keep.txt"), "base\n")?
+        wt_commit(repo, "base")?
+        wt_add(repo, peer, "peer")?
+
+        // Part A: Excluded assets created BEFORE watcher startup (plus gitignored file)
+        std.sys.Fs.make_dir_all(std.path.join(peer, "pkg"))?
+        wt_write(std.path.join(peer, "pkg/package-lock.json"), "{\"lockfileVersion\":3}\n")?
+        std.sys.Fs.write(std.path.join(peer, "pkg/img.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 1u8])?
+        wt_write(std.path.join(peer, "pkg/foo.tmp"), "scratch\n")?
+        wt_write(std.path.join(peer, "pkg/ignored.ign.tmp"), "ignored\n")?
+
+        let (state_pre, _init_pre) = watch_state_init(repo, "main", true, alerts_pre)?
+        assert(state_pre.complete)
+        // Unrelated text file stays warm in alerts_cache
+        let warm_keep = run_claim_check_par(audit_claim(repo, alerts_pre, "keep.txt"))
+        assert(warm_keep.source == "alerts_cache" && warm_keep.matches.is_empty())
+
+        for claim in ["pkg", "pkg/", "pkg/package-lock.json", "pkg/img.png", "pkg/foo.tmp"] {
+            let live_r = run_claim_check_par(audit_claim(repo, "", claim))
+            let cached_r = run_claim_check_par(audit_claim(repo, alerts_pre, claim))
+            assert(live_r.error.is_empty() && cached_r.error.is_empty())
+            assert(!live_r.matches.is_empty())
+            assert(sets_equal(claim_warning_paths(live_r), claim_warning_paths(cached_r)))
+            let cli_code = provide { std.sys.Stdio.Capture } {
+                checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_pre.clone(), "--files", claim.clone(), "--fail-on-conflict", "--json"])
+            }
+            assert(cli_code == 1u8)
+        }
+        // Gitignored file alone must never trigger a conflict
+        let ign_r = run_claim_check_par(audit_claim(repo, alerts_pre, "pkg/ignored.ign.tmp"))
+        assert(ign_r.matches.is_empty())
+
+        // Remove unignored assets while watching (leaving gitignored file) -> clears cleanly
+        std.sys.Fs.remove(std.path.join(peer, "pkg/package-lock.json"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/img.png"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/foo.tmp"))?
+        let _c_rm = watch_state_apply_events(mut state_pre, [
+            watch.Event { path: std.path.join(peer, "pkg/package-lock.json"), kind: watch.Kind.Delete },
+            watch.Event { path: std.path.join(peer, "pkg/img.png"), kind: watch.Kind.Delete },
+            watch.Event { path: std.path.join(peer, "pkg/foo.tmp"), kind: watch.Kind.Delete },
+        ])?
+        let cleared_pre = run_claim_check_par(audit_claim(repo, alerts_pre, "pkg"))
+        assert(cleared_pre.source == "alerts_cache" && cleared_pre.matches.is_empty())
+
+        // Part B: Excluded assets created DURING watch (one-by-one and via directory event)
+        let (state_live, _init_live) = watch_state_init(repo, "main", true, alerts_live)?
+        assert(state_live.complete)
+
+        for asset in ["pkg/package-lock.json", "pkg/img.png", "pkg/foo.tmp"] {
+            let abs = std.path.join(peer, asset)
+            if asset.ends_with(".png") {
+                std.sys.Fs.write(abs, [137u8, 80u8, 78u8, 71u8, 0u8, 2u8])?
+            } else {
+                wt_write(abs, "dirty\n")?
+            }
+            let cyc = watch_state_apply_events(mut state_live, [
+                watch.Event { path: abs.clone(), kind: watch.Kind.Create },
+            ])?
+            assert(cyc.files_reparsed == 1u64)
+
+            let bare = run_claim_check_par(audit_claim(repo, alerts_live, "pkg"))
+            let slash = run_claim_check_par(audit_claim(repo, alerts_live, "pkg/"))
+            let exact = run_claim_check_par(audit_claim(repo, alerts_live, asset))
+            let keep = run_claim_check_par(audit_claim(repo, alerts_live, "keep.txt"))
+            assert(bare.matches.len() == 1u64 && bare.matches[0].other_file == asset)
+            assert(slash.matches.len() == 1u64 && slash.matches[0].other_file == asset)
+            assert(exact.matches.len() == 1u64 && exact.matches[0].other_file == asset)
+            assert(keep.source == "alerts_cache" && keep.matches.is_empty())
+
+            std.sys.Fs.remove(abs)?
+            let cyc_rm = watch_state_apply_events(mut state_live, [
+                watch.Event { path: abs, kind: watch.Kind.Delete },
+            ])?
+            assert(cyc_rm.files_reparsed == 1u64)
+            let clear_pkg = run_claim_check_par(audit_claim(repo, alerts_live, "pkg"))
+            assert(clear_pkg.source == "alerts_cache" && clear_pkg.matches.is_empty())
+        }
+
+        // Gitignored file event during watch must stay excluded and keep cache clean
+        wt_write(std.path.join(peer, "pkg/another.ign.tmp"), "ignored\n")?
+        let cyc_ign = watch_state_apply_events(mut state_live, [
+            watch.Event { path: std.path.join(peer, "pkg/another.ign.tmp"), kind: watch.Kind.Create },
+        ])?
+        assert(cyc_ign.files_reparsed == 0u64)
+        let still_clean = run_claim_check_par(audit_claim(repo, alerts_live, "pkg"))
+        assert(still_clean.source == "alerts_cache" && still_clean.matches.is_empty())
+    }
+}
+
+test "watch_file_to_dir_replacement_preserves_tracked_deletion_parity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_file_to_dir_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts_live = tmp.join("alerts-live")?
+        let alerts_pre = tmp.join("alerts-pre")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "one"), "tracked regular file\n")?
+        wt_write(std.path.join(repo, "keep.txt"), "base\n")?
+        wt_commit(repo, "base with tracked file one")?
+        wt_add(repo, peer, "peer")?
+
+        // Part A: Start watcher while clean, then replace file `one` with dir `one/child`
+        let (state_live, _init) = watch_state_init(repo, "main", true, alerts_live)?
+        std.sys.Fs.remove(std.path.join(peer, "one"))?
+        std.sys.Fs.make_dir_all(std.path.join(peer, "one"))?
+        wt_write(std.path.join(peer, "one/child"), "child\n")?
+
+        let cyc = watch_state_apply_events(mut state_live, [
+            watch.Event { path: std.path.join(peer, "one"), kind: watch.Kind.Update },
+            watch.Event { path: std.path.join(peer, "one/child"), kind: watch.Kind.Create },
+        ])?
+        assert(cyc.files_reparsed >= 1u64)
+
+        // Cached and live must produce identical warning sets across `one`, `one/child`, `one/sibling`
+        for claim in ["one", "one/child", "one/sibling"] {
+            let live_r = run_claim_check_par(audit_claim(repo, "", claim))
+            let cached_r = run_claim_check_par(audit_claim(repo, alerts_live, claim))
+            assert(cached_r.source == "alerts_cache" && live_r.source == "live_scan")
+            assert(sets_equal(claim_warning_paths(live_r), claim_warning_paths(cached_r)))
+            if claim == "one/sibling" {
+                assert(cached_r.matches.len() == 1u64 && cached_r.matches[0].other_file == "one")
+            } else {
+                assert(cached_r.matches.len() == 2u64)
+                assert(claim_warning_paths(cached_r).contains("one"))
+                assert(claim_warning_paths(cached_r).contains("one/child"))
+            }
+        }
+
+        // Index resync (e.g. staging an unrelated file) must also preserve ` D one` + `?? one/child`
+        wt_write(std.path.join(peer, "keep.txt"), "staged-sibling\n")?
+        let _add_keep = wt_git_ok(peer, ["add", "keep.txt"])?
+        let _resync = refresh_watch_indexes(mut state_live)?
+        let after_idx = run_claim_check_par(audit_claim(repo, alerts_live, "one/sibling"))
+        assert(after_idx.source == "alerts_cache" && after_idx.matches.len() == 1u64 && after_idx.matches[0].other_file == "one")
+        let _unstage = wt_git_ok(peer, ["reset", "HEAD", "--", "keep.txt"])?
+        let _rest_keep = wt_git_ok(peer, ["checkout", "--", "keep.txt"])?
+        let _resync2 = refresh_watch_indexes(mut state_live)?
+
+        // Part B: Snapshot started AFTER file-to-dir replacement also matches live identically
+        let (_state_pre, _init_pre) = watch_state_init(repo, "main", true, alerts_pre)?
+        let pre_sib = run_claim_check_par(audit_claim(repo, alerts_pre, "one/sibling"))
+        let pre_one = run_claim_check_par(audit_claim(repo, alerts_pre, "one"))
+        assert(pre_sib.source == "alerts_cache" && pre_sib.matches.len() == 1u64 && pre_sib.matches[0].other_file == "one")
+        assert(pre_one.source == "alerts_cache" && pre_one.matches.len() == 2u64)
+
+        // Part C: Revert (`rm -rf peer/one && git checkout -- one`) clears BOTH `one` and `one/child`
+        // even when only the event on `peer/one` is delivered!
+        std.sys.Fs.remove(std.path.join(peer, "one/child"))?
+        std.sys.Fs.remove(std.path.join(peer, "one"))?
+        let _rest = wt_git_ok(peer, ["checkout", "--", "one"])?
+        let _cyc_rev = watch_state_apply_events(mut state_live, [
+            watch.Event { path: std.path.join(peer, "one"), kind: watch.Kind.Create },
+        ])?
+        for claim in ["one", "one/child", "one/sibling"] {
+            let cleared = run_claim_check_par(audit_claim(repo, alerts_live, claim))
+            assert(cleared.source == "alerts_cache" && cleared.matches.is_empty())
+        }
+    }
+}

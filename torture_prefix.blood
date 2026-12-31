@@ -402,6 +402,177 @@ priv fn torture_watch_cache_and_cli_regressions() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn torture_watch_excluded_assets_and_file_to_dir() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = "excluded/file-to-dir setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_p1_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.join("main_wt")?
+        let peer = tmp.join("peer")?
+        let alerts_pre = tmp.join("alerts-pre")?
+        let alerts_live = tmp.join("alerts-live")?
+        std.sys.Fs.make_dir_all(repo)?
+        t_init_repo(repo)?
+        t_write(std.path.join(repo, ".gitignore"), "*.ign.tmp\n")?
+        t_write(std.path.join(repo, "keep.txt"), "base\n")?
+        t_write(std.path.join(repo, "one"), "tracked regular file\n")?
+        t_commit(repo, "base")?
+        t_worktree(repo, peer, "peer")?
+
+        // 1a. Before watcher startup: excluded assets in peer/pkg + gitignored control
+        std.sys.Fs.make_dir_all(std.path.join(peer, "pkg"))?
+        t_write(std.path.join(peer, "pkg/package-lock.json"), "{\"lockfileVersion\":3}\n")?
+        std.sys.Fs.write(std.path.join(peer, "pkg/img.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 1u8])?
+        t_write(std.path.join(peer, "pkg/foo.tmp"), "tmp\n")?
+        t_write(std.path.join(peer, "pkg/skip.ign.tmp"), "ignored\n")?
+
+        let (_st_pre, _init_pre) = watch_state_init(repo, "main", true, alerts_pre)?
+        let pre_assets_ok = provide { std.sys.Stdio.Capture } {
+            let c_bare = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_pre.clone(), "--files", "pkg", "--fail-on-conflict", "--json"])
+            let c_slash = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_pre.clone(), "--files", "pkg/", "--fail-on-conflict", "--json"])
+            let c_lock = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_pre.clone(), "--files", "pkg/package-lock.json", "--fail-on-conflict", "--json"])
+            let c_keep = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_pre.clone(), "--files", "keep.txt", "--fail-on-conflict", "--json"])
+            let r_bare = run_claim_check_par(audit_claim(repo, alerts_pre, "pkg"))
+            let l_bare = run_claim_check_par(audit_claim(repo, "", "pkg"))
+            let r_keep = run_claim_check_par(audit_claim(repo, alerts_pre, "keep.txt"))
+            c_bare == 1u8 && c_slash == 1u8 && c_lock == 1u8 && c_keep == 0u8
+                && r_bare.matches.len() == l_bare.matches.len() && r_bare.matches.len() == 3u64
+                && r_keep.source == "alerts_cache"
+        }
+
+        // Clean peer/pkg assets before starting real OS watcher
+        std.sys.Fs.remove(std.path.join(peer, "pkg/package-lock.json"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/img.png"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/foo.tmp"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/skip.ign.tmp"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg"))?
+
+        let (state, _init_live) = watch_state_init(repo, "main", true, alerts_live)?
+        let cfg = watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: true,
+        }
+        let watcher = watch.Watch.open(move cfg)?
+        defer { watch.Watch.close(move watcher) }
+        for wt in state.worktrees {
+            let _rid = watcher.attach(wt.canonical_path)
+        }
+
+        // 1b. During real OS watch: create peer/pkg/package-lock.json, img.png, foo.tmp
+        std.sys.Fs.make_dir_all(std.path.join(peer, "pkg"))?
+        t_write(std.path.join(peer, "pkg/package-lock.json"), "{\"lockfileVersion\":3}\n")?
+        std.sys.Fs.write(std.path.join(peer, "pkg/img.png"), [137u8, 80u8, 78u8, 71u8, 0u8, 2u8])?
+        t_write(std.path.join(peer, "pkg/foo.tmp"), "tmp\n")?
+
+        let live_assets_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_bare = run_claim_check_par(audit_claim(repo, alerts_live, "pkg"))
+            let r_slash = run_claim_check_par(audit_claim(repo, alerts_live, "pkg/"))
+            let r_lock = run_claim_check_par(audit_claim(repo, alerts_live, "pkg/package-lock.json"))
+            let r_keep = run_claim_check_par(audit_claim(repo, alerts_live, "keep.txt"))
+            if r_bare.matches.len() == 3u64 && r_slash.matches.len() == 3u64
+                && r_lock.matches.len() == 1u64 && r_keep.source == "alerts_cache" && r_keep.matches.is_empty()
+            {
+                break true
+            }
+        } else {
+            false
+        }
+
+        // 1c. Remove excluded assets -> clears cache cleanly (0 ghosts, exit 0)
+        std.sys.Fs.remove(std.path.join(peer, "pkg/package-lock.json"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/img.png"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg/foo.tmp"))?
+        std.sys.Fs.remove(std.path.join(peer, "pkg"))?
+
+        let clear_assets_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_bare = run_claim_check_par(audit_claim(repo, alerts_live, "pkg"))
+            if r_bare.source == "alerts_cache" && r_bare.matches.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+
+        // 2a. During real OS watch: replace tracked file `one` with dir `one/child`
+        std.sys.Fs.remove(std.path.join(peer, "one"))?
+        std.sys.Fs.make_dir_all(std.path.join(peer, "one"))?
+        t_write(std.path.join(peer, "one/child"), "child\n")?
+
+        let file_to_dir_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_one = run_claim_check_par(audit_claim(repo, alerts_live, "one"))
+            let r_child = run_claim_check_par(audit_claim(repo, alerts_live, "one/child"))
+            let r_sib = run_claim_check_par(audit_claim(repo, alerts_live, "one/sibling"))
+            if r_one.source == "alerts_cache" && r_one.matches.len() == 2u64
+                && r_child.source == "alerts_cache" && r_child.matches.len() == 2u64
+                && r_sib.source == "alerts_cache" && r_sib.matches.len() == 1u64
+                && r_sib.matches[0].other_file == "one"
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        let file_to_dir_cli_ok = provide { std.sys.Stdio.Capture } {
+            let c_one = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_live.clone(), "--files", "one", "--fail-on-conflict", "--json"])
+            let c_child = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_live.clone(), "--files", "one/child", "--fail-on-conflict", "--json"])
+            let c_sib = checked_cli(["claim-check", "--repo", repo.clone(), "--alerts-dir", alerts_live.clone(), "--files", "one/sibling", "--fail-on-conflict", "--json"])
+            c_one == 1u8 && c_child == 1u8 && c_sib == 1u8
+        }
+
+        // 2b. Revert (`rm -rf peer/one && git checkout -- one`) -> clears both `one` and `one/child`
+        std.sys.Fs.remove(std.path.join(peer, "one/child"))?
+        std.sys.Fs.remove(std.path.join(peer, "one"))?
+        let _rest = t_git(peer, ["checkout", "--", "one"])?
+        let file_to_dir_rev_ok = for _ in 0..25 {
+            let batch: Vec<watch.Event> = []
+            let _n = watcher.next_batch(mut batch, 200u64)?
+            let _r = refresh_watch_base(mut state)?
+            let _i = refresh_watch_indexes(mut state)?
+            if !batch.is_empty() {
+                let _c = watch_state_apply_events(mut state, batch)?
+            }
+            let r_one = run_claim_check_par(audit_claim(repo, alerts_live, "one"))
+            let r_child = run_claim_check_par(audit_claim(repo, alerts_live, "one/child"))
+            let r_sib = run_claim_check_par(audit_claim(repo, alerts_live, "one/sibling"))
+            if r_one.source == "alerts_cache" && r_one.matches.is_empty()
+                && r_child.source == "alerts_cache" && r_child.matches.is_empty()
+                && r_sib.source == "alerts_cache" && r_sib.matches.is_empty()
+            {
+                break true
+            }
+        } else {
+            false
+        }
+
+        detail = "pre_assets=$pre_assets_ok live_assets=$live_assets_ok clear_assets=$clear_assets_ok file_to_dir=$file_to_dir_ok cli=$file_to_dir_cli_ok rev=$file_to_dir_rev_ok"
+        pre_assets_ok && live_assets_ok && clear_assets_ok && file_to_dir_ok && file_to_dir_cli_ok && file_to_dir_rev_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -480,10 +651,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
 
         let (qa_ok, qa_detail) = torture_prefix_qa_regressions()
         let (watch_reg_ok, watch_reg_detail) = torture_watch_cache_and_cli_regressions()
+        let (p1_ok, p1_detail) = torture_watch_excluded_assets_and_file_to_dir()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",
