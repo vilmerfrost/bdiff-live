@@ -142,7 +142,7 @@ The release gate is `./bdiff-live torture-check --all` (`20/20`, `88/88` unit an
 ## Build
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # needs Blood 0.0.28 and git
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test              # needs Blood 0.0.30 and git
 blood build --release -o bdiff-live    # makes ./bdiff-live, ~3.5 MB
 ```
 
