@@ -1626,3 +1626,277 @@ test "watch_includes_unmerged_local_branches_without_checkouts_and_refreshes_ref
         assert(post_del.source == "alerts_cache" && post_del.matches.is_empty())
     }
 }
+
+test "watch_include_path_config_stamp_invalidation_and_cycles" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Pure parser checks: [include], [includeIf ...], quoted paths, comments, inline directives
+        let parsed = extract_git_config_include_paths(
+            "[include]\n\tpath = relative/a.cfg # comment\n\tpath = \"dir with spaces/b.cfg\" ; semi\n[includeIf \"gitdir:/tmp/work/\"]\n\tpath = ~/extra.cfg\n[include] path = inline.cfg\n[core]\n\tpath = ignored.cfg\n",
+            true,
+        )
+        assert(parsed.len() == 4u64)
+        assert(parsed[0] == "relative/a.cfg")
+        assert(parsed[1] == "dir with spaces/b.cfg")
+        assert(parsed[2] == "~/extra.cfg")
+        assert(parsed[3] == "inline.cfg")
+
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_inc_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let peer = tmp.join("peer")?
+        let alerts = tmp.join("alerts")?
+        let ext_dir = tmp.join("ext-cfg")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(ext_dir)?
+
+        wt_init_repo(repo)?
+        let _fm0 = wt_git_ok(repo, ["config", "core.filemode", "false"])?
+        let _ext = wt_git_ok(repo, ["config", "extensions.worktreeConfig", "true"])?
+        wt_write(std.path.join(repo, "task.sh"), "#!/bin/sh\necho ok\n")?
+        wt_commit(repo, "base task.sh")?
+        wt_add(repo, peer, "peer")?
+
+        let ch_cmd = std.sys.command("chmod")
+        std.sys.arg(mut ch_cmd, "+x")
+        std.sys.arg(mut ch_cmd, std.path.join(peer, "task.sh"))
+        let _ch = std.sys.Process.run_status(ch_cmd)?
+        assert(exit_is_ok(_ch.status))
+
+        // Cycle safety & depth-4 bound unit check on collect_git_config_includes
+        let cyc_a = std.path.join(ext_dir, "cyc_a.gitconfig")
+        let cyc_b = std.path.join(ext_dir, "cyc_b.gitconfig")
+        let d3 = std.path.join(ext_dir, "d3.gitconfig")
+        let d4 = std.path.join(ext_dir, "d4.gitconfig")
+        let d5 = std.path.join(ext_dir, "d5.gitconfig")
+        wt_write(cyc_a, "[include]\n\tpath = cyc_b.gitconfig\n")?
+        wt_write(cyc_b, "[include]\n\tpath = cyc_a.gitconfig\n\tpath = d3.gitconfig\n")?
+        wt_write(d3, "[include]\n\tpath = d4.gitconfig\n")?
+        wt_write(d4, "[include]\n\tpath = d5.gitconfig\n")?
+        wt_write(d5, "[user]\n\tname = depth5\n")?
+        let cyc_collected = collect_git_config_includes([cyc_a.clone()], 4u64, "")
+        assert(cyc_collected.contains(std.path.normalize(cyc_b)))
+        assert(cyc_collected.contains(std.path.normalize(cyc_a)))
+        assert(cyc_collected.contains(std.path.normalize(d3)))
+        assert(cyc_collected.contains(std.path.normalize(d4)))
+        assert(cyc_collected.contains(std.path.normalize(d5)))
+        let depth_root = std.path.join(ext_dir, "depth0.gitconfig")
+        wt_write(depth_root, "[include]\n\tpath = cyc_a.gitconfig\n")?
+        let depth_collected = collect_git_config_includes([depth_root], 4u64, "")
+        assert(depth_collected.contains(std.path.normalize(cyc_a)))
+        assert(depth_collected.contains(std.path.normalize(cyc_b)))
+        assert(depth_collected.contains(std.path.normalize(d3)))
+        assert(depth_collected.contains(std.path.normalize(d4)))
+        assert(!depth_collected.contains(std.path.normalize(d5)))
+
+        // Real Git repo with nested acyclic includes (ext1 -> ext2) + includeIf + config.worktree include
+        let ext1 = std.path.join(ext_dir, "ext1.gitconfig")
+        let ext2 = std.path.join(ext_dir, "ext2.gitconfig")
+        let cond_cfg = std.path.join(ext_dir, "cond.gitconfig")
+        let wt_ext = std.path.join(ext_dir, "wt_ext.gitconfig")
+
+        wt_write(ext1, "[include]\n\tpath = ext2.gitconfig\n")?
+        wt_write(ext2, "[core]\n\tfilemode = false\n")?
+        wt_write(cond_cfg, "[user]\n\tname = cond-initial\n")?
+        wt_write(wt_ext, "[core]\n\tfilemode = false\n")?
+
+        let _inc1 = wt_git_ok(repo, ["config", "--add", "include.path", ext1.clone()])?
+        let _inc2 = wt_git_ok(repo, ["config", "--add", "includeIf.gitdir:/.path", cond_cfg.clone()])?
+        let _inc_wt = wt_git_ok(peer, ["config", "--worktree", "--add", "include.path", wt_ext.clone()])?
+
+        let collected = collect_git_config_includes([std.path.join(checkout(repo).common, "config")], 4u64, "")
+        assert(collected.contains(std.path.normalize(ext1)))
+        assert(collected.contains(std.path.normalize(ext2)))
+        assert(collected.contains(std.path.normalize(cond_cfg)))
+
+        let (state, _init) = watch_state_init(repo, "main", true, alerts)?
+        assert(state.complete)
+        let init_cached = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(init_cached.source == "alerts_cache" && init_cached.matches.is_empty())
+
+        // 1. Edit nested included file `ext2.gitconfig` (core.filemode false -> true) WITHOUT touching .git/config
+        wt_write(ext2, "[core]\n\tfilemode = true\n")?
+        // Pre-poll invalidation: watch_current must refuse stale cache immediately!
+        let pre_ext2 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_ext2.source != "alerts_cache")
+        let cyc_ext2_on = refresh_watch_indexes(mut state)?
+        // Peer's config.worktree overrides filemode=false via wt_ext, so peer stays clean while summary.json refreshes
+        let _ = cyc_ext2_on
+        let warm_after_ext2 = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(warm_after_ext2.source == "alerts_cache")
+
+        // 2. Edit config.worktree's included file `wt_ext.gitconfig` (core.filemode false -> true)
+        wt_write(wt_ext, "[core]\n\tfilemode = true\n")?
+        let pre_wt_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_wt_on.source != "alerts_cache" && pre_wt_on.matches.len() == 1u64 && pre_wt_on.matches[0].other_file == "task.sh")
+
+        let cyc_wt_on = refresh_watch_indexes(mut state)?
+        assert(cyc_wt_on.is_some())
+        let cached_wt_on = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(cached_wt_on.source == "alerts_cache" && cached_wt_on.matches.len() == 1u64)
+
+        // Flip `wt_ext.gitconfig` back to false -> pre-poll invalidation + warm cache clears
+        wt_write(wt_ext, "[core]\n\tfilemode = false\n")?
+        let pre_wt_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_wt_off.source != "alerts_cache" && pre_wt_off.matches.is_empty())
+        let cyc_wt_off = refresh_watch_indexes(mut state)?
+        assert(cyc_wt_off.is_some())
+        let cached_wt_off = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(cached_wt_off.source == "alerts_cache" && cached_wt_off.matches.is_empty())
+
+        // 3. Edit `[includeIf ...]` target `cond.gitconfig` -> immediate stamp invalidation!
+        let before_cond = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+        wt_write(cond_cfg, "[user]\n\tname = cond-updated\n")?
+        let after_cond = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+        assert(before_cond != after_cond)
+        let pre_cond = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(pre_cond.source != "alerts_cache")
+        let _cyc_cond = refresh_watch_indexes(mut state)?
+        let post_cond = run_claim_check_par(audit_claim(repo, alerts, "task.sh"))
+        assert(post_cond.source == "alerts_cache" && post_cond.matches.is_empty())
+    }
+}
+
+test "file_dir_ancestor_conflicts_case_insensitive_scan_and_watch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Part A: Pure unit check on detect_file_dir_conflicts via analyze_precomputed_collisions_with_blobs
+        let wt_a = WorktreeInfo {
+            path: "", branch: "lane-a", lane_name: "lane-a", head_sha: "aaa", merge_base: "000",
+            commits_ahead: true, dirty_count: 0u64,
+            files: [
+                ChangedFile {
+                    path: "P", kind: FileChangeKind.Added, is_dirty: false, skip_kind: FileSkipKind.None,
+                    base_sha: "", current_sha: "sha_p", base_content: .None, current_content: .Some("file P\n"),
+                },
+                ChangedFile {
+                    path: "Dir/Sub", kind: FileChangeKind.Added, is_dirty: false, skip_kind: FileSkipKind.None,
+                    base_sha: "", current_sha: "sha_ds", base_content: .None, current_content: .Some("file Dir/Sub\n"),
+                },
+            ],
+        }
+        let wt_b = WorktreeInfo {
+            path: "", branch: "lane-b", lane_name: "lane-b", head_sha: "bbb", merge_base: "000",
+            commits_ahead: true, dirty_count: 0u64,
+            files: [
+                ChangedFile {
+                    path: "p/child", kind: FileChangeKind.Added, is_dirty: false, skip_kind: FileSkipKind.None,
+                    base_sha: "", current_sha: "sha_pc", base_content: .None, current_content: .Some("child\n"),
+                },
+                ChangedFile {
+                    path: "dir/sub/deep.txt", kind: FileChangeKind.Added, is_dirty: false, skip_kind: FileSkipKind.None,
+                    base_sha: "", current_sha: "sha_dsd", base_content: .None, current_content: .Some("deep\n"),
+                },
+                ChangedFile {
+                    path: "p2/child", kind: FileChangeKind.Added, is_dirty: false, skip_kind: FileSkipKind.None,
+                    base_sha: "", current_sha: "sha_p2", base_content: .None, current_content: .Some("ok\n"),
+                },
+            ],
+        }
+        let contracts_u: Vec<LaneContracts> = [
+            LaneContracts { changes: [], manifest_by_file: Map.new() },
+            LaneContracts { changes: [], manifest_by_file: Map.new() },
+        ]
+        let ic_opts = default_scan_options()
+        ic_opts.ignore_case = true
+        let mb1 = Map.new<str, str>()
+        let bb1 = Map.new<str, str>()
+        let (ic_alerts, ic_counts) = analyze_precomputed_collisions_with_blobs(
+            "", [wt_a.clone(), wt_b.clone()], contracts_u, Set.new(), Map.new(), ic_opts, mut mb1, mut bb1,
+        )
+        assert(ic_alerts.len() == 2u64 && ic_counts.text_conflicts == 2u64)
+        let saw_p_u = for al in ic_alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "P" && al.file_b == "p/child" {
+                break true
+            }
+        } else { false }
+        let saw_ds_u = for al in ic_alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "Dir/Sub" && al.file_b == "dir/sub/deep.txt" {
+                break true
+            }
+        } else { false }
+        assert(saw_p_u && saw_ds_u)
+
+        let cs_opts = default_scan_options()
+        cs_opts.ignore_case = false
+        let mb2 = Map.new<str, str>()
+        let bb2 = Map.new<str, str>()
+        let (cs_alerts, _cs_counts) = analyze_precomputed_collisions_with_blobs(
+            "", [wt_a, wt_b], contracts_u, Set.new(), Map.new(), cs_opts, mut mb2, mut bb2,
+        )
+        assert(cs_alerts.is_empty())
+
+        // Part B: Real Git multi-worktree repo with core.ignorecase = true across scan, watch --once, and live watch
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_file_dir_ic_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let la = tmp.join("la")?
+        let lb = tmp.join("lb")?
+        let alerts = tmp.join("alerts")?
+        let alerts_once = tmp.join("alerts-once")?
+        std.sys.Fs.make_dir_all(repo)?
+        wt_init_repo(repo)?
+        let _ic_on = wt_git_ok(repo, ["config", "core.ignorecase", "true"])?
+        wt_write(std.path.join(repo, "base.txt"), "base\n")?
+        wt_commit(repo, "base")?
+        t_worktree(repo, la, "lane-a")?
+        t_worktree(repo, lb, "lane-b")?
+
+        wt_write(std.path.join(la, "P"), "file P\n")?
+        std.sys.Fs.make_dir_all(std.path.join(la, "Mix"))?
+        wt_write(std.path.join(la, "Mix/Node"), "file Mix/Node\n")?
+        wt_commit(la, "add upper files")?
+
+        std.sys.Fs.make_dir_all(std.path.join(lb, "p"))?
+        wt_write(std.path.join(lb, "p/child"), "child under p\n")?
+        std.sys.Fs.make_dir_all(std.path.join(lb, "mix/node"))?
+        wt_write(std.path.join(lb, "mix/node/leaf.txt"), "leaf\n")?
+        std.sys.Fs.make_dir_all(std.path.join(lb, "p2"))?
+        wt_write(std.path.join(lb, "p2/child"), "negative control\n")?
+        wt_commit(lb, "add lower dirs")?
+
+        let scan_ic = run_scan(repo, "main", true)?
+        assert(scan_ic.alerts.len() == 2u64 && scan_ic.stats.text_conflicts == 2u64)
+        let saw_p_scan = for al in scan_ic.alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "P" && al.file_b == "p/child" {
+                break true
+            }
+        } else { false }
+        let saw_mix_scan = for al in scan_ic.alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "Mix/Node" && al.file_b == "mix/node/leaf.txt" {
+                break true
+            }
+        } else { false }
+        assert(saw_p_scan && saw_mix_scan)
+
+        let scan_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", repo.clone(), "--fail-on-conflict", "--json"])
+        }
+        assert(scan_code == 1u8)
+
+        let once_out = provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["watch", "--repo", repo.clone(), "--alerts-dir", alerts_once.clone(), "--once", "--json"])
+            assert(code == 0u8)
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert(once_out.contains("\"detector\":\"file_dir\"") && once_out.contains("\"file_a\":\"P\"") && once_out.contains("\"file_b\":\"p/child\""))
+
+        let (st, init_cyc) = watch_state_init(repo, "main", true, alerts)?
+        assert(st.complete && st.ignore_case)
+        assert(init_cyc.alerts.len() == 2u64)
+        let saw_p_watch = for al in init_cyc.alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "P" && al.file_b == "p/child" {
+                break true
+            }
+        } else { false }
+        assert(saw_p_watch)
+
+        // Dynamic config flip: core.ignorecase true -> false clears case-only file/dir conflicts in both scan & watch
+        let _ic_off = wt_git_ok(repo, ["config", "core.ignorecase", "false"])?
+        let scan_cs = run_scan(repo, "main", true)?
+        assert(scan_cs.alerts.is_empty())
+        let cyc_off = refresh_watch_indexes(mut st)?
+        assert(cyc_off.is_some())
+        assert(!st.ignore_case && st.last_alerts.is_empty())
+    }
+}

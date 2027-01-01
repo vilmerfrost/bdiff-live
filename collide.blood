@@ -1482,6 +1482,7 @@ pub fn analyze_precomputed_collisions_with_blobs(
         owner_keys,
         owner_paths,
         owner_buckets,
+        opts.ignore_case,
         mut seen_alert_keys,
         mut alerts,
         mut counts,
@@ -1491,72 +1492,113 @@ pub fn analyze_precomputed_collisions_with_blobs(
     (move alerts, move counts)
 }
 
+priv fn normalize_file_dir_key(path: str, ignore_case: bool) -> str {
+    let key = normalize_claim_key(path)
+    if ignore_case { to_ascii_lower(key) } else { move key }
+}
+
 // Detect file/directory ancestor-path conflicts (e.g. lane A owns file `p` while lane B owns `p/child`)
 // using exact `/` boundaries so unrelated prefixes like `p` vs `p2/child` stay 100% clean.
+// When `ignore_case` is true (e.g. `core.ignorecase = true`), normalize path components consistently
+// so `P` (file) vs `p/child` (directory entry) is detected identically across `scan` and `watch`.
 priv fn detect_file_dir_conflicts(
     active: Vec<WorktreeInfo>,
     owner_keys: Map<str, u64>,
     owner_paths: Vec<str>,
     owner_buckets: Vec<Vec<(u64, u64)>>,
+    ignore_case: bool,
     mut seen_alert_keys: Set<str>,
     mut alerts: Vec<CollisionAlert>,
     mut counts: CollisionCounts,
 ) {
+    let norm_keys: Map<str, u64> = Map.new()
+    let norm_groups: Vec<Vec<u64>> = []
+    if ignore_case {
+        for bi in 0..owner_paths.len() {
+            let nk = normalize_file_dir_key(owner_paths[bi], true)
+            if nk.is_empty() { continue }
+            match norm_keys.get_view(nk) {
+                .Some(gi) => norm_groups[gi].push(bi),
+                .None => {
+                    let gi = norm_groups.len()
+                    norm_keys.insert(move nk, gi)
+                    norm_groups.push([bi])
+                },
+            }
+        }
+    }
+
     for bi in 0..owner_paths.len() {
         let child = owner_paths[bi]
-        let clen = child.len()
+        let norm_child = normalize_file_dir_key(child, ignore_case)
+        let clen = norm_child.len()
         for pos in 1..clen {
-            if child.byte(pos) != 47u8 {
+            if norm_child.byte(pos) != 47u8 {
                 continue
             }
-            let anc_bi = match owner_keys.get_view(child[0..pos]) {
-                .Some(idx) => idx,
-                .None => continue,
+            let prefix = norm_child[0..pos]
+            let anc_bis: Vec<u64> = []
+            if ignore_case {
+                if norm_keys.get_view(prefix) is .Some(gi) {
+                    for abi in norm_groups[gi] {
+                        anc_bis.push(abi)
+                    }
+                }
+            } else {
+                if owner_keys.get_view(prefix) is .Some(abi) {
+                    anc_bis.push(abi)
+                }
             }
-            let anc = owner_paths[anc_bi]
+            if anc_bis.is_empty() { continue }
             let emitted: u64 = 0u64
-            for oa in owner_buckets[anc_bi] {
+            for anc_bi in anc_bis {
                 if emitted >= MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE {
                     break
                 }
-                let wi_a = oa.0
-                let fi_a = oa.1
-                if active[wi_a].files[fi_a].kind is .Deleted {
-                    continue
-                }
-                let lane_a = active[wi_a].lane_name
-                for ob in owner_buckets[bi] {
+                let anc = owner_paths[anc_bi]
+                for oa in owner_buckets[anc_bi] {
                     if emitted >= MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE {
                         break
                     }
-                    let wi_b = ob.0
-                    let fi_b = ob.1
-                    if wi_a == wi_b || (active[wi_b].files[fi_b].kind is .Deleted) {
+                    let wi_a = oa.0
+                    let fi_a = oa.1
+                    if active[wi_a].files[fi_a].kind is .Deleted {
                         continue
                     }
-                    let lane_b = active[wi_b].lane_name
-                    let dedup = "filedir:$lane_a:$anc:$lane_b"
-                    if seen_alert_keys.contains(dedup) {
-                        continue
+                    let lane_a = active[wi_a].lane_name
+                    for ob in owner_buckets[bi] {
+                        if emitted >= MAX_SKIPPED_OVERLAP_ALERTS_PER_FILE {
+                            break
+                        }
+                        let wi_b = ob.0
+                        let fi_b = ob.1
+                        if wi_a == wi_b || (active[wi_b].files[fi_b].kind is .Deleted) {
+                            continue
+                        }
+                        let lane_b = active[wi_b].lane_name
+                        let dedup = "filedir:$lane_a:$prefix:$lane_b"
+                        if seen_alert_keys.contains(dedup) {
+                            continue
+                        }
+                        seen_alert_keys.insert(move dedup)
+                        counts.shared_file_pairs = counts.shared_file_pairs + 1u64
+                        counts.text_conflicts = counts.text_conflicts + 1u64
+                        emitted = emitted + 1u64
+                        alerts.push(CollisionAlert {
+                            kind: "TEXT_CONFLICT",
+                            detector: "file_dir",
+                            severity: "error",
+                            lane_a: lane_a.clone(),
+                            file_a: anc.clone(),
+                            line_a: 1u64,
+                            change_a: "file/directory conflict: file '$anc' vs directory path '$child'",
+                            lane_b: lane_b.clone(),
+                            file_b: child.clone(),
+                            line_b: 1u64,
+                            reference_b: "directory entry '$child' conflicts with file '$anc'",
+                            summary: "File/directory conflict: $lane_a file '$anc' vs $lane_b path '$child'",
+                        })
                     }
-                    seen_alert_keys.insert(move dedup)
-                    counts.shared_file_pairs = counts.shared_file_pairs + 1u64
-                    counts.text_conflicts = counts.text_conflicts + 1u64
-                    emitted = emitted + 1u64
-                    alerts.push(CollisionAlert {
-                        kind: "TEXT_CONFLICT",
-                        detector: "file_dir",
-                        severity: "error",
-                        lane_a: lane_a.clone(),
-                        file_a: anc.clone(),
-                        line_a: 1u64,
-                        change_a: "file/directory conflict: file '$anc' vs directory path '$child'",
-                        lane_b: lane_b.clone(),
-                        file_b: child.clone(),
-                        line_b: 1u64,
-                        reference_b: "directory entry '$child' conflicts with file '$anc'",
-                        summary: "File/directory conflict: $lane_a file '$anc' vs $lane_b path '$child'",
-                    })
                 }
             }
         }

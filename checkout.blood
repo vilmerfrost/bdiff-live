@@ -148,17 +148,300 @@ priv fn scan_git_config_flags(body: str) -> (Option<bool>, Option<bool>) {
     (ignore_case, worktree_config)
 }
 
+priv fn unquote_git_config_value(raw: str) -> str {
+    let trimmed = strip_git_config_comment(raw)
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let in_quotes = false
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let nxt = trimmed.byte(i + 1u64)
+            if nxt == 110u8 {
+                out.push_byte(10u8)
+            } else if nxt == 116u8 {
+                out.push_byte(9u8)
+            } else if nxt == 98u8 {
+                out.push_byte(8u8)
+            } else {
+                out.push_byte(nxt)
+            }
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 {
+            in_quotes = !in_quotes
+            i = i + 1u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// Parse a `[section]` or `[section "subsection"]` header line.
+// Returns `(section_name_lower, has_subsection, remainder_after_close_bracket)`.
+priv fn parse_git_config_header(line: str) -> (str, bool, str) {
+    let n = line.len()
+    let in_quotes = false
+    let escaped = false
+    let close_opt: Option<u64> = for i in 1..n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+            continue
+        }
+        if b == 34u8 {
+            in_quotes = !in_quotes
+            continue
+        }
+        if !in_quotes && b == 93u8 {
+            break .Some(i)
+        }
+    } else { .None }
+    let close = match close_opt {
+        .Some(c) => c,
+        .None => return ("", false, ""),
+    }
+    let inner = line[1..close].trim()
+    let rest = if close + 1u64 < n { line[(close + 1u64)..n].trim() } else { "" }
+    let split_at = inner.len()
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == 32u8 || b == 9u8 || b == 34u8 {
+            split_at = i
+            break
+        }
+    }
+    let name = to_ascii_lower(inner[0..split_at].trim())
+    let has_sub = split_at < inner.len()
+    (move name, has_sub, move rest)
+}
+
+priv fn extract_git_config_include_paths(body: str, include_conditional: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let section = ""
+    let has_sub = false
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let entry = line.clone()
+        if line.starts_with("[") {
+            let (sec, sub, rest) = parse_git_config_header(line)
+            section = move sec
+            has_sub = sub
+            if rest.is_empty() || rest.starts_with("#") || rest.starts_with(";") { continue }
+            entry = move rest
+        }
+        let is_inc = (section == "include" && !has_sub) || (include_conditional && section == "includeif")
+        if !is_inc { continue }
+        if (try entry.find("=")) is .Ok(eq) {
+            let key = to_ascii_lower(entry[0..eq].trim())
+            if key == "path" {
+                let val = unquote_git_config_value(entry[(eq + 1u64)..entry.len()])
+                if !val.is_empty() {
+                    out.push(move val)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_git_include_path(from_config_file: str, raw_include: str, home: str) -> str {
+    if raw_include.is_empty() { return "" }
+    if raw_include.starts_with("~/") {
+        if home.is_empty() { return "" }
+        let tail = raw_include[2..raw_include.len()].clone()
+        return std.path.normalize(std.path.join(home, tail))
+    }
+    if raw_include.starts_with("/") {
+        return std.path.normalize(raw_include)
+    }
+    let parent = std.path.parent(from_config_file) ?? ""
+    if parent.is_empty() {
+        std.path.normalize(raw_include)
+    } else {
+        std.path.normalize(std.path.join(parent, raw_include))
+    }
+}
+
+priv fn collect_git_config_includes(
+    roots: Vec<str>,
+    max_depth: u64,
+    home: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let included_seen: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let queue_paths: Vec<str> = []
+    let queue_depths: Vec<u64> = []
+
+    for r in roots {
+        if r.is_empty() || is_secret_fenced_path(r) { continue }
+        let norm = std.path.normalize(r)
+        if norm.is_empty() || is_secret_fenced_path(norm) { continue }
+        let vkey = std.sys.Fs.resolve(norm) ?? norm.clone()
+        if visited.insert(move vkey) {
+            queue_paths.push(move norm)
+            queue_depths.push(0u64)
+        }
+    }
+
+    let qi: u64 = 0u64
+    while qi < queue_paths.len() {
+        let cur_path = queue_paths[qi].clone()
+        let depth = queue_depths[qi]
+        qi = qi + 1u64
+        if depth >= max_depth { continue }
+        let body = match read_disk_text_safe_bounded(cur_path, 65536u64) {
+            .Some(b) => move b,
+            .None => continue,
+        }
+        let inc_raws = extract_git_config_include_paths(body, true)
+        for raw_inc in inc_raws {
+            let inc_path = resolve_git_include_path(cur_path, raw_inc, home)
+            if inc_path.is_empty() || is_secret_fenced_path(inc_path) { continue }
+            if included_seen.insert(inc_path.clone()) {
+                out.push(inc_path.clone())
+            }
+            if depth + 1u64 < max_depth {
+                let vkey = std.sys.Fs.resolve(inc_path) ?? inc_path.clone()
+                if visited.insert(move vkey) {
+                    queue_paths.push(move inc_path)
+                    queue_depths.push(depth + 1u64)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn scan_git_config_flags_file(
+    config_path: str,
+    depth: u64,
+    max_depth: u64,
+    mut active_stack: Set<str>,
+) -> (Option<bool>, Option<bool>) needs { std.sys.Fs } {
+    if config_path.is_empty() || is_secret_fenced_path(config_path) {
+        return (.None, .None)
+    }
+    let norm = std.path.normalize(config_path)
+    let vkey = std.sys.Fs.resolve(norm) ?? norm.clone()
+    if !active_stack.insert(vkey.clone()) {
+        return (.None, .None)
+    }
+    let ignore_case: Option<bool> = .None
+    let worktree_config: Option<bool> = .None
+    let body = read_disk_text_safe_bounded(norm, 65536u64) ?? ""
+    let section = ""
+    let has_sub = false
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let entry = line.clone()
+        if line.starts_with("[") {
+            let (sec, sub, rest) = parse_git_config_header(line)
+            section = move sec
+            has_sub = sub
+            if rest.is_empty() || rest.starts_with("#") || rest.starts_with(";") { continue }
+            entry = move rest
+        }
+        if section == "include" && !has_sub && depth < max_depth {
+            if (try entry.find("=")) is .Ok(eq) {
+                let key = to_ascii_lower(entry[0..eq].trim())
+                if key == "path" {
+                    let val = unquote_git_config_value(entry[(eq + 1u64)..entry.len()])
+                    let inc_path = resolve_git_include_path(norm, val, "")
+                    if !inc_path.is_empty() && !is_secret_fenced_path(inc_path) {
+                        let (sub_ic, sub_wt) = scan_git_config_flags_file(
+                            inc_path,
+                            depth + 1u64,
+                            max_depth,
+                            mut active_stack,
+                        )
+                        if sub_ic is .Some(b) { ignore_case = .Some(b) }
+                        if sub_wt is .Some(b) { worktree_config = .Some(b) }
+                    }
+                }
+            }
+            continue
+        }
+        if has_sub || (section != "core" && section != "extensions") { continue }
+        let key = ""
+        let parsed: Option<bool> = .None
+        if (try entry.find("=")) is .Ok(eq) {
+            key = to_ascii_lower(entry[0..eq].trim())
+            parsed = parse_git_config_bool(entry[(eq + 1u64)..entry.len()])
+        } else {
+            key = to_ascii_lower(strip_git_config_comment(entry))
+            parsed = .Some(true)
+        }
+        if section == "core" && key == "ignorecase" {
+            if parsed is .Some(b) { ignore_case = .Some(b) }
+        } else if section == "extensions" && key == "worktreeconfig" {
+            if parsed is .Some(b) { worktree_config = .Some(b) }
+        }
+    }
+    let _removed = active_stack.remove(vkey)
+    (ignore_case, worktree_config)
+}
+
 priv fn repo_ignore_case(ctx: Checkout) -> bool needs { std.sys.Fs } {
     if ctx.common.is_empty() { return false }
-    let body = read_disk_text_safe_bounded(std.path.join(ctx.common, "config"), 65536) ?? ""
-    let (ignore_case, worktree_config) = scan_git_config_flags(body)
+    let stack = Set.new<str>()
+    let (ignore_case, worktree_config) = scan_git_config_flags_file(
+        std.path.join(ctx.common, "config"),
+        0u64,
+        4u64,
+        mut stack,
+    )
     let result = ignore_case ?? false
     if worktree_config == .Some(true) && !ctx.dir.is_empty() {
-        let wt_body = read_disk_text_safe_bounded(std.path.join(ctx.dir, "config.worktree"), 65536) ?? ""
-        let (wt_ignore_case, _wt_ext) = scan_git_config_flags(wt_body)
+        let wt_stack = Set.new<str>()
+        let (wt_ignore_case, _wt_ext) = scan_git_config_flags_file(
+            std.path.join(ctx.dir, "config.worktree"),
+            0u64,
+            4u64,
+            mut wt_stack,
+        )
         if wt_ignore_case is .Some(b) { result = b }
     }
     result
+}
+
+priv fn any_repo_ignore_case(repo_path: str, worktree_paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    if repo_path.is_empty() { return false }
+    let ctx = checkout(repo_path)
+    if ctx.common.is_empty() { return false }
+    let stack = Set.new<str>()
+    let (base_ic, worktree_config) = scan_git_config_flags_file(
+        std.path.join(ctx.common, "config"),
+        0u64,
+        4u64,
+        mut stack,
+    )
+    let base_val = base_ic ?? false
+    if worktree_config != .Some(true) {
+        return base_val
+    }
+    if repo_ignore_case(ctx) {
+        return true
+    }
+    for wp in worktree_paths {
+        if wp.is_empty() || wp == repo_path { continue }
+        if repo_ignore_case(checkout(wp)) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn claim_branch_for(ctx: Checkout, branch: str) -> str needs { std.sys.Fs } {
@@ -333,7 +616,7 @@ priv fn pid_is_alive(pid: i64) -> bool needs { std.sys.Process } {
 priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !summary.complete || summary.version != version() || ctx.common.is_empty()
         || summary.common != ctx.common || summary.registry_ns != registry_mtime(ctx.common)
-        || summary.config_stamp != combined_config_stamp(ctx.common, summary.exclude_files)
+        || summary.config_stamp != combined_config_stamp(ctx.common, summary.exclude_files, summary.home_dir)
         || summary.refs_stamp.is_empty() || summary.refs_stamp != refs_heads_stamp(ctx.common)
         || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha
         || !pid_is_alive(summary.watcher_pid) { return false }

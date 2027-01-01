@@ -91,6 +91,7 @@ pub struct WatchSummaryFile {
     pub refs_stamp: str = "",
     pub config_stamp: str = "",
     pub exclude_files: Vec<str> = [],
+    pub home_dir: str = "",
     pub watcher_pid: i64 = 0,
     pub complete: bool = false,
     pub claim_cycle: u64 = 0,
@@ -218,6 +219,8 @@ pub struct WatchState {
     pub external_exclude_stamp: str = "",
     pub common_config_stamp: str = "",
     pub config_stamp: str = "",
+    pub home_dir: str = "",
+    pub ignore_case: bool = false,
     pub watcher_pid: i64 = 0,
     pub complete: bool = true,
     pub claim_cycle: u64 = 0,
@@ -533,9 +536,13 @@ priv fn external_exclude_stamp(paths: Vec<str>) -> str needs { std.sys.Fs } {
     content_hash_key(buf.to_str() ?? "")
 }
 
-priv fn combined_config_stamp(common: str, exclude_files: Vec<str>) -> str needs { std.sys.Fs } {
+priv fn combined_config_stamp(common: str, exclude_files: Vec<str>, home_dir: str) -> str needs { std.sys.Fs } {
     if common.is_empty() { return "" }
     let buf = std.bytes.Bytes.with_capacity(256u64)
+    let include_roots: Vec<str> = [
+        std.path.join(common, "config"),
+        std.path.join(common, "config.worktree"),
+    ]
     buf.push_str("c=")
     buf.push_str(common_config_stamp(common))
     buf.push_str("\nx=")
@@ -553,11 +560,17 @@ priv fn combined_config_stamp(common: str, exclude_files: Vec<str>) -> str needs
         names.sort()
         for name in names {
             let wt_dir = std.path.join(wt_root, name)
+            include_roots.push(std.path.join(wt_dir, "config.worktree"))
             buf.push_str("\nw=")
             buf.push_str(name)
             buf.push_byte(61u8)
             buf.push_str(worktree_config_stamp(wt_dir))
         }
+    }
+    let included_files = collect_git_config_includes(include_roots, 4u64, home_dir)
+    if !included_files.is_empty() {
+        buf.push_str("\ni=")
+        buf.push_str(external_exclude_stamp(included_files))
     }
     if !exclude_files.is_empty() {
         buf.push_str("\ne=")
@@ -961,6 +974,7 @@ priv fn persist_watch_alerts(
         refs_stamp: state.refs_stamp.clone(),
         config_stamp: state.config_stamp.clone(),
         exclude_files: state.exclude_files.clone(),
+        home_dir: state.home_dir.clone(),
         watcher_pid: state.watcher_pid,
         complete: state.complete, claim_cycle: state.claim_cycle,
         version: version(),
@@ -1083,13 +1097,15 @@ priv fn recompute_watch_collisions(
         if state.base_blob_cache.get_view(spec) is .Some(key) { used.insert(key.to_owned()) }
     }
     prune_watch_blobs(mut state, used)
+    let scan_opts = default_scan_options()
+    scan_opts.ignore_case = state.ignore_case
     let (alerts, _counts) = analyze_precomputed_collisions_with_blobs(
         state.repo_path,
         active_wts,
         lane_contracts,
         incomplete_keys,
         state.blobs,
-        default_scan_options(),
+        scan_opts,
         mut state.pair_mb_cache,
         mut state.pair_blob_cache,
     )
@@ -1170,9 +1186,11 @@ priv fn watch_snapshot(
             wt_paths_for_excl.push(kw.path.clone())
         }
     }
+    let home_dir = std.sys.Env.var("HOME") ?? ""
     let excl_files = resolve_watch_exclude_files(repo_path, ctx.common, wt_paths_for_excl)
     let ext_excl_stamp = external_exclude_stamp(excl_files)
-    let all_cfg_stamp = combined_config_stamp(ctx.common, excl_files)
+    let all_cfg_stamp = combined_config_stamp(ctx.common, excl_files, home_dir)
+    let watch_ignore_case = any_repo_ignore_case(ctx.root, wt_paths_for_excl)
     let live_paths = Set.new<str>()
     let complete = true
     let canonical_repo = std.sys.Fs.resolve(repo_path) ?? repo_path.clone()
@@ -1282,6 +1300,8 @@ priv fn watch_snapshot(
         common: move ctx.common, registry_ns, refs_stamp: move refs_stamp, exclude_stamp: move exclude_stamp,
         exclude_files: move excl_files, external_exclude_stamp: move ext_excl_stamp,
         common_config_stamp: move common_cfg_stamp, config_stamp: move all_cfg_stamp,
+        home_dir: move home_dir,
+        ignore_case: watch_ignore_case,
         watcher_pid: std.sys.Process.pid().to_i64(),
         complete, blobs: move blobs,
         canonical_repo_path: move canonical_repo,
@@ -1626,16 +1646,27 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
     }
     let cur_ext_excl = external_exclude_stamp(state.exclude_files)
     let ext_excl_changed = cur_ext_excl != state.external_exclude_stamp
-    if cfg_changed || any_wt_cfg_changed || ext_excl_changed {
+    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    let wt_paths = watch_worktree_paths(state)
+    if cfg_changed || any_wt_cfg_changed || ext_excl_changed || all_cfg_changed {
         state.exclude_files = resolve_watch_exclude_files(
             state.repo_path,
             state.common,
-            watch_worktree_paths(state),
+            wt_paths,
         )
         state.external_exclude_stamp = external_exclude_stamp(state.exclude_files)
+        cur_all_cfg = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+        all_cfg_changed = all_cfg_changed || cur_all_cfg != state.config_stamp
     }
-    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files)
-    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    let ic_changed = false
+    if cfg_changed || any_wt_cfg_changed || all_cfg_changed {
+        let cur_ic = any_repo_ignore_case(state.repo_path, wt_paths)
+        if cur_ic != state.ignore_case {
+            state.ignore_case = cur_ic
+            ic_changed = true
+        }
+    }
     if all_cfg_changed {
         state.config_stamp = move cur_all_cfg
     }
@@ -1653,7 +1684,7 @@ priv fn refresh_watch_indexes(mut state: WatchState) -> Option<WatchCycleResult>
             }
         }
     }
-    if reparsed == 0u64 {
+    if reparsed == 0u64 && !ic_changed {
         if cfg_changed || any_wt_cfg_changed || all_cfg_changed || ext_excl_changed || excl_changed {
             let elapsed_ns = timer.elapsed_ns()
             let trigger_file = if cfg_changed {
@@ -2346,16 +2377,22 @@ pub fn watch_state_apply_events(
     if ext_excl_changed {
         resync_all_worktrees = true
     }
-    if cfg_changed || !config_wts.is_empty() || ext_excl_changed {
+    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    let wt_paths = watch_worktree_paths(state)
+    if cfg_changed || !config_wts.is_empty() || ext_excl_changed || all_cfg_changed {
         state.exclude_files = resolve_watch_exclude_files(
             state.repo_path,
             state.common,
-            watch_worktree_paths(state),
+            wt_paths,
         )
         state.external_exclude_stamp = external_exclude_stamp(state.exclude_files)
+        cur_all_cfg = combined_config_stamp(state.common, state.exclude_files, state.home_dir)
+        all_cfg_changed = all_cfg_changed || cur_all_cfg != state.config_stamp
     }
-    let cur_all_cfg = combined_config_stamp(state.common, state.exclude_files)
-    let all_cfg_changed = cur_all_cfg != state.config_stamp
+    if cfg_changed || !config_wts.is_empty() || all_cfg_changed {
+        state.ignore_case = any_repo_ignore_case(state.repo_path, wt_paths)
+    }
     if all_cfg_changed {
         state.config_stamp = move cur_all_cfg
     }

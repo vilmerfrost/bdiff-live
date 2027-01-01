@@ -33,6 +33,7 @@ pub struct ScanOptions {
     pub claim_target: str = "",
     pub remote_paths: Vec<str> = [],
     pub watch_snapshot: bool = false,
+    pub ignore_case: bool = false,
     pub max_file_bytes: u64,
     pub include_lockfiles: bool,
     pub max_merge3_pairs_per_file: u64,
@@ -65,6 +66,7 @@ pub fn clone_scan_options(opts: ScanOptions) -> ScanOptions {
         local_branches: opts.local_branches,
         stream_claim: opts.stream_claim,
         watch_snapshot: opts.watch_snapshot,
+        ignore_case: opts.ignore_case,
         claim_target: opts.claim_target.clone(),
         claim_paths: opts.claim_paths.clone(),
         claim_branch: opts.claim_branch.clone(),
@@ -1565,6 +1567,15 @@ priv fn discover_wave2_and_finish(
         }
     }
 
+    let disc_opts = clone_scan_options(opts)
+    if !disc_opts.ignore_case {
+        let wt_paths: Vec<str> = Vec.with_capacity(all_worktrees.len())
+        for kw in all_worktrees {
+            if !kw.path.is_empty() { wt_paths.push(kw.path.clone()) }
+        }
+        disc_opts.ignore_case = any_repo_ignore_case(repo_path, wt_paths)
+    }
+
     let disc = DiscoveryResult {
         error: move probe_error,
         repo_path: repo_path.clone(),
@@ -1578,7 +1589,7 @@ priv fn discover_wave2_and_finish(
         secret_files_skipped: 0,
         lockfiles_skipped: 0,
         oversized_files_skipped: 0,
-        options: clone_scan_options(opts),
+        options: move disc_opts,
         blobs: Map.new(),
         all_worktrees: move all_worktrees,
         active: [],
