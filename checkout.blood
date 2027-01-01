@@ -262,36 +262,64 @@ priv fn registry_mtime(common: str) -> i64 needs { std.sys.Fs } {
     }
 }
 
-// A worktree watcher has no file events for standalone branches. Fall back
-// to Git when any such ref exists, including packed and nested names.
-priv fn watched_heads(ctx: Checkout, cache: ClaimCacheFile) -> bool needs { std.sys.Fs } {
-    if cache.duplicate_tips { return false }
-    let names = Set.new<str>()
-    for branch in cache.branches { names.insert(branch.clone()) }
-    let root = std.path.join(ctx.common, "refs/heads")
+// Hash all local branch refs (packed-refs overridden by loose refs/heads/*)
+// canonically so branch create/update/delete invalidates watch immediately
+// while `git pack-refs` without tip changes keeps the exact same stamp.
+priv fn refs_heads_stamp(common: str) -> str needs { std.sys.Fs } {
+    if common.is_empty() { return "" }
+    let heads: Map<str, str> = Map.new()
+    let packed = std.path.join(common, "packed-refs")
+    match try std.sys.Fs.lstat(packed) {
+        .Ok(_) => {
+            let contents = match read_disk_text_safe_bounded(packed, 4194304u64) {
+                .Some(s) => move s,
+                .None => return "",
+            }
+            for line in contents.lines() {
+                let trimmed = line.trim()
+                if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("^") { continue }
+                if (try trimmed.find(" refs/heads/")) is .Ok(pos) {
+                    let sha = trimmed[0..pos].trim()
+                    let name = trimmed[(pos + 12u64)..trimmed.len()].trim()
+                    if !name.is_empty() && !sha.is_empty() {
+                        heads.insert(move name, move sha)
+                    }
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(_) => return "",
+    }
+    let root = std.path.join(common, "refs/heads")
     let dirs: Vec<str> = [""]
     while !dirs.is_empty() {
         let prefix = dirs.pop() ?? ""
         let entries = match try std.sys.Fs.list(std.path.join(root, prefix)) {
             .Ok(v) => move v,
-            .Err(_) => return false,
+            .Err(_) => return "",
         }
         for item in entries {
             let name = "$prefix${item.name}"
-            if item.kind == .Dir { dirs.push("$name/") }
-            else if !names.contains(name) { return false }
-        }
-    }
-    let packed = std.path.join(ctx.common, "packed-refs")
-    if std.sys.Fs.exists(packed) ?? true {
-        let contents = match read_disk_text_safe_bounded(packed, 4194304) { .Some(s) => s, .None => return false }
-        for line in contents.lines() {
-            if (try line.find(" refs/heads/")) is .Ok(pos) {
-                if !names.contains(line[(pos+12)..line.len()]) { return false }
+            if item.kind == .Dir {
+                dirs.push("$name/")
+            } else if !item.name.ends_with(".lock") {
+                let raw = (read_disk_text_safe_bounded(std.path.join(root, name), 256u64) ?? "").trim()
+                heads.insert(move name, move raw)
             }
         }
     }
-    true
+    let names = heads.keys_view().to_vec()
+    names.sort()
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for name in names {
+        if heads.get_view(name) is .Some(sha) {
+            buf.push_str(name)
+            buf.push_byte(61u8)
+            buf.push_str(sha)
+            buf.push_byte(10u8)
+        }
+    }
+    content_hash_key(buf.to_str() ?? "")
 }
 
 priv fn pid_is_alive(pid: i64) -> bool needs { std.sys.Process } {
@@ -306,6 +334,7 @@ priv fn watch_current(dir: str, ctx: Checkout, summary: WatchSummaryFile) -> boo
     if !summary.complete || summary.version != version() || ctx.common.is_empty()
         || summary.common != ctx.common || summary.registry_ns != registry_mtime(ctx.common)
         || summary.config_stamp != combined_config_stamp(ctx.common, summary.exclude_files)
+        || summary.refs_stamp.is_empty() || summary.refs_stamp != refs_heads_stamp(ctx.common)
         || summary.base_sha.is_empty() || local_tip(ctx, summary.base) != summary.base_sha
         || !pid_is_alive(summary.watcher_pid) { return false }
     let stamp = std.sys.Fs.read_text(std.path.join(dir, "heartbeat")) ?? ""

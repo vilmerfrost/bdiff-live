@@ -1250,9 +1250,10 @@ priv fn discover_wave1(
         let linked = Set.new<str>()
         for wt in parse_worktree_porcelain(wave1_outs[1].stdout) { linked.insert(wt.branch.clone()) }
         if !exit_is_ok(wave1_outs[3].status) { fail ScanError.GitFailed { message: "cannot list local branches" } }
+        let base_short = strip_branch_prefix(base_ref)
         for line in wave1_outs[3].stdout.lines() {
             let ref_parts = line.split(" ")
-            if ref_parts.len() != 4 || linked.contains(ref_parts[3]) || ref_parts[3] == base_ref { continue }
+            if ref_parts.len() != 4 || linked.contains(ref_parts[3]) || ref_parts[3] == base_short { continue }
             let tip = ref_parts[0]
             let wt = RawWorktree { path: "", head_sha: tip.clone(), branch: ref_parts[3].clone(),
                 is_bare: false, is_prunable: false, is_detached: false }
@@ -1546,7 +1547,7 @@ priv fn discover_wave2_and_finish(
             if !is_ahead && dirty.is_empty() {
                 clean_skipped = clean_skipped + 1u64
             } else {
-                if opts.local_branches && status_out.is_empty() && !wt_head.is_empty()
+                if opts.local_branches && !opts.watch_snapshot && status_out.is_empty() && !wt_head.is_empty()
                     && !is_same_lane(all_worktrees[i].lane_name, candidates[i].branch, opts.claim_branch) {
                     if representatives.lookup(wt_head) is .Some(rep) {
                         let count = all_worktrees[rep].peer_count

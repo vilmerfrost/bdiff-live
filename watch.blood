@@ -88,6 +88,7 @@ pub struct WatchSummaryFile {
     pub live_paths: Vec<str> = [],
     pub common: str = "",
     pub registry_ns: i64 = 0,
+    pub refs_stamp: str = "",
     pub config_stamp: str = "",
     pub exclude_files: Vec<str> = [],
     pub watcher_pid: i64 = 0,
@@ -211,6 +212,7 @@ pub struct WatchState {
     pub repo_path: str,
     pub common: str,
     pub registry_ns: i64,
+    pub refs_stamp: str = "",
     pub exclude_stamp: str = "",
     pub exclude_files: Vec<str> = [],
     pub external_exclude_stamp: str = "",
@@ -261,6 +263,9 @@ priv fn trim_trailing_slash(p: str) -> str {
 }
 
 priv fn path_is_within(child: str, parent: str) -> bool {
+    if child.is_empty() || parent.is_empty() {
+        return false
+    }
     let c = trim_trailing_slash(child)
     let p = trim_trailing_slash(parent)
     if c == p {
@@ -622,8 +627,11 @@ priv fn match_event_to_worktree(worktrees: Vec<CachedWorktree>, ev_path: str) ->
     let best_len: u64 = 0u64
 
     for i in 0..worktrees.len() {
+        if worktrees[i].path.is_empty() && worktrees[i].canonical_path.is_empty() {
+            continue
+        }
         let cp = trim_trailing_slash(worktrees[i].canonical_path)
-        if clean.starts_with(cp) && clean.len() > cp.len() && clean.byte(cp.len()) == 47u8 {
+        if !cp.is_empty() && clean.starts_with(cp) && clean.len() > cp.len() && clean.byte(cp.len()) == 47u8 {
             if !found || cp.len() > best_len {
                 found = true
                 best_idx = i
@@ -631,7 +639,7 @@ priv fn match_event_to_worktree(worktrees: Vec<CachedWorktree>, ev_path: str) ->
             }
         }
         let rp = trim_trailing_slash(worktrees[i].path)
-        if rp != cp && clean.starts_with(rp) && clean.len() > rp.len() && clean.byte(rp.len()) == 47u8 {
+        if !rp.is_empty() && rp != cp && clean.starts_with(rp) && clean.len() > rp.len() && clean.byte(rp.len()) == 47u8 {
             if !found || rp.len() > best_len {
                 found = true
                 best_idx = i
@@ -950,6 +958,7 @@ priv fn persist_watch_alerts(
     let summary = WatchSummaryFile {
         landed_lanes, live_paths: state.live_paths.clone(),
         common: state.common.clone(), registry_ns: state.registry_ns,
+        refs_stamp: state.refs_stamp.clone(),
         config_stamp: state.config_stamp.clone(),
         exclude_files: state.exclude_files.clone(),
         watcher_pid: state.watcher_pid,
@@ -1114,7 +1123,7 @@ priv fn validate_alerts_dir_outside_repo(
         }
     }
     for wt in worktrees {
-        if path_is_within(canon_alerts, wt.canonical_path) {
+        if !wt.canonical_path.is_empty() && path_is_within(canon_alerts, wt.canonical_path) {
             fail WatchError.InvalidAlertsDir {
                 path: alerts_dir.clone(),
                 reason: "alerts directory must live outside target worktree '${wt.lane_name}'",
@@ -1141,8 +1150,10 @@ priv fn watch_snapshot(
     opts.include_stale = true
     opts.max_age_days = 0
     opts.watch_snapshot = true
+    opts.local_branches = true
     let ctx = checkout(repo_path)
     let registry_ns = registry_mtime(ctx.common)
+    let refs_stamp = refs_heads_stamp(ctx.common)
     let exclude_stamp = common_exclude_stamp(ctx.common)
     let common_cfg_stamp = common_config_stamp(ctx.common)
     let blobs = Map.new<str, str>()
@@ -1226,7 +1237,8 @@ priv fn watch_snapshot(
                 files_parsed = files_parsed + 1u64
             }
         }
-        let alert_rel = sanitize_lane_slug(kw.lane_name, kw.canonical_path)
+        let slug_key = if kw.canonical_path.is_empty() { kw.lane_name.clone() } else { kw.canonical_path.clone() }
+        let alert_rel = sanitize_lane_slug(kw.lane_name, slug_key)
         cached_wts.push(CachedWorktree {
             tip_secs, clean_landed: kw.clean_landed,
             head_tree: kw.head_tree.clone(),
@@ -1254,7 +1266,8 @@ priv fn watch_snapshot(
 
     let base_checkout_idx: Option<u64> = .None
     for wi in 0..cached_wts.len() {
-        if cached_wts[wi].head_sha == disc.base_sha
+        if !cached_wts[wi].path.is_empty()
+            && cached_wts[wi].head_sha == disc.base_sha
             && !cached_wts[wi].commits_ahead
             && cached_wts[wi].files.len() == 0u64
         {
@@ -1266,7 +1279,7 @@ priv fn watch_snapshot(
     let state = WatchState {
         live_paths: live_paths.items_view().to_vec(),
         repo_path: ctx.root.clone(),
-        common: move ctx.common, registry_ns, exclude_stamp: move exclude_stamp,
+        common: move ctx.common, registry_ns, refs_stamp: move refs_stamp, exclude_stamp: move exclude_stamp,
         exclude_files: move excl_files, external_exclude_stamp: move ext_excl_stamp,
         common_config_stamp: move common_cfg_stamp, config_stamp: move all_cfg_stamp,
         watcher_pid: std.sys.Process.pid().to_i64(),
@@ -1415,6 +1428,9 @@ priv fn resync_worktree_from_index(
     wt_idx: u64,
     force_git: bool,
 ) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if state.worktrees[wt_idx].path.is_empty() {
+        return false
+    }
     state.worktrees[wt_idx].ignored_untracked = Set.new()
     let git_dir = state.worktrees[wt_idx].git_dir.clone()
     let new_mtime = wt_index_mtime_ns(git_dir)
@@ -1472,7 +1488,7 @@ priv fn resync_worktree_from_index(
         }
         let abs_p = std.path.join(wt_path, rel)
         if item.1 is .Deleted {
-            let base_opt = load_single_base_blob(mut state, merge_base, rel)
+            let base_opt = load_single_base_blob(mut state, wt_idx, merge_base, rel)
             new_map.insert(rel.clone(), build_cached_file(mut state.blobs, rel, .Deleted, false, base_opt, .None))
             continue
         }
@@ -1487,7 +1503,7 @@ priv fn resync_worktree_from_index(
                     new_map.insert(rel.clone(), build_symlink_cached_file(rel, item.1, false, b_sha, sym_sha))
                 } else if st.kind is std.sys.FileKind.File && st.len <= MAX_TEXT_FILE_BYTES {
                     if read_disk_text_safe(abs_p) is .Some(txt) {
-                        let base_opt: Option<str> = if item.1 is .Added { .None } else { load_single_base_blob(mut state, merge_base, rel) }
+                        let base_opt: Option<str> = if item.1 is .Added { .None } else { load_single_base_blob(mut state, wt_idx, merge_base, rel) }
                         let cf = build_cached_file(mut state.blobs, rel, item.1, false, base_opt, .Some(move txt))
                         cf.disk_exec = (st.mode & 0x40u16) != 0u16
                         new_map.insert(rel.clone(), move cf)
@@ -1514,9 +1530,9 @@ priv fn resync_worktree_from_index(
         }
         let abs_p = std.path.join(wt_path, rel)
         let base_opt: Option<str> = if state.worktrees[wt_idx].files.get_view(rel) is .Some(ex) {
-            if ex.base_loaded { state.blobs.lookup(ex.base_sha) } else { load_single_base_blob(mut state, merge_base, rel) }
+            if ex.base_loaded { state.blobs.lookup(ex.base_sha) } else { load_single_base_blob(mut state, wt_idx, merge_base, rel) }
         } else {
-            load_single_base_blob(mut state, merge_base, rel)
+            load_single_base_blob(mut state, wt_idx, merge_base, rel)
         }
         if d.kind is .Deleted {
             if base_opt.is_some() {
@@ -1698,18 +1714,25 @@ priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
         }
         tip = move sha
     }
-    if tip == state.base_sha && registry_mtime(state.common) == state.registry_ns && !worktrees_head_changed(state) {
+    if tip == state.base_sha
+        && registry_mtime(state.common) == state.registry_ns
+        && refs_heads_stamp(state.common) == state.refs_stamp
+        && !worktrees_head_changed(state) {
         return .None
     }
     let (fresh, result) = watch_snapshot(state.repo_path, state.base_ref, true, state.alerts_dir, state.cycle + 1)?
     let by_root = Map.new<str, u64>()
     for i in 0..fresh.worktrees.len() {
-        by_root.insert(fresh.worktrees[i].canonical_path.clone(), i)
+        if !fresh.worktrees[i].canonical_path.is_empty() {
+            by_root.insert(fresh.worktrees[i].canonical_path.clone(), i)
+        }
     }
     for id in state.root_id_to_wt.keys_view() {
         if state.root_id_to_wt.lookup(id) is .Some(old) {
-            if by_root.lookup(state.worktrees[old].canonical_path) is .Some(idx) {
-                fresh.root_id_to_wt.insert(id, idx)
+            if !state.worktrees[old].canonical_path.is_empty() {
+                if by_root.lookup(state.worktrees[old].canonical_path) is .Some(idx) {
+                    fresh.root_id_to_wt.insert(id, idx)
+                }
             }
         }
     }
@@ -1721,6 +1744,7 @@ priv fn refresh_watch_base(mut state: WatchState) -> Option<WatchCycleResult>
 
 priv fn load_single_base_blob(
     mut state: WatchState,
+    wt_idx: u64,
     merge_base: str,
     rel_path: str,
 ) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
@@ -1732,11 +1756,12 @@ priv fn load_single_base_blob(
         return state.blobs.lookup(cached)
     }
 
-    // Zero-fork fast path: when merge_base matches the clean base checkout and rel_path
-    // is clean in that checkout, read directly from disk in ~40 us instead of spawning git!
+    // Zero-fork fast path: when merge_base matches a DIFFERENT clean base checkout and rel_path
+    // is clean in that checkout, read directly from disk in ~40 us instead of spawning git.
+    // Never read from `wt_idx` itself, whose working-tree file is the one being modified!
     if merge_base == state.base_sha {
         if state.base_checkout_idx is .Some(base_wi) {
-            if !state.worktrees[base_wi].files.contains(rel_path) {
+            if base_wi != wt_idx && !state.worktrees[base_wi].files.contains(rel_path) {
                 let base_abs = std.path.join(state.worktrees[base_wi].path, rel_path)
                 let res_opt: Option<str> = match try std.sys.Fs.lstat(base_abs) {
                     .Ok(st) => if st.kind is std.sys.FileKind.File {
@@ -1776,7 +1801,7 @@ priv fn update_missing_file_in_cache(
     let base_opt: Option<str> = if have_cached {
         move cached_base
     } else {
-        load_single_base_blob(mut state, merge_base, rel_path)
+        load_single_base_blob(mut state, wt_idx, merge_base, rel_path)
     }
     if base_opt.is_some() {
         if cached_deleted && cached_dirty {
@@ -2186,7 +2211,7 @@ priv fn update_single_file_impl(
     let base_opt: Option<str> = if have_cached {
         move cached_base
     } else {
-        load_single_base_blob(mut state, merge_base, rel_path)
+        load_single_base_blob(mut state, wt_idx, merge_base, rel_path)
     }
 
     // Because the OS watcher runs with gitignore=false (so tracked files matched by .gitignore
@@ -2276,7 +2301,7 @@ pub fn watch_state_apply_events(
     mut state: WatchState,
     events: Vec<watch.Event>,
 ) -> WatchCycleResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { WatchError } {
-    if worktrees_head_changed(state) {
+    if worktrees_head_changed(state) || refs_heads_stamp(state.common) != state.refs_stamp {
         if refresh_watch_base(mut state)? is .Some(cyc) {
             return cyc
         }
@@ -2686,6 +2711,7 @@ pub fn run_watch_daemon(
 
     for wi in 0..state.worktrees.len() {
         let root_path = state.worktrees[wi].canonical_path.clone()
+        if root_path.is_empty() { continue }
         if watcher.attach(root_path) is .Some(rid) {
             state.root_id_to_wt.insert(rid, wi)
         } else { state.complete = false }
@@ -2743,7 +2769,7 @@ pub fn run_watch_daemon(
                 if state.root_id_to_wt.lookup(id) is .Some(idx) { attached.insert(idx) }
             }
             for wi in 0..state.worktrees.len() {
-                if attached.contains(wi) { continue }
+                if attached.contains(wi) || state.worktrees[wi].canonical_path.is_empty() { continue }
                 if watcher.attach(state.worktrees[wi].canonical_path) is .Some(rid) {
                     state.root_id_to_wt.insert(rid, wi)
                 } else { state.complete = false }

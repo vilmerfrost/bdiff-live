@@ -1374,3 +1374,255 @@ test "worktree_trailing_space_path_all_commands_parity" {
         assert(scan_code == 1u8 && claim_code == 1u8)
     }
 }
+
+test "file_dir_ancestor_conflicts_committed_untracked_and_controls" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_file_dir_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        // Part A: Committed file `p` in lane-a vs committed `p/child` in lane-b (+ nested `a/b` vs `a/b/c/d`)
+        let r1 = tmp.join("r1")?
+        let la1 = tmp.join("la1")?
+        let b1 = tmp.join("b1")?
+        let a1 = tmp.join("a1")?
+        std.sys.Fs.make_dir_all(r1)?
+        wt_init_repo(r1)?
+        wt_write(std.path.join(r1, "base.txt"), "base\n")?
+        wt_commit(r1, "base")?
+        t_worktree(r1, la1, "lane-a")?
+        t_worktree(r1, b1, "lane-b")?
+
+        wt_write(std.path.join(la1, "p"), "file p\n")?
+        std.sys.Fs.make_dir_all(std.path.join(la1, "a"))?
+        wt_write(std.path.join(la1, "a/b"), "file ab\n")?
+        wt_commit(la1, "add files in lane-a")?
+
+        std.sys.Fs.make_dir_all(std.path.join(b1, "p"))?
+        wt_write(std.path.join(b1, "p/child"), "child under p\n")?
+        std.sys.Fs.make_dir_all(std.path.join(b1, "a/b/c"))?
+        wt_write(std.path.join(b1, "a/b/c/d"), "deep child\n")?
+        wt_commit(b1, "add dirs in lane-b")?
+
+        let scan1 = run_scan(r1, "main", true)?
+        assert(scan1.alerts.len() == 2u64)
+        assert(scan1.stats.text_conflicts == 2u64)
+        let saw_p = for al in scan1.alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "p" && al.file_b == "p/child" {
+                break true
+            }
+        } else { false }
+        let saw_ab = for al in scan1.alerts {
+            if al.kind == "TEXT_CONFLICT" && al.detector == "file_dir" && al.file_a == "a/b" && al.file_b == "a/b/c/d" {
+                break true
+            }
+        } else { false }
+        assert(saw_p && saw_ab)
+
+        let scan1_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", r1.clone(), "--fail-on-conflict", "--json"])
+        }
+        assert(scan1_code == 1u8)
+
+        let once1_out = provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["watch", "--repo", r1.clone(), "--alerts-dir", a1.clone(), "--once", "--json"])
+            assert(code == 0u8)
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert(once1_out.contains("\"detector\":\"file_dir\"") && once1_out.contains("\"file_b\":\"p/child\""))
+
+        let (_st1, _init1) = watch_state_init(r1, "main", true, a1)?
+        let live_cl = run_claim_check_par(ClaimCheckOptions {
+            repo_path: la1.clone(), alerts_dir: "", files: ["p"], branch: "lane-a",
+            base_ref: "main", base_explicit: true, json_mode: true,
+        })
+        let cached_cl = run_claim_check_par(ClaimCheckOptions {
+            repo_path: la1.clone(), alerts_dir: a1.clone(), files: ["p"], branch: "lane-a",
+            base_ref: "main", base_explicit: true, json_mode: true,
+        })
+        assert(live_cl.matches.len() == 1u64 && live_cl.matches[0].kind == "TEXT_CONFLICT")
+        assert(cached_cl.source == "alerts_cache" && cached_cl.matches.len() == 1u64 && cached_cl.matches[0].kind == "TEXT_CONFLICT")
+
+        // Part B: Untracked file `q` vs untracked `q/child` under scan, watch --once, AND live OS watch
+        let r2 = tmp.join("r2")?
+        let b2 = tmp.join("b2")?
+        let a2 = tmp.join("a2")?
+        let a2_once = tmp.join("a2-once")?
+        std.sys.Fs.make_dir_all(r2)?
+        wt_init_repo(r2)?
+        wt_write(std.path.join(r2, "base.txt"), "base\n")?
+        wt_commit(r2, "base")?
+        t_worktree(r2, b2, "peer-u")?
+
+        let (st2, init2) = watch_state_init(r2, "main", true, a2)?
+        assert(init2.alerts.is_empty())
+        let w2 = watch.Watch.open(watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: false,
+        })?
+        defer { watch.Watch.close(move w2) }
+        for wt in st2.worktrees {
+            if !wt.canonical_path.is_empty() { let _rid = w2.attach(wt.canonical_path) }
+        }
+
+        wt_write(std.path.join(r2, "q"), "untracked file\n")?
+        std.sys.Fs.make_dir_all(std.path.join(b2, "q"))?
+        wt_write(std.path.join(b2, "q/child"), "untracked child\n")?
+
+        let live_detected = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = w2.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() { let _c = watch_state_apply_events(mut st2, batch)? }
+            if !st2.last_alerts.is_empty() {
+                break true
+            }
+        } else { false }
+        assert(live_detected)
+        assert(st2.last_alerts[0].detector == "file_dir" && st2.last_alerts[0].file_a == "q" && st2.last_alerts[0].file_b == "q/child")
+
+        let scan2_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", r2.clone(), "--fail-on-conflict", "--json"])
+        }
+        assert(scan2_code == 1u8)
+        let once2_out = provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["watch", "--repo", r2.clone(), "--alerts-dir", a2_once.clone(), "--once", "--json"])
+            assert(code == 0u8)
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert(once2_out.contains("\"file_a\":\"q\"") && once2_out.contains("\"file_b\":\"q/child\""))
+
+        // Removing `q/child` clears the live alert cleanly
+        std.sys.Fs.remove(std.path.join(b2, "q/child"))?
+        let live_cleared = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = w2.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() { let _c = watch_state_apply_events(mut st2, batch)? }
+            if st2.last_alerts.is_empty() {
+                break true
+            }
+        } else { false }
+        assert(live_cleared)
+
+        // Part C: Negative controls: unrelated prefix `p` vs `p2/child`, and pure deletion non-collisions
+        let r3 = tmp.join("r3")?
+        let b3 = tmp.join("b3")?
+        let a3 = tmp.join("a3")?
+        std.sys.Fs.make_dir_all(r3)?
+        wt_init_repo(r3)?
+        wt_write(std.path.join(r3, "d"), "old file d\n")?
+        std.sys.Fs.make_dir_all(std.path.join(r3, "e"))?
+        wt_write(std.path.join(r3, "e/sub"), "old child e/sub\n")?
+        wt_commit(r3, "base")?
+        t_worktree(r3, b3, "peer-neg")?
+
+        // 1. Unrelated prefix: `p` vs `p2/child` (no slash boundary)
+        wt_write(std.path.join(r3, "p"), "file p\n")?
+        std.sys.Fs.make_dir_all(std.path.join(b3, "p2"))?
+        wt_write(std.path.join(b3, "p2/child"), "unrelated dir p2\n")?
+        // 2. Both delete `d`, B adds `d/child` -> clean (A does NOT own file `d`)
+        std.sys.Fs.remove(std.path.join(r3, "d"))?
+        std.sys.Fs.remove(std.path.join(b3, "d"))?
+        std.sys.Fs.make_dir_all(std.path.join(b3, "d"))?
+        wt_write(std.path.join(b3, "d/child"), "replaced d with dir\n")?
+        // 3. Both delete `e/sub`, A adds file `e` -> clean (B does NOT own `e/sub`)
+        std.sys.Fs.remove(std.path.join(r3, "e/sub"))?
+        std.sys.Fs.remove(std.path.join(r3, "e"))?
+        wt_write(std.path.join(r3, "e"), "replaced e with file\n")?
+        std.sys.Fs.remove(std.path.join(b3, "e/sub"))?
+
+        let scan3 = run_scan(r3, "main", true)?
+        assert(scan3.alerts.is_empty())
+        let scan3_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", r3.clone(), "--fail-on-conflict", "--json"])
+        }
+        assert(scan3_code == 0u8)
+        let (_st3, init3) = watch_state_init(r3, "main", true, a3)?
+        assert(init3.alerts.is_empty())
+    }
+}
+
+test "watch_includes_unmerged_local_branches_without_checkouts_and_refreshes_refs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_watch_local_br_")?
+        defer { let _c = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        let alerts = tmp.join("alerts")?
+        let alerts_once = tmp.join("alerts-once")?
+        std.sys.Fs.make_dir_all(repo)?
+        wt_init_repo(repo)?
+        wt_write(std.path.join(repo, "a"), "base a\n")?
+        wt_write(std.path.join(repo, "b"), "base b\n")?
+        wt_commit(repo, "base")?
+
+        // Create unmerged local branch `topic` modifying `a`, switch back to `main`, modify `a` in `main`
+        let _co1 = wt_git_ok(repo, ["checkout", "-qb", "topic"])?
+        wt_write(std.path.join(repo, "a"), "topic a\n")?
+        wt_commit(repo, "topic edit a")?
+        let _co2 = wt_git_ok(repo, ["checkout", "-q", "main"])?
+        wt_write(std.path.join(repo, "a"), "main a\n")?
+
+        // 1. scan + claim-check + watch --once all detect TEXT_CONFLICT on `a`
+        let scan_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", repo.clone(), "--fail-on-conflict", "--json"])
+        }
+        let claim_code = provide { std.sys.Stdio.Capture } {
+            checked_cli(["claim-check", "--repo", repo.clone(), "--files", "a", "--fail-on-conflict", "--json"])
+        }
+        assert(scan_code == 1u8 && claim_code == 1u8)
+
+        let once_out = provide { std.sys.Stdio.Capture } {
+            let code = checked_cli(["watch", "--repo", repo.clone(), "--alerts-dir", alerts_once.clone(), "--once", "--json"])
+            assert(code == 0u8)
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert(once_out.contains("\"kind\":\"TEXT_CONFLICT\"") && once_out.contains("\"topic\""))
+        let q_topic = query_alerts(alerts_once, "", "topic")?
+        assert(q_topic.matched_lane == "topic" && q_topic.alerts.len() == 1u64)
+
+        // 2. Warm cached claim-check hits `alerts_cache` cleanly (< 1 ms in release, bounded in debug tests)
+        let (st, init) = watch_state_init(repo, "main", true, alerts)?
+        assert(st.complete && init.alerts.len() == 1u64 && init.alerts[0].kind == "TEXT_CONFLICT")
+        let times: Vec<u64> = []
+        for _ in 0..5 {
+            let cached = run_claim_check_par(audit_claim(repo, alerts, "a"))
+            assert(cached.source == "alerts_cache" && cached.matches.len() == 1u64 && cached.matches[0].kind == "TEXT_CONFLICT")
+            times.push(cached.elapsed_us)
+        }
+        assert(t_median_u64(mut times) < 10000u64)
+
+        // 3. `git pack-refs --all --prune` without tip change keeps stamp identical (0 spurious resyncs)
+        let _pack = wt_git_ok(repo, ["pack-refs", "--all", "--prune"])?
+        assert((refresh_watch_base(mut st)?).is_none())
+        let packed_cached = run_claim_check_par(audit_claim(repo, alerts, "a"))
+        assert(packed_cached.source == "alerts_cache" && packed_cached.matches.len() == 1u64)
+
+        // 4. Dynamic unmerged branch creation via refs/heads (without touching main checkout!)
+        //    Create a commit on a temporary branch `feat/nested`, edit `b` on `main`, verify invalidation + refresh
+        let tmp_wt = tmp.join("tmp-wt")?
+        t_worktree(repo, tmp_wt, "feat/nested")?
+        wt_write(std.path.join(tmp_wt, "b"), "nested b\n")?
+        wt_commit(tmp_wt, "nested edit b")?
+        let _rm_wt = wt_git_ok(repo, ["worktree", "remove", tmp_wt.clone()])?
+        wt_write(std.path.join(repo, "b"), "main b\n")?
+
+        // Pre-refresh: immediate invalidation (0 stale window)
+        let pre_b = run_claim_check_par(audit_claim(repo, alerts, "b"))
+        assert(pre_b.source == "live_scan" && pre_b.matches.len() == 1u64 && pre_b.matches[0].other_lane == "feat/nested")
+
+        // Post-refresh: watch discovers `feat/nested` and reports both conflicts in warm alerts_cache
+        let ref_cyc = refresh_watch_base(mut st)?
+        assert(ref_cyc.is_some())
+        let post_b = run_claim_check_par(audit_claim(repo, alerts, "b"))
+        assert(post_b.source == "alerts_cache" && post_b.matches.len() == 1u64 && post_b.matches[0].kind == "TEXT_CONFLICT")
+
+        // 5. Deleting `feat/nested` invalidates immediately and clears on refresh
+        let _del_br = wt_git_ok(repo, ["branch", "-D", "feat/nested"])?
+        let pre_del = run_claim_check_par(audit_claim(repo, alerts, "b"))
+        assert(pre_del.source == "live_scan" && pre_del.matches.is_empty())
+        let del_cyc = refresh_watch_base(mut st)?
+        assert(del_cyc.is_some())
+        let post_del = run_claim_check_par(audit_claim(repo, alerts, "b"))
+        assert(post_del.source == "alerts_cache" && post_del.matches.is_empty())
+    }
+}

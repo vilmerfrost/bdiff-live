@@ -1114,6 +1114,131 @@ priv fn torture_watch_cold_stress_6_regressions() -> (bool, str)
     (ok ?? false, detail)
 }
 
+priv fn torture_watch_cold_stress_7_regressions() -> (bool, str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
+    let detail = "cold stress 7 setup"
+    let ok: Option<bool> = try {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_t20_cs7_")?
+        defer { let _close = try std.r#test.TempDir.close(move tmp) }
+
+        // 1. P1: File/directory ancestor-path conflicts (committed + untracked + live watch + p vs p2/child control)
+        let r1 = tmp.join("r1")?
+        let b1 = tmp.join("b1")?
+        let a1_once = tmp.join("a1-once")?
+        let a1_live = tmp.join("a1-live")?
+        std.sys.Fs.make_dir_all(r1)?
+        t_init_repo(r1)?
+        t_write(std.path.join(r1, "base.txt"), "base\n")?
+        t_commit(r1, "base")?
+        t_worktree(r1, b1, "peer-fd")?
+
+        // Control: unrelated prefix `p` vs `p2/child` must stay 100% clean
+        t_write(std.path.join(r1, "p"), "file p\n")?
+        std.sys.Fs.make_dir_all(std.path.join(b1, "p2"))?
+        t_write(std.path.join(b1, "p2/child"), "unrelated\n")?
+        let neg_scan_ok = provide { std.sys.Stdio.Capture } {
+            checked_cli(["scan", "--repo", r1.clone(), "--fail-on-conflict", "--json"]) == 0u8
+        }
+        let (_st_neg, init_neg) = watch_state_init(r1, "main", true, tmp.join("a1-neg")?)?
+        let neg_ok = neg_scan_ok && init_neg.alerts.is_empty()
+
+        // Untracked conflict + live OS watch: create `p/child` in b1 while `p` exists in r1
+        let (st1, _i1) = watch_state_init(r1, "main", true, a1_live)?
+        let w1 = watch.Watch.open(watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: false,
+        })?
+        defer { watch.Watch.close(move w1) }
+        for wt in st1.worktrees {
+            if !wt.canonical_path.is_empty() { let _rid = w1.attach(wt.canonical_path) }
+        }
+        std.sys.Fs.make_dir_all(std.path.join(b1, "p"))?
+        t_write(std.path.join(b1, "p/child"), "untracked dir child\n")?
+        let untracked_live_ok = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = w1.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() { let _c = watch_state_apply_events(mut st1, batch)? }
+            if !st1.last_alerts.is_empty() && st1.last_alerts[0].detector == "file_dir" {
+                break true
+            }
+        } else { false }
+        let untracked_cli_ok = provide { std.sys.Stdio.Capture } {
+            let sc = checked_cli(["scan", "--repo", r1.clone(), "--fail-on-conflict", "--json"])
+            let wc = checked_cli(["watch", "--repo", r1.clone(), "--alerts-dir", a1_once.clone(), "--once", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            sc == 1u8 && wc == 0u8 && out.contains("\"detector\":\"file_dir\"") && out.contains("\"file_b\":\"p/child\"")
+        }
+
+        // Committed conflict: commit `p` on main and `p/child` on peer-fd, check against main~1
+        t_commit(r1, "commit file p")?
+        t_commit(b1, "commit dir p/child")?
+        let committed_cli_ok = provide { std.sys.Stdio.Capture } {
+            let sc = checked_cli(["scan", "--repo", r1.clone(), "--base", "main~1", "--fail-on-conflict", "--json"])
+            let wc = checked_cli(["watch", "--repo", r1.clone(), "--base", "main~1", "--alerts-dir", tmp.join("a1-com")?, "--once", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            sc == 1u8 && wc == 0u8 && out.contains("\"detector\":\"file_dir\"") && out.contains("\"file_b\":\"p/child\"")
+        }
+
+        // 2. P2: Unmerged local branch without checkout (`topic` vs `main` on `a`) across scan, claim-check, watch --once, live watch
+        let r2 = tmp.join("r2")?
+        let a2_once = tmp.join("a2-once")?
+        let a2_live = tmp.join("a2-live")?
+        std.sys.Fs.make_dir_all(r2)?
+        t_init_repo(r2)?
+        t_write(std.path.join(r2, "a"), "base\n")?
+        t_commit(r2, "base")?
+        let _co1 = t_git(r2, ["checkout", "-qb", "topic"])?
+        t_write(std.path.join(r2, "a"), "topic\n")?
+        t_commit(r2, "topic edit")?
+        let _co2 = t_git(r2, ["checkout", "-q", "main"])?
+
+        let (st2, init2) = watch_state_init(r2, "main", true, a2_live)?
+        let w2 = watch.Watch.open(watch.Config {
+            ignore: watch_ignore_patterns(),
+            coalesce_ms: 50u64,
+            gitignore: false,
+        })?
+        defer { watch.Watch.close(move w2) }
+        for wt in st2.worktrees {
+            if !wt.canonical_path.is_empty() { let _rid = w2.attach(wt.canonical_path) }
+        }
+        t_write(std.path.join(r2, "a"), "main edit\n")?
+        let br_live_ok = for _ in 0..30 {
+            let batch: Vec<watch.Event> = []
+            let _n = w2.next_batch(mut batch, 200u64)?
+            if !batch.is_empty() { let _c = watch_state_apply_events(mut st2, batch)? }
+            if !st2.last_alerts.is_empty() && st2.last_alerts[0].kind == "TEXT_CONFLICT" {
+                break true
+            }
+        } else { false }
+        let br_cli_ok = provide { std.sys.Stdio.Capture } {
+            let sc = checked_cli(["scan", "--repo", r2.clone(), "--fail-on-conflict", "--json"])
+            let cc = checked_cli(["claim-check", "--repo", r2.clone(), "--files", "a", "--fail-on-conflict", "--json"])
+            let wc = checked_cli(["watch", "--repo", r2.clone(), "--alerts-dir", a2_once.clone(), "--once", "--json"])
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            sc == 1u8 && cc == 1u8 && wc == 0u8 && out.contains("\"kind\":\"TEXT_CONFLICT\"") && out.contains("\"topic\"")
+        }
+        let br_cached = run_claim_check_par(audit_claim(r2, a2_live, "a"))
+        let br_cache_ok = st2.complete && init2.alerts.is_empty()
+            && br_cached.source == "alerts_cache" && br_cached.matches.len() == 1u64
+            && br_cached.matches[0].kind == "TEXT_CONFLICT" && br_cached.elapsed_us < 10000u64
+
+        // Dynamic branch delete refreshes refs_stamp & clears live alerts
+        let _del = t_git(r2, ["branch", "-D", "topic"])?
+        let pre_del = run_claim_check_par(audit_claim(r2, a2_live, "a"))
+        let del_ref = refresh_watch_base(mut st2)?
+        let post_del = run_claim_check_par(audit_claim(r2, a2_live, "a"))
+        let br_del_ok = pre_del.source == "live_scan" && pre_del.matches.is_empty()
+            && del_ref.is_some() && st2.last_alerts.is_empty()
+            && post_del.source == "alerts_cache" && post_del.matches.is_empty()
+
+        detail = "neg=$neg_ok fd_live=$untracked_live_ok fd_u=$untracked_cli_ok fd_c=$committed_cli_ok br_live=$br_live_ok br_cli=$br_cli_ok br_cache=$br_cache_ok(${br_cached.elapsed_us}us) br_del=$br_del_ok"
+        neg_ok && untracked_live_ok && untracked_cli_ok && committed_cli_ok && br_live_ok && br_cli_ok && br_cache_ok && br_del_ok
+    }
+    (ok ?? false, detail)
+}
+
 priv fn torture_prefix_and_fast_status() -> TortureCaseResult
     needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let timer = std.time.Timer.start()
@@ -1196,10 +1321,11 @@ priv fn torture_prefix_and_fast_status() -> TortureCaseResult
         let (gi_ws_ok, gi_ws_detail) = torture_watch_gitignore_and_whitespace_claims()
         let (cfg_ok, cfg_detail) = torture_watch_config_resync()
         let (cs6_ok, cs6_detail) = torture_watch_cold_stress_6_regressions()
+        let (cs7_ok, cs7_detail) = torture_watch_cold_stress_7_regressions()
 
-        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail) cfg=($cfg_detail) cs6=($cs6_detail)"
+        detail = "untracked=$untracked_ok ./src=$dot_slash_ok src/=$trail_slash_ok neg=${neg_sr && neg_extra} sym=$sym_ok committed=$committed_ok modified=$modified_ok cache=$cache_ok sub=$sub_ok anc=$anc_ok lease_cli=$lease_and_cli_ok qa=($qa_detail) watch_reg=($watch_reg_detail) watch_p1=($p1_detail) gi_ws=($gi_ws_detail) cfg=($cfg_detail) cs6=($cs6_detail) cs7=($cs7_detail)"
         untracked_ok && dot_slash_ok && trail_slash_ok && neg_sr && neg_extra && sym_ok
-            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok && cfg_ok && cs6_ok
+            && committed_ok && modified_ok && cache_ok && sub_ok && anc_ok && lease_and_cli_ok && qa_ok && watch_reg_ok && p1_ok && gi_ws_ok && cfg_ok && cs6_ok && cs7_ok
     }
     TortureCaseResult {
         id: "torture_20_prefix_and_fast_status",

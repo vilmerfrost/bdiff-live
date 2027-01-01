@@ -49,4 +49,4 @@ Peak for the 16-lane scan: `8.8 MB` RSS, `1.6 MB` physical footprint.
 
 ## Adversarial Torture Suite (`./bdiff-live torture-check --all`)
 
-The full adversarial gate runs `20/20` torture checks (`86/86` unit and integration tests) in `~23 s` on macOS Apple Silicon.
+The full adversarial gate runs `20/20` torture checks (`88/88` unit and integration tests) in `~23 s` on macOS Apple Silicon.

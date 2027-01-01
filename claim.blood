@@ -224,8 +224,10 @@ priv fn collect_alert_matches(
         if is_secret_fenced_path(a.file_a) || is_secret_fenced_path(a.file_b) { continue }
         if matcher_matches(matcher, a.file_b) && !is_same_lane(a.lane_a, "", norm_branch) {
             text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_b))
+            text_conflict_pairs.insert(claim_pair(a.lane_a, a.file_a))
         } else if matcher_matches(matcher, a.file_a) && !is_same_lane(a.lane_b, "", norm_branch) {
             text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_a))
+            text_conflict_pairs.insert(claim_pair(a.lane_b, a.file_b))
         }
     }
     for a in alerts {
@@ -379,7 +381,7 @@ pub fn run_claim_check_cached_fs(
     let cache_repo = ctx.root.clone()
     norm_branch = claim_branch_for(ctx, norm_branch)
     if !watch_current(opts.alerts_dir, ctx, summary) || !cache_base_current(opts, norm_branch, ctx, cache)
-        || !watched_heads(ctx, cache)
+        || cache.duplicate_tips
         || summary.base != cache.base || summary.base_sha != cache.base_sha || summary.repo != cache.repo
         || summary.active_worktrees != cache.lanes.len() || cache.cycle != summary.claim_cycle { return .None }
     let (clean_files, _claimed_set, secret_skipped) = sanitize_claimed_files(opts.files, ctx)
